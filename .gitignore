@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.space-build/
+.space-build-cloudflare/
+.space-build-cvm/
+.harness/
+.slopbane/
+audits/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+!.env.example
