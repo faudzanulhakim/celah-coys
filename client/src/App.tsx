@@ -14,24 +14,15 @@ type HistoryRow = ApiResponse<typeof api, "listScans">["scans"][number];
 type Verdict = ScanResult["verdict"];
 
 const STAGES = [
-  "Mengunci target dan mengambil permukaan publiknya",
-  "Menginterogasi bukti versi tiap aset yang terekspos",
-  "Mencocokkan ke intelijen CVE — OSV, CISA KEV, FIRST EPSS",
+  "Mengambil halaman utama dan header",
+  "Memeriksa bukti versi aset yang terekspos",
+  "Mencocokkan CVE dari OSV, CISA KEV, dan FIRST EPSS",
 ];
-
 const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
-
 const KIND_LABEL: Record<Component["kind"], string> = {
-  server: "Server",
-  runtime: "Runtime",
-  cms: "CMS",
-  plugin: "Plugin",
-  theme: "Theme",
-  library: "Library JS",
-  script: "Script pihak ketiga",
-  framework: "Framework",
+  server: "Server", runtime: "Runtime", cms: "CMS", plugin: "Plugin",
+  theme: "Theme", library: "Library JS", script: "Script pihak ketiga", framework: "Framework",
 };
-
 const HEADER_LABEL: Record<string, string> = {
   "strict-transport-security": "HSTS",
   "content-security-policy": "Content-Security-Policy",
@@ -43,6 +34,9 @@ const HEADER_LABEL: Record<string, string> = {
 
 function verdictWord(v: Verdict): string {
   return v === "bahaya" ? "Bahaya" : v === "kemungkinan" ? "Kemungkinan" : v === "belum" ? "Belum terverifikasi" : "Aman";
+}
+function threatLevel(v: Verdict): number {
+  return v === "bahaya" ? 4 : v === "kemungkinan" ? 3 : v === "belum" ? 2 : 1;
 }
 function formatTime(iso: string): string {
   return new Intl.DateTimeFormat("id-ID", {
@@ -72,199 +66,119 @@ const STATUS_SHAPE: Record<ComponentStatus, string> = {
 };
 const STATUS_RANK: Record<ComponentStatus, number> = { bahaya: 0, kemungkinan: 1, belum: 2, aman: 3 };
 const STATUS_COLOR: Record<ComponentStatus, string> = {
-  bahaya: "var(--danger)", kemungkinan: "var(--warning)", belum: "var(--border)", aman: "var(--safe)",
+  bahaya: "var(--danger)", kemungkinan: "var(--warning)", belum: "var(--dim)", aman: "var(--safe)",
+};
+const STATUS_BG: Record<ComponentStatus, string> = {
+  bahaya: "var(--danger-bg)", kemungkinan: "var(--warning-bg)", belum: "var(--unknown-bg)", aman: "var(--safe-bg)",
+};
+const PANE_STATUS: Record<Verdict, string> = {
+  bahaya: "#ff4a33", kemungkinan: "#f5a623", belum: "#9aa4ad", aman: "#2fbf8f",
 };
 
-/* Jurang patahan mengkodekan vonis: lebar dan warna dari hasil nyata. */
-const FAULT: Record<Verdict | "kosong" | "scan", { width: number; color: string }> = {
-  kosong: { width: 15, color: "var(--accent)" },
-  scan: { width: 26, color: "var(--accent)" },
-  bahaya: { width: 42, color: "var(--danger)" },
-  kemungkinan: { width: 30, color: "var(--warning)" },
-  belum: { width: 19, color: "var(--dim)" },
-  aman: { width: 8, color: "var(--safe)" },
-};
-
-/* Tingkat kewaspadaan global — selalu diturunkan dari keadaan nyata:
-   belum ada target = SIAGA, memindai = MEMINDAI, lalu mengikuti vonis. */
-type AlertLevel = "siaga" | "memindai" | "aman" | "periksa" | "bahaya";
-const ALERT: Record<AlertLevel, { word: string; color: string; bg: string; level: number }> = {
-  siaga: { word: "SIAGA", color: "var(--warning)", bg: "var(--warning-bg)", level: 2 },
-  memindai: { word: "MEMINDAI", color: "var(--accent)", bg: "var(--warning-bg)", level: 3 },
-  aman: { word: "AMAN", color: "var(--safe)", bg: "var(--safe-bg)", level: 1 },
-  periksa: { word: "PERIKSA", color: "var(--warning)", bg: "var(--warning-bg)", level: 3 },
-  bahaya: { word: "BAHAYA", color: "var(--danger)", bg: "var(--danger-bg)", level: 4 },
-};
-function alertOf(scanning: boolean, result: ScanResult | null): AlertLevel {
-  if (scanning) return "memindai";
-  if (!result) return "siaga";
-  return result.verdict === "bahaya" ? "bahaya" : result.verdict === "aman" ? "aman" : "periksa";
+/* Geometri fraktur: cabang diturunkan dari data nyata. */
+const IMPACT = { x: 640, y: 300 };
+interface Branch {
+  points: string;
+  end: { x: number; y: number };
+  width: number;
+  color: string;
+  label: string | null;
+  sub: string | null;
+  findingIndex: number | null;
+  kev: boolean;
+}
+function hashSeed(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) / 4294967295;
+}
+function jaggedPath(angle: number, length: number, seed: number): { points: string; end: { x: number; y: number } } {
+  const pts: string[] = [`${IMPACT.x},${IMPACT.y}`];
+  const steps = 7;
+  let a = angle;
+  let x = IMPACT.x;
+  let y = IMPACT.y;
+  for (let i = 1; i <= steps; i++) {
+    const seg = (length / steps) * (0.75 + hashSeed(`${seed}-${i}`) * 0.55);
+    a += (hashSeed(`${seed}-a${i}`) - 0.5) * 0.34;
+    x += Math.cos(a) * seg;
+    y += Math.sin(a) * seg * 0.82;
+    x = Math.max(24, Math.min(976, x));
+    y = Math.max(30, Math.min(600, y));
+    pts.push(`${Math.round(x)},${Math.round(y)}`);
+  }
+  return { points: pts.join(" "), end: { x, y } };
+}
+/* Titik fraktur yang sama, digambar sebagai kurva organik halus
+   (Catmull-Rom → Bézier) agar retakan mengalir, bukan patah kaku. */
+function smoothPath(points: string): string {
+  const pts = points.split(" ").map((p) => {
+    const [x = 0, y = 0] = p.split(",").map(Number);
+    return { x, y };
+  });
+  if (pts.length < 3) return `M ${pts.map((p) => `${p.x},${p.y}`).join(" L ")}`;
+  let d = `M ${pts[0]?.x},${pts[0]?.y}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)] ?? pts[i];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)] ?? p2;
+    if (!p0 || !p1 || !p2 || !p3) continue;
+    const c1x = p1.x + (p2.x - p0.x) / 6;
+    const c1y = p1.y + (p2.y - p0.y) / 6;
+    const c2x = p2.x - (p3.x - p1.x) / 6;
+    const c2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C ${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2.x},${p2.y}`;
+  }
+  return d;
+}
+function buildBranches(result: ScanResult | null, scanning: boolean, stage: number): Branch[] {
+  if (scanning) {
+    return Array.from({ length: 3 + stage * 3 }, (_, i) => {
+      const angle = (i / (3 + stage * 3)) * Math.PI * 2 + 0.4;
+      const { points, end } = jaggedPath(angle, 150 + stage * 110 + hashSeed(`scan${i}`) * 90, i * 13);
+      return { points, end, width: 2, color: "rgba(242,243,240,0.75)", label: null, sub: null, findingIndex: null, kev: false };
+    });
+  }
+  if (!result) return [];
+  if (result.findings.length > 0) {
+    const n = result.findings.length;
+    return result.findings.map((f, i) => {
+      const t = n === 1 ? 0.5 : i / (n - 1);
+      const angle = ((150 - t * 225) * Math.PI) / 180 + (hashSeed(f.cveId) - 0.5) * 0.18;
+      const length = 160 + (f.cvss ?? 4) * 40;
+      const { points, end } = jaggedPath(angle, length, Math.round(hashSeed(f.cveId) * 997));
+      return {
+        points, end,
+        width: 1.6 + (f.epss ?? 0.08) * 5.2,
+        color: f.kev ? "#ff3524" : f.confidence === "terkonfirmasi" ? "#ff7a4d" : "#f5a623",
+        label: f.cveId,
+        sub: `${f.component} ${f.version}${f.kev ? " · KEV" : ""}`,
+        findingIndex: i,
+        kev: f.kev,
+      };
+    });
+  }
+  const unverified = result.components.filter((c) => componentStatus(c, result.findings) === "belum");
+  return unverified.slice(0, 9).map((c, i, arr) => {
+    const t = arr.length === 1 ? 0.5 : i / (arr.length - 1);
+    const angle = ((160 - t * 220) * Math.PI) / 180;
+    const { points, end } = jaggedPath(angle, 150 + hashSeed(c.name) * 130, i * 31);
+    return {
+      points, end, width: 1.4, color: "rgba(154,164,173,0.8)",
+      label: c.name, sub: c.version ? `v${c.version} · belum tercocokkan` : "belum tercocokkan",
+      findingIndex: null, kev: false,
+    };
+  });
 }
 
-/* Sudut kunci target — bingkai reticle pada objek yang diawasi. */
-function LockCorners({ color = "var(--alert, var(--accent))" }: { color?: string }) {
-  const base = "pointer-events-none absolute h-4 w-4 transition-colors duration-500";
-  const line = `2px solid ${color}`;
-  return (
-    <span aria-hidden className="pointer-events-none absolute -inset-2">
-      <span className={`${base} left-0 top-0 rounded-tl-lg`} style={{ borderTop: line, borderLeft: line }} />
-      <span className={`${base} right-0 top-0 rounded-tr-lg`} style={{ borderTop: line, borderRight: line }} />
-      <span className={`${base} bottom-0 left-0 rounded-bl-lg`} style={{ borderBottom: line, borderLeft: line }} />
-      <span className={`${base} bottom-0 right-0 rounded-br-lg`} style={{ borderBottom: line, borderRight: line }} />
-    </span>
-  );
-}
-
-function BeaconDot({ level, size = "h-3 w-3" }: { level: AlertLevel; size?: string }) {
-  const a = ALERT[level];
-  const urgent = level === "bahaya" || level === "memindai";
-  return (
-    <span aria-hidden className={`relative inline-flex shrink-0 ${size}`}>
-      <span
-        className={`absolute inset-0 rounded-full ${urgent ? "beacon-ping" : "beacon-ping-slow"}`}
-        style={{ background: a.color }}
-      />
-      <span
-        className="relative inline-flex h-full w-full rounded-full"
-        style={{ background: a.color, boxShadow: `0 0 12px ${a.color}` }}
-      />
-    </span>
-  );
-}
-
-/* Skala ancaman 4 tingkat; segmen aktif menyala sesuai vonis nyata. */
-function ThreatScale({ level }: { level: AlertLevel }) {
-  const a = ALERT[level];
-  const labels = ["Aman", "Siaga", "Periksa", "Bahaya"];
-  return (
-    <div role="img" aria-label={`Tingkat ancaman ${a.word}, level ${a.level} dari 4`}>
-      <div className="flex gap-1.5" aria-hidden>
-        {labels.map((label, i) => {
-          const n = i + 1;
-          const active = n === a.level;
-          const passed = n < a.level;
-          const segColor = n === 4 ? "var(--danger)" : n === 3 ? "var(--warning)" : n === 2 ? "var(--accent)" : "var(--safe)";
-          return (
-            <span key={label} className="flex-1">
-              <span
-                className="block h-2 rounded-full transition-all duration-700"
-                style={{
-                  background: active || passed ? segColor : "var(--unknown-bg)",
-                  opacity: passed ? 0.45 : 1,
-                  boxShadow: active ? `0 0 14px ${segColor}` : undefined,
-                }}
-              />
-              <span
-                className={`block pt-1.5 text-center font-mono text-[11px] uppercase tracking-wide ${active ? "font-bold" : "text-[var(--dim)]"}`}
-                style={active ? { color: segColor } : undefined}
-              >
-                {label}
-              </span>
-            </span>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
-
-function FaultGutter({ state, scanning }: { state: Verdict | "kosong" | "scan"; scanning: boolean }) {
-  const fault = FAULT[state];
-  return (
-    <div aria-hidden className="relative shrink-0 self-stretch">
-      {/* Desktop: retakan bercahaya membelah konsol dan laporan */}
-      <div
-        className="relative hidden h-full transition-[width] duration-700 lg:block"
-        style={{ width: fault.width + 26 }}
-      >
-        <svg viewBox="0 0 60 1000" preserveAspectRatio="none" className="absolute inset-0 h-full w-full">
-          <defs>
-            <linearGradient id="celah-crack-grad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="var(--accent-2)" />
-              <stop offset="45%" stopColor={fault.color} />
-              <stop offset="100%" stopColor="var(--accent)" />
-            </linearGradient>
-          </defs>
-          <path
-            d="M32 0 L24 110 L38 230 L22 360 L36 480 L24 610 L38 730 L26 860 L34 1000"
-            fill="none" stroke={fault.color} strokeWidth={fault.width * 0.55}
-            strokeLinejoin="round" strokeLinecap="round" opacity={0.28}
-            className={state === "bahaya" ? "crack-alarm" : "crack-breathe"} style={{ transition: "stroke 0.7s, stroke-width 0.7s" }}
-          />
-          <path
-            d="M32 0 L24 110 L38 230 L22 360 L36 480 L24 610 L38 730 L26 860 L34 1000"
-            fill="none" stroke="url(#celah-crack-grad)" strokeWidth={Math.max(2.5, fault.width * 0.22)}
-            strokeLinejoin="round" strokeLinecap="round"
-            className={scanning ? "crack-flow" : undefined}
-            style={{ filter: `drop-shadow(0 0 7px ${fault.color})`, transition: "stroke-width 0.7s" }}
-          />
-          <path d="M38 230 L54 268 M22 360 L6 398 M36 480 L54 516 M24 610 L7 646 M38 730 L55 764"
-            fill="none" stroke={fault.color} strokeWidth={1.6} strokeLinecap="round" opacity={0.55}
-            style={{ transition: "stroke 0.7s" }} />
-        </svg>
-        {scanning && (
-          <span className="celah-probe absolute left-1/2 h-3.5 w-3.5 -translate-x-1/2 rotate-45 rounded-[3px] bg-[var(--on-accent)] shadow-[0_0_18px_var(--accent)]" />
-        )}
-      </div>
-      {/* Ponsel: retakan horizontal */}
-      <div className="relative w-full lg:hidden" style={{ height: Math.max(22, fault.width + 10) }}>
-        <svg viewBox="0 0 1000 44" preserveAspectRatio="none" className="absolute inset-0 h-full w-full">
-          <path
-            d="M0 22 L130 12 L270 30 L420 14 L570 32 L720 15 L860 29 L1000 18"
-            fill="none" stroke={fault.color} strokeWidth={Math.max(2.5, fault.width * 0.22)}
-            strokeLinejoin="round" strokeLinecap="round"
-            className={scanning ? "crack-flow" : undefined}
-            style={{ filter: `drop-shadow(0 0 7px ${fault.color})`, transition: "stroke 0.7s" }}
-          />
-          <path d="M270 30 L310 42 M570 32 L612 43 M720 15 L758 3"
-            fill="none" stroke={fault.color} strokeWidth={1.5} strokeLinecap="round" opacity={0.55} />
-        </svg>
-      </div>
-    </div>
-  );
-}
-
-/* Cabang retak per temuan: panjang ∝ CVSS, tebal ∝ EPSS, merah bila KEV.
-   Bentuk diturunkan dari ID CVE — tiap temuan retaknya sendiri. */
-function FindingBranch({ finding: f }: { finding: Finding }) {
-  let seed = 0;
-  for (const ch of f.cveId) seed = (seed * 31 + ch.charCodeAt(0)) % 997;
-  const len = 26 + (f.cvss ?? 4) * 9;
-  const thick = 1.4 + (f.epss ?? 0.08) * 4.2;
-  const color = f.kev ? "var(--danger)" : f.confidence === "terkonfirmasi" ? "var(--accent)" : "var(--warning)";
-  const mid1 = 8 + (seed % 13) - 6;
-  const mid2 = 16 + ((seed >> 3) % 15) - 7;
-  const end = 12 + ((seed >> 5) % 17) - 8;
-  return (
-    <svg
-      viewBox={`0 0 ${len} 26`}
-      aria-hidden
-      className="h-[26px] shrink-0"
-      style={{ width: len }}
-    >
-      <path
-        d={`M0 13 L${len * 0.34} ${mid1} L${len * 0.66} ${mid2} L${len} ${end}`}
-        fill="none" stroke={color} strokeWidth={thick} strokeLinejoin="round" strokeLinecap="round"
-        className="branch-draw" style={{ filter: `drop-shadow(0 0 4px ${color})` }}
-      />
-      <path
-        d={`M${len * 0.66} ${mid2} L${len * 0.8} ${mid2 + (seed % 2 ? 8 : -8)}`}
-        fill="none" stroke={color} strokeWidth={thick * 0.55} strokeLinecap="round" opacity={0.6}
-      />
-    </svg>
-  );
-}
-
-function SectionHeading({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
-  return (
-    <div className="flex flex-wrap items-end justify-between gap-3 pb-4 pt-14">
-      <h2 className="font-display flex items-center gap-3 text-3xl font-bold leading-none">
-        <span aria-hidden className="inline-block h-8 w-1.5 -skew-x-12 rounded-full bg-gradient-to-b from-[var(--accent-2)] to-[var(--accent)]" />
-        {children}
-      </h2>
-      {aside}
-    </div>
-  );
+function useClock(): string {
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(new Date()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  return new Intl.DateTimeFormat("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(now);
 }
 
 export function App() {
@@ -274,12 +188,7 @@ export function App() {
   const [stage, setStage] = useState(0);
   const [result, setResult] = useState<ScanResult | null>(null);
   const [scanTarget, setScanTarget] = useState("");
-  const [clock, setClock] = useState(() => new Date());
-  useEffect(() => {
-    const t = window.setInterval(() => setClock(new Date()), 1000);
-    return () => window.clearInterval(t);
-  }, []);
-
+  const clock = useClock();
   const history = useQuery({ queryKey: ["scans"], queryFn: () => api.listScans({ limit: 15 }) });
 
   const scan = useMutation({
@@ -340,383 +249,347 @@ export function App() {
   }
 
   const scanning = stage > 0;
-  const faultState: Verdict | "kosong" | "scan" = scanning ? "scan" : result ? result.verdict : "kosong";
-  const alert = alertOf(scanning, result);
-  const alertMeta = ALERT[alert];
-  const clockText = new Intl.DateTimeFormat("id-ID", {
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-  }).format(clock);
-  const beaconNote = scanning
-    ? `target terkunci · ${scanTarget}`
-    : result
-      ? `target terakhir · ${result.target}`
-      : "menunggu target perimeter";
+  const statusWord = scanning ? "MEMINDAI" : result ? verdictWord(result.verdict).toUpperCase() : "SIAGA";
+  const statusColor = scanning ? "#f5a623" : result ? PANE_STATUS[result.verdict] : "#2fbf8f";
 
   return (
-    <div
-      className="celah-backdrop relative min-h-screen overflow-x-clip text-[var(--text)]"
-      style={{ "--alert": alertMeta.color } as CSSProperties}
-    >
+    <div className="min-h-screen bg-[var(--ground)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--ground)" />
-      {/* Retakan latar: pecahan kaca besar di belakang komposisi */}
-      <svg aria-hidden viewBox="0 0 1440 700" preserveAspectRatio="xMidYMin slice" className="pointer-events-none absolute inset-x-0 top-0 h-[700px] w-full opacity-50">
-        <path d="M1010 -20 L940 150 L1030 300 L950 470 L1020 640" fill="none" stroke="var(--accent-2)" strokeWidth="1.5" opacity="0.5" />
-        <path d="M1030 300 L1180 360 L1330 330 M950 470 L800 540 L640 520 M940 150 L790 210 L660 180" fill="none" stroke="var(--accent)" strokeWidth="1.2" opacity="0.4" />
-        <path d="M1180 360 L1240 500 M800 540 L760 680" fill="none" stroke="var(--accent-2)" strokeWidth="1" opacity="0.35" />
-      </svg>
-      <div className="relative mx-auto flex max-w-[1460px] flex-col px-4 pb-10 pt-5 sm:px-6 lg:flex-row lg:items-stretch lg:px-8 lg:pt-8">
-        {/* KONSOL — instrumen kaca gelap melayang */}
-        <aside className="console-panel console-scroll relative shrink-0 overflow-hidden rounded-[30px] text-[var(--rail-ink)] lg:sticky lg:top-8 lg:max-h-[calc(100vh-4rem)] lg:w-[392px] lg:overflow-y-auto">
-          <div className="relative px-7 pb-8 pt-8 lg:px-8">
-            <div
-              className={`relative rounded-2xl border px-4 py-3.5 transition-colors duration-500 ${alert === "bahaya" ? "alarm-glow" : ""}`}
-              style={{
-                borderColor: `color-mix(in srgb, ${alertMeta.color} 55%, transparent)`,
-                background: `color-mix(in srgb, ${alertMeta.color} 12%, transparent)`,
-              }}
-              role="status"
-              aria-label={`Status kewaspadaan ${alertMeta.word}. ${beaconNote}`}
-            >
-              <p className="flex items-center gap-2.5">
-                <BeaconDot level={alert} />
-                <span className="font-mono text-xs uppercase tracking-[0.18em] text-[var(--rail-dim)]">
-                  Tingkat ancaman
-                </span>
-                <span
-                  className="font-display ml-auto text-xl font-extrabold tracking-wide transition-colors duration-500"
-                  style={{ color: alertMeta.color }}
-                >
-                  {alertMeta.word}
-                </span>
-              </p>
-              <p className="evidence-text flex flex-wrap items-baseline gap-x-3 pt-1.5 font-mono text-xs text-[var(--rail-dim)]">
-                <span className="min-w-0 truncate">{beaconNote}</span>
-                <span className="ml-auto tabular-nums" aria-hidden>
-                  pantau {clockText}
-                </span>
-              </p>
-            </div>
-            <p className="pt-4 font-mono text-xs tracking-wide text-[var(--rail-dim)]">
-              INTELIJEN · OSV · CISA KEV · FIRST EPSS
-            </p>
-            <h1 aria-label="CELAH" className="font-display relative pt-4 text-[68px] font-extrabold leading-none">
-              CEL<span className="ember-text">A</span>H
-              <svg aria-hidden viewBox="0 0 300 18" className="absolute -bottom-3 left-0 w-[240px]">
-                <path d="M2 10 L52 4 L96 13 L142 5 L188 12 L236 4 L298 9" fill="none" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" style={{ filter: "drop-shadow(0 0 6px var(--accent))" }} />
-                <path d="M142 5 L158 16 M236 4 L250 15" fill="none" stroke="var(--accent-2)" strokeWidth="1.6" strokeLinecap="round" />
-              </svg>
+      <div className="mx-auto max-w-[1560px] px-3 pb-12 pt-4 sm:px-6 sm:pt-6">
+        {/* Kepala halaman yang bernapas */}
+        <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-3 px-1 pb-6 pt-1 sm:px-2">
+          <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
+            <h1 className="font-display text-[38px] font-bold leading-none sm:text-[46px]">
+              CELAH<span className="text-[var(--accent)]">.</span>
             </h1>
-            <p className="max-w-[300px] pt-6 text-[17px] leading-snug text-[var(--rail-dim)]">
+            <p className="max-w-[320px] text-[14px] leading-snug text-[var(--dim)]">
               Temukan celah CVE di domain publikmu, lengkap dengan buktinya.
             </p>
-
-            <form onSubmit={onSubmit} className="pt-9">
-              <label htmlFor="celah-target" className="text-sm font-semibold text-[var(--rail-dim)]">
-                Target perimeter publik
-              </label>
-              <div className="relative mt-2.5">
-                {(target.trim() || scanning) && <LockCorners />}
-                <input
-                {...FIELDS.scanStart.target}
-                id="celah-target"
-                type="text"
-                inputMode="url"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                placeholder="example.com"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                disabled={scanning}
-                className="w-full rounded-2xl border border-[var(--rail-line)] bg-white/[0.08] px-5 py-4 font-mono text-base text-[var(--rail-ink)] shadow-[inset_0_2px_10px_rgba(0,0,0,0.35)] outline-none transition placeholder:text-[var(--rail-dim)] focus:border-[var(--accent)] focus:bg-white/[0.12] focus:shadow-[0_0_0_4px_color-mix(in_srgb,var(--accent)_25%,transparent)] disabled:opacity-60"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={scanning}
-                className="scan-button font-display mt-3.5 flex w-full items-center justify-center gap-2.5 rounded-2xl px-6 py-4 text-lg font-bold text-[var(--on-accent)] disabled:opacity-60"
-              >
-                {scanning ? "Memindai perimeter…" : "Mulai pemindaian"}
-                <span aria-hidden className="text-xl leading-none">→</span>
-              </button>
-            </form>
-
-            {inputError && (
-              <p role="alert" className="celah-rise mt-4 rounded-2xl border border-[var(--danger)]/60 bg-[var(--danger)]/15 px-4 py-3.5 text-sm font-semibold leading-relaxed text-[var(--rail-ink)]">
-                {inputError}
-              </p>
-            )}
-
-            <div className="pt-8">
-              <p className="text-sm font-semibold text-[var(--rail-dim)]">Spesimen uji perimeter</p>
-              <ul className="space-y-2 pt-3">
-                {EXAMPLES.map((ex) => (
-                  <li key={ex}>
-                    <button
-                      type="button"
-                      disabled={scanning}
-                      onClick={() => { setTarget(ex); runScan(ex); }}
-                      className="lift-hover group flex w-full items-center justify-between gap-3 rounded-2xl border border-[var(--rail-line)] bg-white/[0.06] px-4 py-3 text-left font-mono text-sm text-[var(--rail-ink)] hover:bg-white/[0.11] disabled:opacity-60"
-                    >
-                      <span className="truncate">
-                        <span className="pr-2 text-[11px] uppercase tracking-widest text-[var(--rail-dim)]">uji</span>
-                        {ex}
-                      </span>
-                      <span aria-hidden className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/10 text-[var(--rail-dim)] transition group-hover:bg-[var(--accent)] group-hover:text-[var(--on-accent)]">→</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <section aria-label="Arsip insiden" className="pt-9">
-              <h2 className="flex items-baseline justify-between text-sm font-semibold text-[var(--rail-dim)]">
-                Arsip insiden
-                {history.data && history.data.scans.length > 0 && (
-                  <span className="font-mono text-xs font-normal">
-                    {history.data.scans.length} laporan
-                    {history.data.scans.some((s) => s.kevCount > 0)
-                      ? ` · ${history.data.scans.reduce((n, s) => n + s.kevCount, 0)} KEV`
-                      : ""}
-                  </span>
-                )}
-              </h2>
-              {history.isPending && <p className="py-3 text-sm text-[var(--rail-dim)]">Memuat arsip…</p>}
-              {history.error && <p className="py-3 text-sm text-[var(--rail-dim)]">Arsip tidak bisa dimuat.</p>}
-              {history.data && history.data.scans.length === 0 && (
-                <p className="py-3 text-sm leading-relaxed text-[var(--rail-dim)]">
-                  Belum ada scan. Hasil scan pertamamu tersimpan di sini.
-                </p>
-              )}
-              {history.data && history.data.scans.length > 0 && (
-                <ul className="space-y-1 pt-2">
-                  {history.data.scans.map((row) => (
-                    <HistoryItem
-                      key={row.id}
-                      row={row}
-                      onOpen={() => openHistory.mutate(row.id)}
-                      onDelete={() => removeHistory.mutate(row.id)}
-                    />
-                  ))}
-                </ul>
-              )}
-            </section>
-
-            <footer className="mt-9 border-t border-[var(--rail-line)] pt-5 text-xs leading-relaxed text-[var(--rail-dim)]">
-              <p>
-                Hanya permukaan publik yang diambil — tanpa brute force, tanpa payload.
-                CVE yang dicocokkan baru library JS (OSV); WordPress, PHP, dan server
-                terdeteksi beserta buktinya, statusnya belum terverifikasi — bukan aman.
-              </p>
-            </footer>
           </div>
-        </aside>
-
-        <FaultGutter state={faultState} scanning={scanning} />
-
-        {/* LEMBAR LAPORAN — kaca frosted di seberang retakan */}
-        <main className="glass-panel relative min-w-0 flex-1 overflow-hidden rounded-[32px]">
-          <div aria-hidden className="warning-edge absolute inset-x-0 top-0 h-[5px] opacity-70 transition-opacity duration-500" />
-          <div className="px-6 py-9 sm:px-10 lg:px-12 lg:py-12">
-            {scanning && <ScanProgress stage={stage} target={scanTarget} />}
-            {!scanning && result && <Report result={result} />}
-            {!scanning && !result && <EmptySheet />}
+          <div className="flex items-center gap-4 text-[13px]">
+            <span className="hidden text-[var(--dim)] lg:inline">OSV · CISA KEV · FIRST EPSS</span>
+            <span className="font-mono tabular-nums text-[var(--dim)]" aria-label="Jam pantau">{clock}</span>
+            <span
+              role="status"
+              aria-label={`Status: ${statusWord}`}
+              className="inline-flex items-center gap-2 rounded-full bg-[var(--surface)] px-3.5 py-1.5 font-semibold shadow-[var(--shadow-soft)] transition-colors duration-500"
+              style={{ color: statusColor === "#9aa4ad" ? "var(--dim)" : statusColor }}
+            >
+              <span aria-hidden className={`h-2 w-2 rounded-full ${scanning || result?.verdict === "bahaya" ? "alarm-pulse" : ""}`} style={{ background: statusColor }} />
+              {statusWord}
+            </span>
           </div>
-        </main>
+        </header>
+
+        <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
+          <GlassPane
+            result={result}
+            scanning={scanning}
+            stage={stage}
+            scanTarget={scanTarget}
+            target={target}
+            setTarget={setTarget}
+            onSubmit={onSubmit}
+            runScan={runScan}
+            inputError={inputError}
+          />
+          <aside className="min-w-0">
+            {result && !scanning && <VerdictRail result={result} />}
+            <HistoryRail
+              history={history}
+              onOpen={(id) => openHistory.mutate(id)}
+              onDelete={(id) => removeHistory.mutate(id)}
+            />
+          </aside>
+        </div>
+
+        {result && !scanning && <Ledger result={result} />}
       </div>
     </div>
   );
 }
 
-function EmptySheet() {
-  const strata: [string, string, string][] = [
-    ["Server & runtime", "header Server, X-Powered-By — dicatat, tidak pernah jadi vonis", "01"],
-    ["CMS, plugin, theme", "path aset, meta generator, readme plugin", "02"],
-    ["Library JS", "banner versi di berkas nyata, lalu dicocokkan ke CVE OSV", "03"],
-    ["Script pihak ketiga", "host asal dan Subresource Integrity", "04"],
-  ];
-  return (
-    <section className="celah-rise relative" aria-label="Konsol siaga, penampang yang diperiksa">
-      {/* Radar siaga: sapuan lambat di belakang kepala lembar */}
-      <div aria-hidden className="pointer-events-none absolute -right-10 -top-8 hidden h-72 w-72 opacity-60 sm:block">
-        <span className="absolute inset-0 rounded-full border border-[var(--border)]" />
-        <span className="absolute inset-10 rounded-full border border-[var(--border)]" />
-        <span className="absolute inset-20 rounded-full border border-[var(--border)]" />
-        <span className="celah-radar absolute inset-0 rounded-full" style={{ background: "conic-gradient(from 0deg, color-mix(in srgb, var(--accent) 26%, transparent), transparent 22%)" }} />
-        <span className="absolute left-1/2 top-1/2 h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--accent)] shadow-[0_0_12px_var(--accent)]" />
-      </div>
-      <p className="relative flex items-center gap-2.5 font-mono text-sm text-[var(--dim)]">
-        <BeaconDot level="siaga" size="h-2.5 w-2.5" />
-        KONSOL SIAGA · belum ada target terkunci
-      </p>
-      <h2 className="font-display relative max-w-[640px] pt-3 text-5xl font-extrabold leading-[1.04] sm:text-6xl">
-        Lihat <span className="ember-text">retakannya</span> sebelum penyerang.
-      </h2>
-      <p className="relative max-w-[560px] pt-5 text-lg leading-relaxed text-[var(--dim)]">
-        Kunci satu domain di konsol, lalu lembar ini terisi vonis ancaman, jalur intrusi
-        CVE, dan bukti forensik versi tiap lapisan yang terekspos ke publik.
-      </p>
-      <div className="space-y-3 pt-11">
-        {strata.map(([name, note, num], i) => (
-          <div
-            key={name}
-            className="lift-hover group flex flex-wrap items-center gap-x-5 gap-y-1 rounded-3xl border border-[var(--border)] bg-[var(--surface-2)] px-6 py-5"
-            style={{ marginLeft: i % 2 ? 28 : 0, marginRight: i % 2 ? 0 : 28 }}
-          >
-            <span className="font-mono text-sm font-semibold text-[var(--accent)]">{num}</span>
-            <span className="font-display text-2xl font-bold">{name}</span>
-            <span className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-widest text-[var(--warning)]">
-              <span aria-hidden className="celah-stage-active inline-block h-1.5 w-1.5 rounded-full bg-[var(--warning)]" />
-              diawasi
-            </span>
-            <span className="w-full font-mono text-xs leading-relaxed text-[var(--dim)] sm:w-auto sm:flex-1 sm:text-right">{note}</span>
-          </div>
-        ))}
-      </div>
-      <p className="pt-8 font-mono text-xs leading-relaxed text-[var(--dim)]">
-        tanpa brute force · tanpa payload · hanya permukaan publik
-      </p>
-    </section>
+function GlassPane(props: {
+  result: ScanResult | null;
+  scanning: boolean;
+  stage: number;
+  scanTarget: string;
+  target: string;
+  setTarget: (v: string) => void;
+  onSubmit: (e: FormEvent) => void;
+  runScan: (v: string) => void;
+  inputError: string;
+}) {
+  const { result, scanning, stage } = props;
+  const branches = useMemo(
+    () => buildBranches(result, scanning, stage),
+    [result, scanning, stage],
   );
-}
+  const verdict = result?.verdict;
+  const impactColor = scanning ? "#f5a623" : verdict ? PANE_STATUS[verdict] : "rgba(242,243,240,0.55)";
+  const ringCount = scanning ? stage + 1 : verdict ? threatLevel(verdict) + 1 : 2;
 
-function ScanProgress({ stage, target }: { stage: number; target: string }) {
-  return (
-    <section className="celah-rise relative overflow-hidden" aria-label="Pemindaian perimeter berlangsung">
-      {/* Sapuan pemindaian menyusuri lembar laporan */}
-      <span
-        aria-hidden
-        className="celah-sweep pointer-events-none absolute inset-x-0 z-10 h-16"
-        style={{ background: "linear-gradient(to bottom, transparent, color-mix(in srgb, var(--accent) 16%, transparent) 78%, var(--accent))" }}
-      />
-      <p className="flex items-center gap-2.5 font-mono text-sm text-[var(--dim)]">
-        <BeaconDot level="memindai" size="h-2.5 w-2.5" />
-        PEMINDAIAN PERIMETER · probe menyusuri retakan
-      </p>
-      <h2 className="font-display pt-3 text-5xl font-extrabold leading-none sm:text-6xl">
-        Memindai <span className="ember-text">celah</span>
-      </h2>
-      {target && (
-        <p className="relative mt-7 inline-block max-w-full rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-5 py-3.5">
-          <LockCorners />
-          <span className="block font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--dim)]">
-            Target terkunci · objek diawasi
-          </span>
-          <span className="evidence-text block pt-0.5 font-mono text-lg font-bold">{target}</span>
-        </p>
-      )}
-      <div className="mt-9 h-2.5 overflow-hidden rounded-full bg-[var(--unknown-bg)]" role="img" aria-label={`Tahap ${stage} dari 3`}>
-        <div
-          className="h-full rounded-full bg-gradient-to-r from-[var(--accent-2)] via-[var(--accent)] to-[#ff9a3d] transition-[width] duration-700"
-          style={{ width: `${(stage / 3) * 100}%` }}
-        />
-      </div>
-      <ol className="space-y-3 pt-8">
-        {STAGES.map((label, i) => {
-          const n = i + 1;
-          const state = n < stage ? "done" : n === stage ? "active" : "waiting";
-          return (
-            <li
-              key={label}
-              className={`flex items-center gap-4 rounded-3xl border px-6 py-5 transition ${
-                state === "active"
-                  ? "border-[var(--accent)]/50 bg-[var(--surface-2)] shadow-[var(--shadow-lift)]"
-                  : "border-[var(--border)] bg-[var(--surface-2)]/60"
-              }`}
-            >
-              <span
-                aria-hidden
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full font-mono text-sm font-bold ${
-                  state === "active"
-                    ? "celah-stage-active bg-[var(--accent)] text-[var(--on-accent)] shadow-[0_0_18px_var(--accent)]"
-                    : state === "done"
-                      ? "bg-[var(--safe)] text-white"
-                      : "bg-[var(--unknown-bg)] text-[var(--dim)]"
-                }`}
-              >
-                {state === "done" ? "✓" : n}
-              </span>
-              <span className={`text-lg ${state === "waiting" ? "text-[var(--dim)]" : "font-semibold"}`}>
-                {label}{state === "active" ? "…" : ""}
-              </span>
-              <span className="ml-auto font-mono text-sm text-[var(--dim)]">{n}/3</span>
-            </li>
-          );
-        })}
-      </ol>
-    </section>
-  );
-}
-
-function HistoryItem({ row, onOpen, onDelete }: { row: HistoryRow; onOpen: () => void; onDelete: () => void }) {
-  const verdict = row.verdict ?? "aman";
-  const parts = [
-    row.dangerCount + row.possibleCount === 0
-      ? "tanpa CVE cocok"
-      : `${row.dangerCount + row.possibleCount} CVE`,
-    row.kevCount > 0 ? `${row.kevCount} KEV` : null,
-    formatTime(row.createdAt),
-  ].filter(Boolean);
-  const sevColor =
-    verdict === "bahaya" ? "var(--danger)" : verdict === "aman" ? "var(--safe)" : "var(--warning)";
-  return (
-    <li className="group relative flex items-center gap-3 rounded-2xl px-3 py-2.5 transition hover:bg-white/[0.07]">
-      <span
-        aria-hidden
-        className="absolute bottom-2 left-0 top-2 w-[3px] rounded-full"
-        style={{ background: sevColor, boxShadow: row.kevCount > 0 ? `0 0 10px ${sevColor}` : undefined }}
-      />
-      <Favicon url={row.faviconUrl} target={row.target} small />
-      <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left" aria-label={`Buka laporan ${row.target}`}>
-        <span className="block truncate font-mono text-sm font-semibold text-[var(--rail-ink)]">{row.target}</span>
-        <span className="block text-xs text-[var(--rail-dim)]">
-          <span className={`verdict-${verdict} font-bold`}>{verdictWord(verdict)}</span>
-          {" · "}{parts.join(" · ")}
-        </span>
-      </button>
-      <button
-        type="button"
-        onClick={onDelete}
-        aria-label={`Hapus riwayat ${row.target}`}
-        className="shrink-0 rounded-full px-2 text-xs text-[var(--rail-dim)] opacity-70 transition hover:text-[var(--danger)] hover:opacity-100"
-      >
-        Hapus
-      </button>
-    </li>
-  );
-}
-
-function Favicon({ url, target, small = false }: { url: string | null; target: string; small?: boolean }) {
-  const [failed, setFailed] = useState(false);
-  const size = small ? "h-7 w-7 text-xs" : "h-10 w-10 text-base";
-  if (!url || failed) {
-    return (
-      <span aria-hidden className={`font-display flex shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-[var(--accent-2)] to-[var(--accent)] font-bold text-white shadow-[var(--shadow-lift)] ${size}`}>
-        {target.charAt(0).toUpperCase()}
-      </span>
-    );
+  function jumpToFinding(i: number) {
+    document.getElementById(`temuan-${i}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
+
+  const paneGlow = scanning
+    ? "rgba(245,166,35,0.14)"
+    : verdict === "bahaya"
+      ? "rgba(255,53,36,0.16)"
+      : verdict === "kemungkinan"
+        ? "rgba(245,166,35,0.13)"
+        : verdict === "aman"
+          ? "rgba(47,191,143,0.12)"
+          : "rgba(255,255,255,0.07)";
+
   return (
-    <img
-      src={url}
-      alt=""
-      width={small ? 28 : 40}
-      height={small ? 28 : 40}
-      className={`shrink-0 rounded-xl bg-[var(--inset)] object-contain p-1 shadow-[var(--shadow-lift)] ${size}`}
-      onError={() => setFailed(true)}
-      aria-label={`Favicon ${target}`}
-    />
+    <section
+      className="glass-pane h-[620px] sm:h-[660px] xl:h-[calc(100vh-168px)] xl:min-h-[660px]"
+      style={{ "--pane-glow": paneGlow } as CSSProperties}
+      aria-label="Bidang permukaan publik target"
+    >
+      {/* Fraktur yang mengalir */}
+      <svg viewBox="0 0 1000 700" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 h-full w-full" aria-hidden>
+        <defs>
+          <radialGradient id="impact-halo">
+            <stop offset="0%" stopColor={impactColor} stopOpacity={0.5} />
+            <stop offset="45%" stopColor={impactColor} stopOpacity={0.16} />
+            <stop offset="100%" stopColor={impactColor} stopOpacity={0} />
+          </radialGradient>
+          <filter id="crack-glow" x="-20%" y="-20%" width="140%" height="140%">
+            <feGaussianBlur stdDeviation="5" />
+          </filter>
+        </defs>
+        {Array.from({ length: ringCount }, (_, i) => (
+          <circle
+            key={i}
+            cx={IMPACT.x} cy={IMPACT.y} r={52 + i * 58}
+            fill="none"
+            stroke={impactColor}
+            strokeOpacity={0.22 - i * 0.04}
+            strokeWidth={1.1}
+          />
+        ))}
+        {branches.map((b, i) => (
+          <g key={i}>
+            <path
+              d={smoothPath(b.points)} fill="none" stroke={b.color}
+              strokeWidth={b.width + 5} strokeOpacity={0.35}
+              strokeLinecap="round" filter="url(#crack-glow)"
+            />
+            <path
+              className="crack-line"
+              style={{ "--crack-len": 1200, animationDelay: `${i * 110}ms` } as CSSProperties}
+              d={smoothPath(b.points)} fill="none" stroke={b.color}
+              strokeWidth={b.width}
+              strokeLinecap="round"
+            />
+            <circle cx={b.end.x} cy={b.end.y} r={b.kev ? 11 : 8} fill={b.color} opacity={0.25} />
+            <circle cx={b.end.x} cy={b.end.y} r={b.kev ? 5.5 : 4} fill={b.color} />
+          </g>
+        ))}
+        <circle cx={IMPACT.x} cy={IMPACT.y} r={86} fill="url(#impact-halo)" className="halo-breathe" />
+        <circle cx={IMPACT.x} cy={IMPACT.y} r={26} fill="none" stroke={impactColor} strokeWidth={1.3} strokeOpacity={0.65} />
+        <circle cx={IMPACT.x} cy={IMPACT.y} r={6.5} fill={impactColor} className={verdict === "bahaya" || scanning ? "alarm-pulse" : undefined} />
+      </svg>
+
+      {scanning && (
+        <div aria-hidden className="scan-sweep pointer-events-none absolute inset-y-0 left-0 w-36 bg-gradient-to-r from-transparent via-white/[0.09] to-transparent" />
+      )}
+
+      {/* Label cabang melayang di ujung retakan */}
+      {branches.map((b, i) =>
+        b.label ? (
+          <button
+            key={`label-${i}`}
+            type="button"
+            disabled={b.findingIndex === null}
+            onClick={() => b.findingIndex !== null && jumpToFinding(b.findingIndex)}
+            aria-label={b.findingIndex !== null ? `Lihat detail ${b.label}` : b.label}
+            className="chip-in absolute z-20 max-w-[140px] text-left transition-transform duration-300 hover:scale-[1.04] disabled:cursor-default disabled:hover:scale-100 sm:max-w-[200px]"
+            style={{
+              left: `clamp(70px, ${(b.end.x / 1000) * 100}%, calc(100% - 70px))`,
+              top: `clamp(60px, ${(b.end.y / 700) * 100}%, calc(100% - 228px))`,
+              animationDelay: `${350 + i * 110}ms`,
+            }}
+          >
+            <span className={`block translate-y-3 rounded-2xl px-3 py-1.5 font-mono text-[10px] font-semibold leading-snug shadow-[0_10px_24px_-8px_rgba(0,0,0,0.55)] backdrop-blur-md sm:text-[11px] ${b.kev ? "bg-[#ff3524] text-white" : "bg-white/[0.12] text-white ring-1 ring-white/20"}`}>
+              <span className="whitespace-nowrap">{b.label}</span>
+              {b.sub && <span className="hidden font-normal opacity-80 sm:block">{b.sub}</span>}
+            </span>
+          </button>
+        ) : null,
+      )}
+
+      {/* Lapisan yang diperiksa, melayang halus di kaca */}
+      {!result && !scanning && (
+        <div aria-hidden className="pointer-events-none absolute inset-0 z-10 hidden sm:block">
+          {[
+            ["Server & runtime", "header, bukan vonis", "left-10 top-[47%]"],
+            ["CMS, plugin, theme", "path aset + readme", "left-10 top-[63%]"],
+            ["Library JS", "banner berkas → OSV", "right-10 top-[47%] text-right"],
+            ["Script pihak ketiga", "host + SRI", "right-10 top-[63%] text-right"],
+          ].map(([name, note, pos]) => (
+            <span key={name} className={`absolute ${pos}`}>
+              <span className="block text-[13px] font-medium text-white/60">{name}</span>
+              <span className="block text-[12px] text-[var(--pane-dim)]/75">{note}</span>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Kepala bidang: vonis / keadaan */}
+      <div className="absolute left-6 top-6 z-20 max-w-[78%] sm:left-10 sm:top-10">
+        {scanning ? (
+          <>
+            <p className="text-[13px] font-medium text-[var(--pane-dim)]">Target terkunci</p>
+            <p className="evidence-text pt-1 font-mono text-lg font-semibold sm:text-xl">{props.scanTarget}</p>
+            <p className="font-display pt-4 text-[44px] font-bold leading-none sm:text-[60px]">Memindai<span className="text-[#f5a623]">…</span></p>
+          </>
+        ) : result ? (
+          <>
+            <div className="flex items-center gap-3.5">
+              <Favicon url={result.faviconUrl} target={result.target} />
+              <div className="min-w-0">
+                <p className="evidence-text font-mono text-[15px] font-semibold leading-tight sm:text-base">{result.target}</p>
+                {result.pageTitle && <p className="truncate text-[13px] text-[var(--pane-dim)]">{result.pageTitle}</p>}
+              </div>
+            </div>
+            <p
+              className="font-display rise-in pt-5 text-[54px] font-bold leading-[0.98] sm:text-[80px]"
+              style={{ color: PANE_STATUS[result.verdict], textShadow: `0 0 44px ${PANE_STATUS[result.verdict]}55` }}
+            >
+              {verdictWord(result.verdict)}
+            </p>
+            <p className="pt-3 text-[13px] text-[var(--pane-dim)]">
+              Tingkat ancaman {threatLevel(result.verdict)}/4 · {formatTime(result.scannedAt)}
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="text-[13px] font-medium text-[var(--pane-dim)]">Permukaan publik targetmu</p>
+            <p className="font-display pt-4 text-[38px] font-bold leading-[1.04] sm:text-[62px]">
+              Kaca masih<br />utuh<span className="text-[var(--accent)]">.</span>
+            </p>
+            <p className="max-w-[280px] pt-4 text-[14px] leading-relaxed text-[var(--pane-dim)] sm:max-w-[350px] sm:text-[15px]">
+              Masukkan satu domain di bawah. Retakan yang muncul adalah CVE
+              nyata — panjangnya CVSS, tebalnya EPSS, merahnya KEV.
+            </p>
+          </>
+        )}
+      </div>
+
+      {/* Skala ancaman */}
+      <div className="absolute right-6 top-6 z-20 sm:right-10 sm:top-10" aria-hidden>
+        <div className="flex items-end gap-1.5">
+          {[1, 2, 3, 4].map((n) => {
+            const active = scanning ? n <= stage + 1 : result ? n <= threatLevel(result.verdict) : false;
+            return (
+              <span
+                key={n}
+                className="w-2 rounded-full transition-all duration-700"
+                style={{
+                  height: 12 + n * 6,
+                  background: active ? impactColor : "rgba(255,255,255,0.16)",
+                  boxShadow: active ? `0 0 12px ${impactColor}88` : undefined,
+                }}
+              />
+            );
+          })}
+        </div>
+        <p className="pt-2 text-right text-[11px] text-[var(--pane-dim)]">ancaman</p>
+      </div>
+
+      {/* Tahap scan di bidang */}
+      {scanning && (
+        <ol className="absolute bottom-60 left-6 z-20 space-y-2 sm:bottom-48 sm:left-10" aria-label={`Tahap ${stage} dari 3`}>
+          {STAGES.map((label, i) => {
+            const n = i + 1;
+            const state = n < stage ? "done" : n === stage ? "active" : "waiting";
+            return (
+              <li key={label} className={`flex items-center gap-2.5 text-[13px] transition-colors duration-500 ${state === "waiting" ? "text-[var(--pane-dim)]/55" : state === "active" ? "font-medium text-white" : "text-[#2fbf8f]"}`}>
+                <span aria-hidden className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] ${state === "active" ? "bg-white/15" : state === "done" ? "bg-[#2fbf8f]/15" : "bg-white/[0.06]"}`}>
+                  {state === "done" ? "✓" : n}
+                </span>
+                {label}{state === "active" ? "…" : ""}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+
+      {/* Form melayang di dasar kaca */}
+      <div className="absolute inset-x-4 bottom-4 z-20 rounded-[24px] bg-black/35 px-5 pb-4 pt-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_18px_36px_-16px_rgba(0,0,0,0.6)] backdrop-blur-xl sm:inset-x-6 sm:bottom-6 sm:px-6">
+        <form onSubmit={props.onSubmit}>
+          <label htmlFor="celah-target" className="text-[13px] font-medium text-[var(--pane-dim)]">
+            Domain atau URL publik
+          </label>
+          <div className="mt-2.5 flex gap-2.5">
+            <input
+              {...FIELDS.scanStart.target}
+              id="celah-target"
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder="example.com"
+              value={props.target}
+              onChange={(e) => props.setTarget(e.target.value)}
+              disabled={scanning}
+              className="min-w-0 flex-1 rounded-2xl bg-white/[0.09] px-4.5 py-3.5 font-mono text-[15px] text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)] outline-none transition-shadow placeholder:text-[var(--pane-dim)] focus:shadow-[inset_0_0_0_1.5px_rgba(255,255,255,0.45)] disabled:opacity-60"
+            />
+            <button
+              type="submit"
+              disabled={scanning}
+              className="font-display shrink-0 rounded-2xl bg-[var(--accent)] px-7 py-3.5 text-[17px] font-bold text-white shadow-[0_14px_28px_-10px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] hover:shadow-[0_18px_32px_-10px_rgba(232,50,30,0.7)] active:translate-y-0 active:scale-[0.98] disabled:opacity-60 disabled:hover:translate-y-0 sm:px-10"
+            >
+              {scanning ? "Memindai…" : "Scan"}
+            </button>
+          </div>
+        </form>
+        {props.inputError && (
+          <p role="alert" className="rise-in mt-3 rounded-2xl bg-[#3a1d18]/85 px-4 py-3 text-sm leading-relaxed text-[#ffb4a2] ring-1 ring-[#ff7a6e]/30">
+            {props.inputError}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5 pt-3" role="group" aria-label="Target contoh">
+          <span className="pr-1 text-[12px] text-[var(--pane-dim)]">Coba:</span>
+          {EXAMPLES.map((ex) => (
+            <button
+              key={ex}
+              type="button"
+              disabled={scanning}
+              onClick={() => { props.setTarget(ex); props.runScan(ex); }}
+              aria-label={ex}
+              className="rounded-full bg-white/[0.07] px-3.5 py-1.5 font-mono text-[11px] leading-tight text-white/85 ring-1 ring-white/10 transition-all duration-300 hover:bg-white/[0.16] hover:text-white disabled:opacity-60 sm:text-[12px]"
+            >
+              {ex.replace("getbootstrap.com/docs/3.4/", "bootstrap 3.4")}
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
   );
 }
 
-function Report({ result }: { result: ScanResult }) {
+function RailHeading({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <h2 className="font-display text-[19px] font-bold">{children}</h2>
+      {aside}
+    </div>
+  );
+}
+
+function VerdictRail({ result }: { result: ScanResult }) {
   const [copied, setCopied] = useState(false);
   const confirmed = result.findings.filter((f) => f.confidence === "terkonfirmasi").length;
   const possible = result.findings.length - confirmed;
   const kevCount = result.findings.filter((f) => f.kev).length;
   const counts: Record<ComponentStatus, number> = { bahaya: 0, kemungkinan: 0, belum: 0, aman: 0 };
   for (const c of result.components) counts[componentStatus(c, result.findings)] += 1;
-  const totalComponents = Math.max(1, result.components.length);
 
   const summary =
     result.verdict === "belum"
@@ -743,7 +616,6 @@ function Report({ result }: { result: ScanResult }) {
       setCopied(false);
     }
   }
-
   function downloadJson() {
     const blob = new Blob([JSON.stringify(result, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -754,261 +626,284 @@ function Report({ result }: { result: ScanResult }) {
     URL.revokeObjectURL(url);
   }
 
-  const strip: { label: string; value: number; cls: string }[] = [
-    { label: "Bahaya", value: counts.bahaya, cls: "verdict-bahaya" },
-    { label: "Kemungkinan", value: counts.kemungkinan, cls: "verdict-kemungkinan" },
-    { label: "Belum terverifikasi", value: counts.belum, cls: "verdict-belum" },
-    { label: "Tidak terdampak", value: counts.aman, cls: "verdict-aman" },
-    { label: "CVE terkonfirmasi", value: confirmed, cls: "" },
-    { label: "Dieksploitasi (KEV)", value: kevCount, cls: kevCount ? "verdict-bahaya" : "" },
+  const metrics: { label: string; value: number; cls: string }[] = [
+    { label: "Bahaya", value: counts.bahaya, cls: counts.bahaya ? "verdict-bahaya" : "" },
+    { label: "Kemungkinan", value: counts.kemungkinan, cls: counts.kemungkinan ? "verdict-kemungkinan" : "" },
+    { label: "Belum terverifikasi", value: counts.belum, cls: "" },
+    { label: "Tidak terdampak", value: counts.aman, cls: "" },
+    { label: "CVE terkonfirmasi", value: confirmed, cls: confirmed ? "verdict-bahaya" : "" },
+    { label: "KEV aktif", value: kevCount, cls: kevCount ? "verdict-bahaya" : "" },
+  ];
+  const meta: [string, string][] = [
+    ["URL final", result.finalUrl],
+    ["Status HTTP", String(result.httpStatus)],
+    ["Waktu scan", formatTime(result.scannedAt)],
+    ["Durasi", formatDuration(result.durationMs)],
+    ["Server", result.serverHeader ?? "tidak diumumkan"],
+    ["Aset dirujuk", result.assetCount ? `${result.assetCount} aset` : "tidak tercatat"],
+    ["Bukti aset diperiksa", result.assetChecksCount ? `${result.assetChecksCount} berkas` : "tidak ada"],
+    ["Komponen terdeteksi", `${result.components.length} komponen`],
   ];
 
-  const alert = alertOf(false, result);
   return (
-    <section className="celah-rise" aria-label={`Laporan insiden ${result.target}`}>
-      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs uppercase tracking-[0.16em] text-[var(--dim)]">
-        <BeaconDot level={alert} size="h-2.5 w-2.5" />
-        <span>Laporan insiden · perimeter publik</span>
-        <span className="tabular-nums normal-case tracking-normal">{formatTime(result.scannedAt)}</span>
-        <span
-          className="ml-auto rounded-full px-3 py-1 font-bold tracking-widest"
-          style={{ color: ALERT[alert].color, background: ALERT[alert].bg }}
-        >
-          Ancaman {ALERT[alert].word}
-        </span>
-      </p>
-      <div className="relative mt-6 inline-block max-w-full">
-        <LockCorners color={ALERT[alert].color} />
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] px-4 py-3">
-          <Favicon url={result.faviconUrl} target={result.target} />
-          <span className="min-w-0">
-            <span className="block font-mono text-[11px] uppercase tracking-[0.18em] text-[var(--dim)]">
-              Target terkunci
-            </span>
-            <span className="evidence-text block font-mono text-xl font-bold leading-tight">{result.target}</span>
-          </span>
-          {result.pageTitle && <span className="text-[var(--dim)]">{result.pageTitle}</span>}
-        </div>
-      </div>
-      <p className={`celah-stamp font-display pt-6 text-6xl font-extrabold leading-[0.95] sm:text-7xl verdict-${result.verdict}`} style={{ textShadow: "0 18px 44px color-mix(in srgb, currentColor 28%, transparent)" }}>
-        {verdictWord(result.verdict)}
-      </p>
-      <p className="max-w-[640px] pt-4 text-lg leading-relaxed text-[var(--dim)]">{summary}</p>
-      <div className="max-w-[520px] pt-7">
-        <ThreatScale level={alert} />
-      </div>
+    <section className="soft-surface rise-in px-6 py-6" aria-label={`Ringkasan ${result.target}`}>
+      <RailHeading aside={<span className="text-[12px] text-[var(--dim)]">laporan insiden</span>}>
+        Vonis
+      </RailHeading>
+      <p className="pt-3 text-[15px] leading-relaxed">{summary}</p>
       {kevCount > 0 && (
-        <p
-          role="alert"
-          className="alarm-glow mt-8 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-2xl bg-gradient-to-r from-[var(--danger)] to-[var(--accent)] px-5 py-4 font-semibold text-white"
-        >
-          <svg aria-hidden viewBox="0 0 24 24" className="h-6 w-6 shrink-0" fill="none">
-            <path d="M12 3 L22 20 H2 Z" fill="rgba(255,255,255,0.18)" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
-            <path d="M12 10 V14.5" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
-            <circle cx="12" cy="17.4" r="1.3" fill="currentColor" />
-          </svg>
-          <span>
-            {kevCount} CVE dieksploitasi aktif di dunia nyata (CISA KEV) — penyerang sudah
-            memakai celah ini. Tindak hari ini juga.
-          </span>
+        <p role="alert" className="mt-4 rounded-2xl bg-[var(--danger-bg)] px-4.5 py-3.5 text-[14px] leading-relaxed ring-1 ring-[var(--danger)]/25">
+          <span className="font-bold verdict-bahaya">{kevCount} CVE dieksploitasi aktif (CISA KEV).</span>{" "}
+          Sudah dipakai penyerang di dunia nyata — prioritaskan perbaikannya hari ini.
         </p>
       )}
-
-      {/* Bar proporsi tersegmentasi dari hitungan komponen nyata */}
-      <div
-        className="relative mt-9 flex h-3.5 w-full overflow-hidden rounded-full bg-[var(--unknown-bg)] shadow-[inset_0_1px_4px_rgba(0,0,0,0.18)]"
-        role="img"
-        aria-label={`Proporsi komponen: ${counts.bahaya} bahaya, ${counts.kemungkinan} kemungkinan, ${counts.belum} belum terverifikasi, ${counts.aman} tidak terdampak`}
-      >
-        {(Object.keys(counts) as ComponentStatus[]).map((key) =>
-          counts[key] > 0 ? (
-            <span
-              key={key}
-              style={{ width: `${(counts[key] / totalComponents) * 100}%`, background: STATUS_COLOR[key] }}
-              className="h-full transition-[width] duration-700"
-            />
-          ) : null,
-        )}
-      </div>
-      <dl className="mt-6 grid grid-cols-3 gap-x-4 gap-y-6 rounded-3xl border border-[var(--border)] bg-[var(--surface-2)] px-6 py-6 sm:grid-cols-6">
-        {strip.map((item) => (
-          <div key={item.label}>
-            <dd className={`font-display text-4xl font-extrabold tabular-nums leading-none ${item.cls}`}>{item.value}</dd>
-            <dt className="pt-1 text-xs leading-tight text-[var(--dim)] sm:text-sm">{item.label}</dt>
+      <dl className="grid grid-cols-3 gap-x-3 gap-y-5 pt-6">
+        {metrics.map((m) => (
+          <div key={m.label}>
+            <dd className={`font-display text-[32px] font-bold leading-none tabular-nums ${m.cls}`}>{m.value}</dd>
+            <dt className="pt-1.5 text-[11px] leading-snug text-[var(--dim)]">{m.label}</dt>
           </div>
         ))}
       </dl>
-
-      <dl className="grid grid-cols-2 gap-x-8 gap-y-5 pt-8 sm:grid-cols-4">
-        {[
-          ["URL final", result.finalUrl],
-          ["Status HTTP", String(result.httpStatus)],
-          ["Waktu scan", formatTime(result.scannedAt)],
-          ["Durasi", formatDuration(result.durationMs)],
-          ["Server", result.serverHeader ?? "tidak diumumkan"],
-          ["Aset dirujuk", result.assetCount ? `${result.assetCount} aset` : "tidak tercatat"],
-          ["Bukti aset diperiksa", result.assetChecksCount ? `${result.assetChecksCount} berkas` : "tidak ada"],
-          ["Komponen terdeteksi", `${result.components.length} komponen`],
-        ].map(([k, v]) => (
-          <div key={k} className="min-w-0">
-            <dt className="text-sm text-[var(--dim)]">{k}</dt>
-            <dd className="evidence-text pt-0.5 font-mono text-sm font-semibold">{v}</dd>
+      <dl className="mt-5 rounded-2xl bg-[var(--inset)] px-4.5 py-2">
+        {meta.map(([k, v]) => (
+          <div key={k} className="flex items-baseline justify-between gap-4 border-b border-[var(--border)] py-2.5 last:border-b-0">
+            <dt className="shrink-0 text-[12px] text-[var(--dim)]">{k}</dt>
+            <dd className="evidence-text text-right font-mono text-[12px] font-semibold">{v}</dd>
           </div>
         ))}
       </dl>
-      <div className="flex flex-wrap gap-3 pt-7">
+      <div className="flex gap-2.5 pt-5">
         <button
           type="button"
           onClick={copySummary}
-          className="lift-hover rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-5 py-2.5 text-sm font-semibold hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+          className="flex-1 rounded-2xl bg-[var(--text)] px-4 py-3 text-sm font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] active:translate-y-0"
         >
-          {copied ? "Ringkasan tersalin ✓" : "Salin ringkasan"}
+          {copied ? "Tersalin ✓" : "Salin ringkasan"}
         </button>
         <button
           type="button"
           onClick={downloadJson}
-          className="lift-hover rounded-full border border-[var(--border)] bg-[var(--surface-2)] px-5 py-2.5 text-sm font-semibold hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+          className="flex-1 rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-soft)] active:translate-y-0"
         >
           Unduh JSON
         </button>
       </div>
+    </section>
+  );
+}
 
+function HistoryRail(props: {
+  history: ReturnType<typeof useQuery<ApiResponse<typeof api, "listScans">>>;
+  onOpen: (id: number) => void;
+  onDelete: (id: number) => void;
+}) {
+  const { history } = props;
+  return (
+    <section className="soft-surface mt-5 px-6 py-6" aria-label="Riwayat scan">
+      <RailHeading
+        aside={
+          history.data && history.data.scans.length > 0 ? (
+            <span className="text-[12px] text-[var(--dim)]">
+              {history.data.scans.length} laporan
+              {history.data.scans.some((s) => s.kevCount > 0)
+                ? ` · ${history.data.scans.reduce((n, s) => n + s.kevCount, 0)} KEV`
+                : ""}
+            </span>
+          ) : undefined
+        }
+      >
+        Arsip insiden
+      </RailHeading>
+      {history.isPending && <p className="py-4 text-sm text-[var(--dim)]">Memuat riwayat…</p>}
+      {history.error && <p className="py-4 text-sm text-[var(--dim)]">Riwayat tidak bisa dimuat.</p>}
+      {history.data && history.data.scans.length === 0 && (
+        <p className="py-4 text-sm leading-relaxed text-[var(--dim)]">
+          Belum ada scan. Hasil scan pertamamu tersimpan di sini.
+        </p>
+      )}
+      {history.data && history.data.scans.length > 0 && (
+        <ul className="pt-2">
+          {history.data.scans.map((row) => (
+            <HistoryItem key={row.id} row={row} onOpen={() => props.onOpen(row.id)} onDelete={() => props.onDelete(row.id)} />
+          ))}
+        </ul>
+      )}
+      <p className="mt-4 border-t border-[var(--border)] pt-4 text-[12px] leading-relaxed text-[var(--dim)]">
+        CVE yang dicocokkan baru library JS (OSV). WordPress, PHP, dan server
+        terdeteksi beserta buktinya, statusnya belum terverifikasi — bukan aman.
+      </p>
+    </section>
+  );
+}
+
+function HistoryItem({ row, onOpen, onDelete }: { row: HistoryRow; onOpen: () => void; onDelete: () => void }) {
+  const verdict = row.verdict ?? "aman";
+  const parts = [
+    row.dangerCount + row.possibleCount === 0 ? "tanpa CVE cocok" : `${row.dangerCount + row.possibleCount} CVE`,
+    row.kevCount > 0 ? `${row.kevCount} KEV` : null,
+    formatTime(row.createdAt),
+  ].filter(Boolean);
+  return (
+    <li className="-mx-3 flex items-center gap-3 rounded-2xl px-3 py-3 transition-colors duration-300 hover:bg-[var(--inset)]">
+      <span aria-hidden className="h-9 w-1 shrink-0 rounded-full" style={{ background: STATUS_COLOR[verdict] }} />
+      <Favicon url={row.faviconUrl} target={row.target} small />
+      <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left" aria-label={`Buka laporan ${row.target}`}>
+        <span className="block truncate font-mono text-[13px] font-semibold">{row.target}</span>
+        <span className="block pt-0.5 text-xs text-[var(--dim)]">
+          <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict)}</span>
+          {" · "}{parts.join(" · ")}
+        </span>
+      </button>
+      <button
+        type="button"
+        onClick={onDelete}
+        aria-label={`Hapus riwayat ${row.target}`}
+        className="shrink-0 rounded-full px-2.5 py-1 text-xs text-[var(--dim)] transition-colors duration-300 hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+      >
+        Hapus
+      </button>
+    </li>
+  );
+}
+
+function Favicon({ url, target, small = false }: { url: string | null; target: string; small?: boolean }) {
+  const [failed, setFailed] = useState(false);
+  const size = small ? "h-6 w-6 text-[11px]" : "h-9 w-9 text-sm";
+  if (!url || failed) {
+    return (
+      <span aria-hidden className={`flex shrink-0 items-center justify-center rounded-xl bg-[var(--unknown-bg)] font-semibold text-[var(--dim)] ${size}`}>
+        {target.charAt(0).toUpperCase()}
+      </span>
+    );
+  }
+  return (
+    <img
+      src={url}
+      alt=""
+      width={small ? 24 : 36}
+      height={small ? 24 : 36}
+      className={`shrink-0 rounded-xl bg-[var(--surface-2)] object-contain p-0.5 ${size}`}
+      onError={() => setFailed(true)}
+      aria-label={`Favicon ${target}`}
+    />
+  );
+}
+
+/* Ledger bukti: satu permukaan di bawah bidang kaca. */
+function Ledger({ result }: { result: ScanResult }) {
+  const kevCount = result.findings.filter((f) => f.kev).length;
+  return (
+    <main className="soft-surface rise-in mt-5 px-6 py-7 sm:px-9 sm:py-8" aria-label={`Laporan ${result.target}`}>
       {result.findings.length > 0 && (
-        <>
-          <SectionHeading
-            aside={
-              <span className="font-mono text-sm text-[var(--dim)]">
-                {result.findings.length} jalur intrusi
-                {kevCount > 0 ? <span className="verdict-bahaya font-bold"> · {kevCount} KEV aktif</span> : ""}
-              </span>
-            }
-          >
-            Temuan CVE
-          </SectionHeading>
-          <div className="space-y-4">
+        <section aria-label="Temuan CVE">
+          <div className="flex flex-wrap items-baseline justify-between gap-3">
+            <h2 className="font-display text-[24px] font-bold">
+              Cabang retak — temuan CVE
+            </h2>
+            <span className="text-[13px] text-[var(--dim)]">
+              {result.findings.length} temuan
+              {kevCount > 0 && <span className="font-semibold verdict-bahaya"> · {kevCount} KEV aktif</span>}
+            </span>
+          </div>
+          <p className="pt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+            <span className="font-semibold text-[var(--text)]">Terkonfirmasi</span> versi terbukti dari berkas nyata ·{" "}
+            <span className="font-semibold text-[var(--text)]">Kemungkinan</span> versi dari nama file/path ·{" "}
+            <span className="font-semibold text-[var(--text)]">Belum terverifikasi</span> belum bisa dicocokkan ke CVE ·{" "}
+            <span className="font-semibold text-[var(--text)]">Tidak terdampak</span> sudah diperiksa, tidak ada CVE cocok.
+          </p>
+          <div>
             {result.findings.map((f, i) => (
-              <FindingRow key={`${f.component}-${f.cveId}`} finding={f} defaultOpen={i === 0} priority={i + 1} />
+              <FindingRow key={`${f.component}-${f.cveId}`} finding={f} defaultOpen={i === 0} priority={i + 1} index={i} />
             ))}
           </div>
-        </>
+        </section>
       )}
-
       <StackTable result={result} />
       <SurfaceSection result={result} />
-
       {result.notes.map((note) => (
         <p key={note} className="pt-4 text-sm text-[var(--dim)]">{note}</p>
       ))}
-    </section>
+    </main>
+  );
+}
+
+function SectionHeading({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 pt-12">
+      <h2 className="font-display text-[24px] font-bold">{children}</h2>
+      {aside}
+    </div>
   );
 }
 
 function DetailItem({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex gap-3 border-t border-[var(--border)] py-3 first:border-t-0">
-      <span className="w-28 shrink-0 text-sm text-[var(--dim)] sm:w-44">{label}</span>
-      <span className="evidence-text min-w-0 flex-1 text-sm">{children}</span>
+    <div className="flex gap-5 border-t border-[var(--border)] py-3.5 first:border-t-0">
+      <span className="w-28 shrink-0 pt-0.5 text-[12px] font-medium text-[var(--dim)] sm:w-44">{label}</span>
+      <span className="evidence-text min-w-0 flex-1 text-sm leading-relaxed">{children}</span>
     </div>
   );
 }
 
-function CvssMeter({ value }: { value: number }) {
-  const filled = Math.round(value);
-  // Zona bahaya terbaca dari posisi segmen: 1-3 aman, 4-6 waspada, 7-8 tinggi, 9-10 kritis.
-  const zone = (i: number) =>
-    i >= 8 ? "var(--danger)" : i >= 6 ? "var(--accent)" : i >= 3 ? "var(--warning)" : "var(--safe)";
-  return (
-    <span className="flex items-center gap-2" role="img" aria-label={`CVSS ${value.toFixed(1)} dari 10${value >= 9 ? ", zona kritis" : value >= 7 ? ", zona tinggi" : ""}`}>
-      <span className="flex gap-[2px]" aria-hidden>
-        {Array.from({ length: 10 }, (_, i) => (
-          <span
-            key={i}
-            className="w-[6px] rounded-full"
-            style={{
-              height: 6 + i * 1.1,
-              background: zone(i),
-              opacity: i < filled ? 1 : 0.18,
-              boxShadow: i < filled && i >= 6 ? `0 0 6px ${zone(i)}` : undefined,
-              alignSelf: "flex-end",
-            }}
-          />
-        ))}
-      </span>
-      <span className="font-mono text-sm font-semibold">{value.toFixed(1)}</span>
-      {value >= 9 && <span className="verdict-bahaya font-mono text-[11px] font-bold uppercase tracking-widest">kritis</span>}
-    </span>
-  );
-}
-
-function EpssMeter({ value }: { value: number }) {
-  const color = value >= 0.5 ? "var(--danger)" : value >= 0.1 ? "var(--accent)" : "var(--warning)";
-  return (
-    <span className="flex items-center gap-2" role="img" aria-label={`EPSS ${value.toFixed(2)}${value >= 0.5 ? ", zona bahaya eksploitasi" : ""}`}>
-      <span className="relative h-2 w-24 rounded-full bg-[var(--unknown-bg)]" aria-hidden>
-        {/* Zona bahaya EPSS >= 0,50 ditandai garis batas */}
-        <span className="absolute bottom-0 right-0 top-0 w-1/2 rounded-r-full bg-[var(--danger)] opacity-15" />
-        <span className="absolute -bottom-[3px] -top-[3px] left-1/2 w-[2px] rounded bg-[var(--danger)] opacity-70" />
-        <span className="relative block h-full rounded-full transition-[width] duration-700" style={{ width: `${Math.max(2, value * 100)}%`, background: color, boxShadow: `0 0 8px ${color}` }} />
-      </span>
-      <span className="font-mono text-sm font-semibold">{value.toFixed(2)}</span>
-    </span>
-  );
-}
-
-function FindingRow({ finding: f, defaultOpen, priority }: { finding: Finding; defaultOpen: boolean; priority: number }) {
+function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Finding; defaultOpen: boolean; priority: number; index: number }) {
   const confirmed = f.confidence === "terkonfirmasi";
   const actNow = f.kev || (priority === 1 && confirmed);
+  const branchColor = f.kev ? "#ff3524" : confirmed ? "#ff7a4d" : "#f5a623";
   return (
-    <article
-      className={`lift-hover overflow-hidden rounded-3xl border bg-[var(--surface-2)] ${f.kev ? "alarm-glow border-[var(--danger)]/50" : "border-[var(--border)]"}`}
-    >
+    <article id={`temuan-${index}`} className="-mx-3 scroll-mt-4 rounded-3xl px-3 transition-colors duration-300 hover:bg-[var(--inset)] sm:-mx-4 sm:px-4">
       <details open={defaultOpen} className="group">
-        <summary className="cursor-pointer list-none px-6 py-6 transition-colors hover:bg-[var(--surface)] [&::-webkit-details-marker]:hidden">
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <FindingBranch finding={f} />
-            {actNow && (
-              <span className="rounded-md bg-[var(--danger)] px-2.5 py-1 font-mono text-[11px] font-bold uppercase tracking-widest text-white">
-                Prioritas {String(priority).padStart(2, "0")} · tindak sekarang
+        <summary className="cursor-pointer list-none py-6 [&::-webkit-details-marker]:hidden">
+          <span className="flex items-start gap-4 sm:gap-6">
+            <span className="flex w-[76px] shrink-0 flex-col items-start">
+              <svg viewBox="0 0 76 26" className="mb-1.5 h-[26px] w-[76px]" aria-hidden>
+                <path
+                  d={smoothPath(`2,13 ${18 + (f.cvss ?? 4) * 2},${13 - (f.cvss ?? 4)} ${34 + (f.cvss ?? 4) * 3.4},${10 + hashSeed(f.cveId) * 8} ${Math.min(74, 30 + (f.cvss ?? 4) * 5)},${6 + hashSeed(f.cveId + "y") * 14}`)}
+                  fill="none" stroke={branchColor} strokeWidth={1.4 + (f.epss ?? 0.08) * 3.4} strokeLinecap="round"
+                />
+                <circle cx={2} cy={13} r={3} fill={branchColor} />
+              </svg>
+              <span className={`font-display text-[36px] font-bold leading-none ${confirmed ? "verdict-bahaya" : "verdict-kemungkinan"}`}>
+                {f.cvss !== null ? f.cvss.toFixed(1) : "—"}
               </span>
-            )}
-            <span className={`rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wider ${confirmed ? "bg-[var(--danger-bg)] verdict-bahaya" : "bg-[var(--warning-bg)] verdict-kemungkinan"}`}>
-              {confirmed ? "▲ Terkonfirmasi" : "◆ Kemungkinan"}
+              <span className="pt-1.5 text-[11px] text-[var(--dim)]">CVSS</span>
             </span>
-            <span className="text-lg font-bold">
-              {f.component} <span className="font-mono text-base font-semibold">{f.version}</span>
+            <span className="min-w-0 flex-1">
+              <span className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                <span className="font-display text-[19px] font-bold">
+                  {f.component} <span className="font-mono text-sm font-semibold">{f.version}</span>
+                </span>
+                <span
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${confirmed ? "verdict-bahaya" : "verdict-kemungkinan"}`}
+                  style={{ background: confirmed ? "var(--danger-bg)" : "var(--warning-bg)" }}
+                >
+                  {confirmed ? "▲ Terkonfirmasi" : "◆ Kemungkinan"}
+                </span>
+                {f.kev && (
+                  <span className="rounded-full bg-[var(--danger)] px-3 py-1 text-[11px] font-bold text-white shadow-[0_8px_16px_-8px_rgba(217,45,32,0.7)]">
+                    KEV · dieksploitasi aktif
+                  </span>
+                )}
+                {actNow && <span className="text-[12px] font-bold verdict-bahaya">Prioritas {priority}</span>}
+                <span className="ml-auto rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] transition-colors group-hover:text-[var(--text)] group-open:hidden">Detail +</span>
+                <span className="ml-auto hidden rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] group-open:inline">Tutup −</span>
+              </span>
+              <span className="block max-w-[760px] pt-2 leading-relaxed">{f.summary}</span>
+              <span className="flex flex-wrap items-baseline gap-x-5 gap-y-1 pt-3 text-sm text-[var(--dim)]">
+                <span className="font-mono font-semibold text-[var(--text)]">{f.cveId}</span>
+                {f.severityLabel && <span>{f.severityLabel}</span>}
+                {f.epss !== null && (
+                  <span>EPSS <span className="font-mono font-semibold text-[var(--text)]">{f.epss.toFixed(2)}</span></span>
+                )}
+                {f.fixedVersion && (
+                  <span>Perbaiki ke <span className="font-mono font-semibold text-[var(--safe)]">{f.fixedVersion}+</span></span>
+                )}
+              </span>
             </span>
-            {f.kev && (
-              <span className="rounded-full bg-gradient-to-r from-[var(--danger)] to-[var(--accent)] px-3 py-1 text-xs font-bold uppercase tracking-wider text-white shadow-[0_8px_20px_-8px_var(--danger)]">
-                KEV · dieksploitasi aktif
-              </span>
-            )}
-            <span className="ml-auto text-sm font-medium text-[var(--dim)] group-open:hidden">Detail +</span>
-            <span className="ml-auto hidden text-sm font-medium text-[var(--dim)] group-open:inline">Tutup −</span>
-          </span>
-          <span className="block max-w-[760px] pt-2 text-base leading-relaxed">{f.summary}</span>
-          <span className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-3">
-            <span className="font-mono text-sm font-semibold">{f.cveId}</span>
-            {f.cvss !== null && (
-              <span className="flex items-center gap-2 text-sm text-[var(--dim)]">
-                CVSS{f.severityLabel ? ` ${f.severityLabel}` : ""} <CvssMeter value={f.cvss} />
-              </span>
-            )}
-            {f.epss !== null && (
-              <span className="flex items-center gap-2 text-sm text-[var(--dim)]">
-                EPSS <EpssMeter value={f.epss} />
-              </span>
-            )}
-            {f.fixedVersion && (
-              <span className="text-sm">
-                Perbaiki ke <span className="font-mono font-semibold text-[var(--safe)]">{f.fixedVersion}+</span>
-              </span>
-            )}
           </span>
         </summary>
-        <div className="mx-4 mb-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-5 py-2 sm:mx-6 sm:mb-6">
-          <DetailItem label="Bukti forensik">
-            <span className="font-mono">{f.evidence}</span>
-          </DetailItem>
+        <div className="detail-body pb-5 pl-0 sm:pl-[100px]">
+          <DetailItem label="Bukti versi"><span className="font-mono">{f.evidence}</span></DetailItem>
           <DetailItem label="Rentang terdampak">
             {f.affectedRange ? <span className="font-mono">{f.affectedRange}</span> : "tidak disediakan sumber data"}
           </DetailItem>
@@ -1019,9 +914,7 @@ function FindingRow({ finding: f, defaultOpen, priority }: { finding: Finding; d
                 {f.severityLabel ? ` (${f.severityLabel})` : ""}
                 {f.cvssVector && <span className="block font-mono text-[var(--dim)]">{f.cvssVector}</span>}
               </>
-            ) : (
-              "skor tidak tersedia"
-            )}
+            ) : "skor tidak tersedia"}
           </DetailItem>
           <DetailItem label="EPSS">
             {f.epss !== null ? (
@@ -1029,18 +922,14 @@ function FindingRow({ finding: f, defaultOpen, priority }: { finding: Finding; d
                 {f.epss.toFixed(3)} probabilitas eksploitasi 30 hari
                 {f.epssPercentile !== null && <> · persentil {(f.epssPercentile * 100).toFixed(1).replace(".", ",")}</>}
               </>
-            ) : (
-              "tidak tersedia"
-            )}
+            ) : "tidak tersedia"}
           </DetailItem>
           <DetailItem label="CISA KEV">
             {f.kev ? (
-              <span className="verdict-bahaya font-semibold">
+              <span className="font-semibold verdict-bahaya">
                 Terdaftar, dieksploitasi aktif{f.kevDateAdded ? ` sejak ${formatDate(f.kevDateAdded)}` : ""}
               </span>
-            ) : (
-              "tidak terdaftar"
-            )}
+            ) : "tidak terdaftar"}
           </DetailItem>
           <DetailItem label="Perbaikan">
             {f.fixedVersion ? (
@@ -1068,7 +957,7 @@ function FindingRow({ finding: f, defaultOpen, priority }: { finding: Finding; d
                     href={r.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="evidence-text font-mono text-[var(--accent)] underline decoration-[var(--border)] underline-offset-4"
+                    className="evidence-text font-mono text-[var(--link)] underline decoration-[var(--border)] underline-offset-4"
                   >
                     {r.type.toLowerCase()} · {r.url.replace(/^https?:\/\//, "")}
                   </a>
@@ -1097,17 +986,15 @@ function StackTable({ result }: { result: ScanResult }) {
     <>
       <SectionHeading
         aside={
-          <div className="flex gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface-2)] p-1.5" role="group" aria-label="Urutkan stack">
+          <div className="flex rounded-full bg-[var(--surface-2)] p-1" role="group" aria-label="Urutkan stack">
             {(["risiko", "nama", "lapisan"] as SortMode[]).map((mode) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => setSort(mode)}
                 aria-pressed={sort === mode}
-                className={`rounded-full px-4 py-1.5 text-sm font-semibold capitalize transition ${
-                  sort === mode
-                    ? "bg-[var(--text)] text-[var(--ground)] shadow-[var(--shadow-lift)]"
-                    : "text-[var(--dim)] hover:text-[var(--accent)]"
+                className={`rounded-full px-4 py-1.5 text-[13px] font-semibold capitalize transition-all duration-300 ${
+                  sort === mode ? "bg-[var(--surface)] text-[var(--text)] shadow-[var(--shadow-soft)]" : "text-[var(--dim)] hover:text-[var(--text)]"
                 }`}
               >
                 {mode}
@@ -1119,7 +1006,7 @@ function StackTable({ result }: { result: ScanResult }) {
         Stack terekspos
       </SectionHeading>
       {rows.length === 0 ? (
-        <p className="py-6 text-[var(--dim)]">
+        <p className="py-4 text-[var(--dim)]">
           Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.
         </p>
       ) : (
@@ -1132,17 +1019,17 @@ function StackTable({ result }: { result: ScanResult }) {
             <col className="w-[30%] sm:w-auto" />
           </colgroup>
           <thead>
-            <tr className="text-sm text-[var(--dim)]">
-              <th scope="col" className="py-3 pr-3 font-semibold">Komponen</th>
-              <th scope="col" className="hidden py-3 pr-3 font-semibold sm:table-cell">Lapisan</th>
-              <th scope="col" className="py-3 pr-3 font-semibold">Versi</th>
-              <th scope="col" className="hidden py-3 pr-3 font-semibold md:table-cell">Keyakinan</th>
-              <th scope="col" className="py-3 font-semibold">Status CVE</th>
+            <tr className="border-b border-[var(--border)] text-[12px] text-[var(--dim)]">
+              <th scope="col" className="py-3.5 pr-3 font-medium">Komponen</th>
+              <th scope="col" className="hidden py-3.5 pr-3 font-medium sm:table-cell">Lapisan</th>
+              <th scope="col" className="py-3.5 pr-3 font-medium">Versi</th>
+              <th scope="col" className="hidden py-3.5 pr-3 font-medium md:table-cell">Keyakinan</th>
+              <th scope="col" className="py-3.5 font-medium">Status CVE</th>
             </tr>
           </thead>
           <tbody>
             {rows.map(({ c, status }) => (
-              <tr key={`${c.kind}-${c.name}`} className="border-t border-[var(--border)] align-top transition-colors hover:bg-[var(--surface-2)]">
+              <tr key={`${c.kind}-${c.name}`} className="border-b border-[var(--border)] align-top transition-colors hover:bg-[var(--inset)]">
                 <td className="py-3.5 pr-3">
                   <span className="font-semibold">{c.name}</span>
                   <span className="evidence-text block pt-0.5 font-mono text-xs leading-relaxed text-[var(--dim)]">{c.evidence}</span>
@@ -1155,7 +1042,10 @@ function StackTable({ result }: { result: ScanResult }) {
                 <td className="py-3.5 pr-3 font-mono text-sm font-semibold">{c.version ?? "—"}</td>
                 <td className="hidden py-3.5 pr-3 text-sm capitalize text-[var(--dim)] md:table-cell">{c.versionConfidence}</td>
                 <td className="py-3.5">
-                  <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold verdict-${status}`} style={{ background: status === "bahaya" ? "var(--danger-bg)" : status === "kemungkinan" ? "var(--warning-bg)" : status === "aman" ? "var(--safe-bg)" : "var(--unknown-bg)" }}>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold verdict-${status}`}
+                    style={{ background: STATUS_BG[status] }}
+                  >
                     <span aria-hidden>{STATUS_SHAPE[status]}</span>
                     {STATUS_WORD[status]}
                   </span>
@@ -1178,12 +1068,12 @@ function SurfaceSection({ result }: { result: ScanResult }) {
       <SectionHeading
         aside={
           headers.length > 0 ? (
-            <span className="font-mono text-sm text-[var(--dim)]">
-              header pertahanan {presentCount}/{headers.length}
+            <span className="text-[13px] text-[var(--dim)]">
+              Header keamanan {presentCount}/{headers.length}
               {presentCount < headers.length ? (
-                <span className="verdict-kemungkinan font-bold"> · {headers.length - presentCount} celah</span>
+                <span className="font-semibold verdict-kemungkinan"> · {headers.length - presentCount} belum ada</span>
               ) : (
-                <span className="verdict-aman font-bold"> · lengkap</span>
+                <span className="font-semibold verdict-aman"> · lengkap</span>
               )}
             </span>
           ) : undefined
@@ -1191,10 +1081,10 @@ function SurfaceSection({ result }: { result: ScanResult }) {
       >
         Permukaan publik
       </SectionHeading>
-      <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface-2)] px-6 py-3">
+      <div className="pb-2">
         <DetailItem label="Sertifikat TLS">
           {!isHttps ? (
-            <span className="verdict-bahaya font-semibold">Tidak ada — halaman dilayani lewat HTTP</span>
+            <span className="font-semibold verdict-bahaya">Tidak ada — halaman dilayani lewat HTTP</span>
           ) : result.tls ? (
             <>
               {result.tls.issuer ?? "issuer tidak terbaca"}
@@ -1203,19 +1093,17 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 <>
                   {" "}· kedaluwarsa {formatDate(result.tls.validTo)}
                   {result.tls.daysLeft !== null && (
-                    <span className={result.tls.daysLeft < 30 ? "verdict-kemungkinan font-semibold" : ""}>
+                    <span className={result.tls.daysLeft < 30 ? "font-semibold verdict-kemungkinan" : ""}>
                       {" "}({result.tls.daysLeft >= 0 ? `sisa ${result.tls.daysLeft} hari` : `lewat ${-result.tls.daysLeft} hari`})
                     </span>
                   )}
                 </>
               )}
               {!result.tls.authorized && (
-                <span className="verdict-bahaya block font-semibold">Rantai sertifikat tidak terverifikasi</span>
+                <span className="block font-semibold verdict-bahaya">Rantai sertifikat tidak terverifikasi</span>
               )}
             </>
-          ) : (
-            "tidak bisa diambil saat scan ini"
-          )}
+          ) : "tidak bisa diambil saat scan ini"}
         </DetailItem>
 
         {headers.length > 0 && (
@@ -1223,7 +1111,10 @@ function SurfaceSection({ result }: { result: ScanResult }) {
             <span className="flex flex-col gap-1.5">
               {headers.map((h) => (
                 <span key={h.name}>
-                  <span className={`mr-2 inline-block rounded-full px-2.5 py-0.5 text-xs font-bold ${h.present ? "bg-[var(--safe-bg)] text-[var(--safe)]" : "bg-[var(--warning-bg)] text-[var(--warning)]"}`}>
+                  <span
+                    className={`mr-2.5 inline-block rounded-full px-3 py-1 text-[11px] font-semibold ${h.present ? "text-[var(--safe)]" : "text-[var(--warning)]"}`}
+                    style={{ background: h.present ? "var(--safe-bg)" : "var(--warning-bg)" }}
+                  >
                     {h.present ? "✓ Ada" : "◆ Tidak ada"}
                   </span>
                   {HEADER_LABEL[h.name] ?? h.name}
@@ -1237,29 +1128,23 @@ function SurfaceSection({ result }: { result: ScanResult }) {
         )}
 
         <DetailItem label="Redirect">
-          {result.redirectChain.length <= 1 ? (
-            "tidak ada redirect"
-          ) : (
+          {result.redirectChain.length <= 1 ? "tidak ada redirect" : (
             <span className="flex flex-col gap-1 font-mono text-xs">
               {result.redirectChain.map((hop, i) => (
-                <span key={`${hop.url}-${i}`} className="evidence-text">
-                  {hop.status} · {hop.url}
-                </span>
+                <span key={`${hop.url}-${i}`} className="evidence-text">{hop.status} · {hop.url}</span>
               ))}
             </span>
           )}
         </DetailItem>
 
         <DetailItem label="Script pihak ketiga">
-          {result.thirdPartyScripts.length === 0 ? (
-            "tidak ada yang terdeteksi"
-          ) : (
+          {result.thirdPartyScripts.length === 0 ? "tidak ada yang terdeteksi" : (
             <span className="flex flex-col gap-1.5">
               {result.thirdPartyScripts.map((s) => (
                 <span key={s.host}>
                   <span className="font-mono font-semibold">{s.host}</span> · {s.count} script · SRI {s.sriCount}/{s.count}
                   {s.sriCount < s.count && (
-                    <span className="verdict-kemungkinan font-medium"> — sebagian tanpa Subresource Integrity</span>
+                    <span className="font-medium verdict-kemungkinan"> — sebagian tanpa Subresource Integrity</span>
                   )}
                 </span>
               ))}
