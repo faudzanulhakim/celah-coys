@@ -6,7 +6,7 @@ export type VersionConfidence = "kuat" | "sedang" | "tidak diketahui";
 
 export interface Component {
   name: string;
-  kind: "server" | "runtime" | "cms" | "plugin" | "theme" | "library" | "script" | "framework";
+  kind: "server" | "runtime" | "cms" | "plugin" | "theme" | "library" | "script" | "framework" | "build";
   version: string | null;
   versionConfidence: VersionConfidence;
   evidence: string;
@@ -102,7 +102,7 @@ export interface PartialScan {
 }
 
 export interface AssetCheck {
-  type: "js-banner" | "wp-readme" | "wp-theme-css" | "wp-json";
+  type: "js-banner" | "css-banner" | "wp-readme" | "wp-theme-css" | "wp-json";
   url: string;
   componentName: string;
 }
@@ -310,14 +310,108 @@ export async function safeFetch(
 
 // ---------- Fingerprint tahap 1: halaman utama ----------
 
-const LIBRARIES: { name: string; npm: string; fileRx: RegExp; bannerRx: RegExp }[] = [
-  { name: "jQuery", npm: "jquery", fileRx: /jquery[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /jQuery v(\d+\.\d+(?:\.\d+)?)/ },
-  { name: "React", npm: "react", fileRx: /react(?:-dom)?[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /React v(\d+\.\d+(?:\.\d+)?)/ },
-  { name: "Vue", npm: "vue", fileRx: /vue[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /Vue\.js v(\d+\.\d+(?:\.\d+)?)/ },
-  { name: "AngularJS", npm: "angular", fileRx: /angular[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /AngularJS v(\d+\.\d+(?:\.\d+)?)/ },
-  { name: "Lodash", npm: "lodash", fileRx: /lodash[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /lodash[^\n]{0,40}?(\d+\.\d+\.\d+)/i },
-  { name: "Bootstrap", npm: "bootstrap", fileRx: /bootstrap[-./@]?(\d+\.\d+(?:\.\d+)?)?/i, bannerRx: /Bootstrap v(\d+\.\d+(?:\.\d+)?)/ },
+// Katalog deteksi framework/library dari nama file & path aset.
+// Aturan anti-false-positive: token harus muncul sebagai segmen path atau
+// nama file yang khas (bukan substring bebas); token pendek/generik
+// (vue, react, d3, three, ...) wajib di nama file atau pola berversi
+// token@versi / /token/versi/. Versi hanya dari pola berversi itu,
+// query ?ver=, atau banner file (tahap 2). Urutan: yang spesifik dulu
+// (jquery-ui sebelum jquery, vue-router sebelum vue, dst).
+interface LibDef {
+  name: string;
+  npm: string | null;
+  kind: "library" | "framework";
+  tokens: string[];
+  bannerRx?: RegExp;
+  strictFile?: boolean; // token wajib di nama file / pola berversi
+  cssOk?: boolean; // boleh cocok dari <link> CSS
+}
+
+const LIB_DEFS: LibDef[] = [
+  // Framework frontend
+  { name: "Angular", npm: "@angular/core", kind: "framework", tokens: ["@angular/core", "@angular"] },
+  { name: "AngularJS", npm: "angular", kind: "framework", tokens: ["angularjs", "angular"], bannerRx: /AngularJS v(\d+\.\d+\.\d+)/, strictFile: true },
+  { name: "Vue Router", npm: "vue-router", kind: "library", tokens: ["vue-router"] },
+  { name: "Vuex", npm: "vuex", kind: "library", tokens: ["vuex"], bannerRx: /Vuex v(\d+\.\d+\.\d+)/ },
+  { name: "Pinia", npm: "pinia", kind: "library", tokens: ["pinia"] },
+  { name: "Vue", npm: "vue", kind: "framework", tokens: ["vue"], bannerRx: /Vue\.js v(\d+\.\d+\.\d+)/, strictFile: true },
+  { name: "React", npm: "react", kind: "framework", tokens: ["react-dom", "react"], bannerRx: /React v(\d+\.\d+\.\d+)/, strictFile: true },
+  { name: "Svelte", npm: "svelte", kind: "framework", tokens: ["svelte"] },
+  { name: "Preact", npm: "preact", kind: "framework", tokens: ["preact"] },
+  { name: "Lit", npm: "lit", kind: "framework", tokens: ["lit-html", "lit-element", "@lit", "lit"], strictFile: true },
+  { name: "Solid", npm: "solid-js", kind: "framework", tokens: ["solid-js"] },
+  { name: "Alpine.js", npm: "alpinejs", kind: "framework", tokens: ["alpinejs", "alpine"], strictFile: true },
+  { name: "HTMX", npm: "htmx.org", kind: "framework", tokens: ["htmx.org", "htmx"], bannerRx: /version\s*[:=]\s*["'](\d+\.\d+\.\d+)["']/ },
+  { name: "Ember", npm: "ember-source", kind: "framework", tokens: ["ember-source", "ember"], bannerRx: /VERSION\s*=\s*['"](\d+\.\d+\.\d+)['"]/, strictFile: true },
+  { name: "Backbone", npm: "backbone", kind: "framework", tokens: ["backbone"], bannerRx: /Backbone\.js (\d+\.\d+\.\d+)/ },
+  { name: "Qwik", npm: "@builder.io/qwik", kind: "framework", tokens: ["@builder.io/qwik", "qwik"] },
+  { name: "Remix", npm: "@remix-run/react", kind: "framework", tokens: ["@remix-run/react", "@remix-run"] },
+  { name: "Redux", npm: "redux", kind: "library", tokens: ["redux"], strictFile: true },
+  // Library JS populer
+  { name: "jQuery UI", npm: "jquery-ui", kind: "library", tokens: ["jquery-ui", "jqueryui"], bannerRx: /jQuery UI - v(\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "jQuery", npm: "jquery", kind: "library", tokens: ["jquery"], bannerRx: /jQuery v(\d+\.\d+\.\d+)/ },
+  { name: "Lodash", npm: "lodash", kind: "library", tokens: ["lodash"], bannerRx: /(?:lodash[^\n]{0,40}?|VERSION\s*=\s*['"])(\d+\.\d+\.\d+)/i },
+  { name: "Underscore", npm: "underscore", kind: "library", tokens: ["underscore"], bannerRx: /(?:Underscore\.js |VERSION\s*=\s*['"])(\d+\.\d+\.\d+)/ },
+  { name: "Moment", npm: "moment", kind: "library", tokens: ["moment-with-locales", "moment"], bannerRx: /version\s*=\s*['"](\d+\.\d+\.\d+)['"]/, strictFile: true },
+  { name: "Axios", npm: "axios", kind: "library", tokens: ["axios"], bannerRx: /VERSION\s*=\s*["'](\d+\.\d+\.\d+)["']/ },
+  { name: "Bootstrap", npm: "bootstrap", kind: "library", tokens: ["bootstrap"], bannerRx: /Bootstrap v(\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "Popper", npm: "@popperjs/core", kind: "library", tokens: ["@popperjs/core", "popperjs"] },
+  { name: "Popper", npm: "popper.js", kind: "library", tokens: ["popper"], strictFile: true },
+  { name: "Swiper", npm: "swiper", kind: "library", tokens: ["swiper"], bannerRx: /Swiper (\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "GSAP", npm: "gsap", kind: "library", tokens: ["gsap"], bannerRx: /GSAP (\d+\.\d+\.\d+)/ },
+  { name: "Three.js", npm: "three", kind: "library", tokens: ["threejs", "three"], bannerRx: /REVISION\s*=\s*['"](\d+)['"]/, strictFile: true },
+  { name: "D3", npm: "d3", kind: "library", tokens: ["d3"], bannerRx: /(?:d3js\.org v|d3 v)(\d+\.\d+\.\d+)/, strictFile: true },
+  { name: "Chart.js", npm: "chart.js", kind: "library", tokens: ["chart.js", "chartjs"], bannerRx: /Chart\.js v(\d+\.\d+\.\d+)/ },
+  { name: "Leaflet", npm: "leaflet", kind: "library", tokens: ["leaflet"], bannerRx: /Leaflet (\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "Video.js", npm: "video.js", kind: "library", tokens: ["video.js", "videojs"], bannerRx: /Video\.js (\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "CKEditor", npm: "ckeditor4", kind: "library", tokens: ["ckeditor"], bannerRx: /CKEditor (\d+\.\d+\.\d+)/ },
+  { name: "TinyMCE", npm: "tinymce", kind: "library", tokens: ["tinymce"], bannerRx: /TinyMCE version (\d+\.\d+\.\d+)/ },
+  { name: "DOMPurify", npm: "dompurify", kind: "library", tokens: ["dompurify", "purify"], bannerRx: /DOMPurify (\d+\.\d+\.\d+)/, strictFile: true },
+  { name: "Handlebars", npm: "handlebars", kind: "library", tokens: ["handlebars"], bannerRx: /handlebars v(\d+\.\d+\.\d+)/i },
+  { name: "Mustache", npm: "mustache", kind: "library", tokens: ["mustache"], bannerRx: /version\s*=\s*["'](\d+\.\d+\.\d+)["']/ },
+  { name: "Socket.IO", npm: "socket.io-client", kind: "library", tokens: ["socket.io-client", "socket.io"], bannerRx: /Socket\.IO (\d+\.\d+\.\d+)/ },
+  { name: "Tailwind CSS", npm: "tailwindcss", kind: "library", tokens: ["tailwindcss", "tailwind"], bannerRx: /tailwindcss v(\d+\.\d+\.\d+)/, strictFile: true, cssOk: true },
+  { name: "Font Awesome", npm: "@fortawesome/fontawesome-free", kind: "library", tokens: ["@fortawesome/fontawesome-free", "fontawesome", "font-awesome"], bannerRx: /Font Awesome Free (\d+\.\d+\.\d+)/, cssOk: true },
 ];
+
+function escapeRx(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Versi dari pola berversi di path: token@1.2.3, /token/1.2.3/, token-1.2.3.
+function versionFromPath(pathLower: string, token: string): string | null {
+  const t = escapeRx(token);
+  const patterns = [
+    new RegExp(`${t}@(\\d+\\.\\d+\\.\\d+(?:[-+][0-9A-Za-z.-]+)?)`),
+    new RegExp(`/${t}(?:\\.js)?/(\\d+\\.\\d+(?:\\.\\d+)?)/`),
+    new RegExp(`(?:^|[/._-])${t}[-.](\\d+\\.\\d+\\.\\d+)`),
+    new RegExp(`${t}[-.](\\d+\\.\\d+)(?=[-./]|$)`),
+  ];
+  for (const rx of patterns) {
+    const m = pathLower.match(rx);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+function libMatchesPath(def: LibDef, pathLower: string): { token: string; version: string | null } | null {
+  const filename = pathLower.split("/").pop() ?? pathLower;
+  for (const token of def.tokens) {
+    const t = escapeRx(token);
+    const version = versionFromPath(pathLower, token);
+    if (version) return { token, version };
+    const segRx = new RegExp(`(^|[/._@-])${t}([/._@-]|$)`);
+    if (def.strictFile) {
+      if (segRx.test(filename)) return { token, version: null };
+    } else if (segRx.test(pathLower)) {
+      return { token, version: null };
+    }
+  }
+  return null;
+}
+
+const NO_CVE_NOTE = (name: string) => `Pencocokan CVE ${name} belum tersedia di prototype ini.`;
+const NO_VERSION_NOTE = "Versi tidak terekspos dari permukaan publik; CVE tidak diklaim.";
 
 function upsertComponent(list: Component[], comp: Component): void {
   const existing = list.find((c) => c.name === comp.name && c.kind === comp.kind);
@@ -325,8 +419,15 @@ function upsertComponent(list: Component[], comp: Component): void {
     list.push(comp);
     return;
   }
-  const rank = (c: Component) => (c.versionConfidence === "kuat" ? 3 : c.versionConfidence === "sedang" ? 2 : c.version ? 1 : 0);
-  if (rank(comp) > rank(existing)) Object.assign(existing, comp);
+  // Bukti terkuat menang: keyakinan versi, lalu ada/tidaknya versi.
+  const rank = (c: Component) =>
+    (c.versionConfidence === "kuat" ? 4 : c.versionConfidence === "sedang" ? 2 : 0) + (c.version ? 1 : 0);
+  if (rank(comp) > rank(existing)) {
+    const npmPackage = comp.npmPackage ?? existing.npmPackage;
+    Object.assign(existing, comp, { npmPackage });
+  } else if (!existing.npmPackage && comp.npmPackage) {
+    existing.npmPackage = comp.npmPackage;
+  }
 }
 
 function prettySlug(slug: string): string {
@@ -423,6 +524,14 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   const poweredBy = page.headers.get("x-powered-by");
   if (poweredBy) {
     const php = poweredBy.match(/PHP\/(\d+\.\d+(?:\.\d+)?)/i);
+    // Framework yang mengumumkan diri persis di X-Powered-By.
+    const knownPowered: { rx: RegExp; name: string; npm: string | null }[] = [
+      { rx: /^Express\b/i, name: "Express", npm: "express" },
+      { rx: /^Next\.js\b/i, name: "Next.js", npm: "next" },
+      { rx: /^ASP\.NET\b/i, name: "ASP.NET", npm: null },
+      { rx: /^Nuxt\b/i, name: "Nuxt", npm: "nuxt" },
+    ];
+    const known = knownPowered.find((k) => k.rx.test(poweredBy.trim()));
     if (php?.[1]) {
       upsertComponent(components, {
         name: "PHP",
@@ -432,6 +541,18 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         evidence: `Header X-Powered-By: ${poweredBy}`,
         npmPackage: null,
         note: "Versi dari header saja; pencocokan CVE PHP belum tersedia di prototype ini.",
+        checkedCve: false,
+      });
+    } else if (known) {
+      const version = poweredBy.match(VERSION_RX)?.[0] ?? null;
+      upsertComponent(components, {
+        name: known.name,
+        kind: "framework",
+        version,
+        versionConfidence: version ? "sedang" : "tidak diketahui",
+        evidence: `Header X-Powered-By: ${poweredBy}`,
+        npmPackage: known.npm,
+        note: version && !known.npm ? NO_CVE_NOTE(known.name) : version ? null : NO_VERSION_NOTE,
         checkedCve: false,
       });
     } else {
@@ -447,18 +568,78 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       });
     }
   }
-  const setCookie = page.headers.get("set-cookie") ?? "";
-  if (/laravel_session/i.test(setCookie)) {
+  const aspNetVersion = page.headers.get("x-aspnet-version");
+  if (aspNetVersion) {
+    const version = aspNetVersion.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? null;
     upsertComponent(components, {
-      name: "Laravel",
+      name: "ASP.NET",
+      kind: "framework",
+      version,
+      versionConfidence: version ? "sedang" : "tidak diketahui",
+      evidence: `Header X-AspNet-Version: ${aspNetVersion}`,
+      npmPackage: null,
+      note: NO_CVE_NOTE("ASP.NET"),
+      checkedCve: false,
+    });
+  }
+  if (page.headers.get("x-drupal-cache") || page.headers.get("x-drupal-dynamic-cache")) {
+    upsertComponent(components, {
+      name: "Drupal",
+      kind: "cms",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: "Header X-Drupal-Cache hadir",
+      npmPackage: null,
+      note: NO_CVE_NOTE("Drupal"),
+      checkedCve: false,
+    });
+  }
+  if (page.headers.get("x-application-context")) {
+    upsertComponent(components, {
+      name: "Spring",
       kind: "framework",
       version: null,
       versionConfidence: "tidak diketahui",
-      evidence: "Cookie laravel_session",
+      evidence: `Header X-Application-Context: ${page.headers.get("x-application-context")}`,
       npmPackage: null,
-      note: "Versi tidak terekspos; CVE tidak diklaim.",
+      note: NO_VERSION_NOTE,
       checkedCve: false,
     });
+  }
+  if (server && /^Werkzeug\//i.test(server.trim())) {
+    upsertComponent(components, {
+      name: "Flask",
+      kind: "framework",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: `Header Server: ${server} (Werkzeug adalah server pengembangan Flask)`,
+      npmPackage: null,
+      note: "Versi pada banner adalah versi Werkzeug, bukan Flask; CVE tidak diklaim.",
+      checkedCve: false,
+    });
+  }
+  const setCookie = page.headers.get("set-cookie") ?? "";
+  const cookieSignals: { rx: RegExp; name: string; kind: Component["kind"]; evidence: string }[] = [
+    { rx: /laravel_session/i, name: "Laravel", kind: "framework", evidence: "Cookie laravel_session" },
+    { rx: /(?:^|[,;]\s*)ci_session=/i, name: "CodeIgniter", kind: "framework", evidence: "Cookie ci_session" },
+    { rx: /(?:^|[,;]\s*)csrftoken=/i, name: "Django", kind: "framework", evidence: "Cookie csrftoken" },
+    { rx: /ASP\.NET_SessionId/i, name: "ASP.NET", kind: "framework", evidence: "Cookie ASP.NET_SessionId" },
+    { rx: /(?:^|[,;]\s*)_shopify_[ys]=/i, name: "Shopify", kind: "cms", evidence: "Cookie _shopify_y/_shopify_s" },
+    { rx: /mage-cache-sessid/i, name: "Magento", kind: "cms", evidence: "Cookie mage-cache-sessid" },
+  ];
+  for (const sig of cookieSignals) {
+    if (sig.rx.test(setCookie)) {
+      upsertComponent(components, {
+        name: sig.name,
+        kind: sig.kind,
+        version: null,
+        versionConfidence: "tidak diketahui",
+        evidence: sig.evidence,
+        npmPackage: null,
+        note: NO_VERSION_NOTE,
+        checkedCve: false,
+      });
+    }
   }
 
   // Meta generator
@@ -466,36 +647,55 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']/i)?.[1];
   let wordpressSeen = false;
   if (generator) {
-    const wp = generator.match(/WordPress\s+(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/i);
-    if (wp?.[1]) {
-      wordpressSeen = true;
+    // Generator yang dikenal: nama persis + versi dari string generator.
+    // Yang punya paket npm jelas (Astro, Gatsby, Docusaurus, VitePress)
+    // dicocokkan CVE-nya; sisanya jujur belum terverifikasi.
+    const knownGen: { rx: RegExp; name: string; kind: Component["kind"]; npm: string | null }[] = [
+      { rx: /^WordPress\b/i, name: "WordPress", kind: "cms", npm: null },
+      { rx: /^Drupal\b/i, name: "Drupal", kind: "cms", npm: null },
+      { rx: /^Joomla!/i, name: "Joomla", kind: "cms", npm: null },
+      { rx: /^Ghost\b/i, name: "Ghost", kind: "cms", npm: null },
+      { rx: /^Magento\b/i, name: "Magento", kind: "cms", npm: null },
+      { rx: /^Hugo\b/i, name: "Hugo", kind: "framework", npm: null },
+      { rx: /^Jekyll\b/i, name: "Jekyll", kind: "framework", npm: null },
+      { rx: /^Astro\b/i, name: "Astro", kind: "framework", npm: "astro" },
+      { rx: /^Gatsby\b/i, name: "Gatsby", kind: "framework", npm: "gatsby" },
+      { rx: /^Docusaurus\b/i, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core" },
+      { rx: /^VitePress\b/i, name: "VitePress", kind: "framework", npm: "vitepress" },
+      { rx: /^Next\.js\b/i, name: "Next.js", kind: "framework", npm: "next" },
+      { rx: /^Nuxt\b/i, name: "Nuxt", kind: "framework", npm: "nuxt" },
+    ];
+    const known = knownGen.find((k) => k.rx.test(generator.trim()));
+    const genVersion = generator.match(/\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/)?.[0] ?? null;
+    if (known) {
+      if (known.name === "WordPress") wordpressSeen = true;
       upsertComponent(components, {
-        name: "WordPress",
-        kind: "cms",
-        version: wp[1],
-        versionConfidence: "sedang",
+        name: known.name,
+        kind: known.kind,
+        version: genVersion,
+        versionConfidence: genVersion ? "sedang" : "tidak diketahui",
         evidence: `Meta generator: ${generator}`,
-        npmPackage: null,
-        note: "Pencocokan CVE WordPress belum tersedia di prototype ini.",
+        npmPackage: known.npm,
+        note: genVersion && !known.npm ? NO_CVE_NOTE(known.name) : genVersion ? null : NO_VERSION_NOTE,
         checkedCve: false,
       });
     } else {
-      const name = generator.replace(/\s*\d+\.\d+.*$/, "").trim() || generator;
+      const name = generator.replace(/\s*v?\d+\.\d+.*$/, "").trim() || generator;
       upsertComponent(components, {
         name,
         kind: "cms",
-        version: generator.match(VERSION_RX)?.[0] ?? null,
-        versionConfidence: "sedang",
+        version: genVersion,
+        versionConfidence: genVersion ? "sedang" : "tidak diketahui",
         evidence: `Meta generator: ${generator}`,
         npmPackage: null,
-        note: null,
+        note: genVersion ? NO_CVE_NOTE(name) : NO_VERSION_NOTE,
         checkedCve: false,
       });
     }
   }
 
   // Aset yang dirujuk halaman
-  const assetUrls: { url: URL; tag: string; integrity: boolean }[] = [];
+  const assetUrls: { url: URL; tag: string; integrity: boolean; rel: string }[] = [];
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < 300) {
@@ -503,7 +703,12 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
     if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
     try {
-      assetUrls.push({ url: new URL(ref, finalUrl), tag: tagMatch[1]!.toLowerCase(), integrity: /\bintegrity=/i.test(tag) });
+      assetUrls.push({
+        url: new URL(ref, finalUrl),
+        tag: tagMatch[1]!.toLowerCase(),
+        integrity: /\bintegrity=/i.test(tag),
+        rel: (tag.match(/\brel=["']([^"']+)["']/i)?.[1] ?? "").toLowerCase(),
+      });
     } catch {
       // abaikan URL aset rusak
     }
@@ -512,6 +717,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   const thirdParty = new Map<string, { count: number; sri: number; example: string }>();
   const wpPlugins = new Map<string, string | null>();
   const wpThemes = new Map<string, string | null>();
+  const cssCandidates: string[] = [];
 
   for (const asset of assetUrls) {
     const path = asset.url.pathname;
@@ -548,59 +754,83 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       }
       continue;
     }
-    if (path.includes("/_next/static/")) {
+    // Path aset khas framework/CMS: cukup khas untuk berdiri sendiri.
+    const pathMarkers: { test: boolean; name: string; kind: Component["kind"]; npm: string | null; evidence: string }[] = [
+      { test: path.includes("/_next/static/"), name: "Next.js", kind: "framework", npm: "next", evidence: `Aset khas Next.js: ${path}` },
+      { test: path.includes("/_nuxt/"), name: "Nuxt", kind: "framework", npm: "nuxt", evidence: `Aset khas Nuxt: ${path}` },
+      { test: path.includes("/_astro/"), name: "Astro", kind: "framework", npm: "astro", evidence: `Aset khas Astro: ${path}` },
+      { test: path.includes("/_app/immutable/"), name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit", evidence: `Aset khas SvelteKit: ${path}` },
+      { test: path.includes("/page-data/"), name: "Gatsby", kind: "framework", npm: "gatsby", evidence: `Aset khas Gatsby: ${path}` },
+      { test: path.includes("/sites/default/files/") || path.includes("/core/misc/drupal"), name: "Drupal", kind: "cms", npm: null, evidence: `Aset khas Drupal: ${path}` },
+      { test: path.includes("/media/jui/") || path.includes("/media/system/js/"), name: "Joomla", kind: "cms", npm: null, evidence: `Aset khas Joomla: ${path}` },
+      { test: /\/static\/version\d+\//.test(path), name: "Magento", kind: "cms", npm: null, evidence: `Aset khas Magento: ${path}` },
+      { test: path.includes("/content/themes/"), name: "Ghost", kind: "cms", npm: null, evidence: `Aset theme Ghost: ${path}` },
+      { test: asset.url.hostname === "cdn.shopify.com", name: "Shopify", kind: "cms", npm: null, evidence: `Aset dari cdn.shopify.com: ${path}` },
+    ];
+    const marker = pathMarkers.find((m) => m.test);
+    if (marker) {
       upsertComponent(components, {
-        name: "Next.js",
-        kind: "framework",
+        name: marker.name,
+        kind: marker.kind,
         version: null,
         versionConfidence: "tidak diketahui",
-        evidence: `Aset ${path}`,
-        npmPackage: null,
-        note: "Versi tidak terekspos dari aset publik; CVE tidak diklaim.",
+        evidence: marker.evidence,
+        npmPackage: marker.npm,
+        note: NO_VERSION_NOTE,
         checkedCve: false,
       });
       continue;
     }
-    if (path.includes("/_nuxt/")) {
+    if (asset.url.hostname === "cdn.tailwindcss.com") {
+      const version = path.match(/\/(\d+\.\d+\.\d+)/)?.[1] ?? null;
       upsertComponent(components, {
-        name: "Nuxt",
-        kind: "framework",
-        version: null,
-        versionConfidence: "tidak diketahui",
-        evidence: `Aset ${path}`,
-        npmPackage: null,
-        note: "Versi tidak terekspos dari aset publik; CVE tidak diklaim.",
+        name: "Tailwind CSS",
+        kind: "library",
+        version,
+        versionConfidence: version ? "sedang" : "tidak diketahui",
+        evidence: `Script Play CDN Tailwind: ${asset.url.toString()}`,
+        npmPackage: "tailwindcss",
+        note: version ? null : NO_VERSION_NOTE,
         checkedCve: false,
       });
       continue;
     }
 
-    if (asset.tag === "script") {
+    const isCss = asset.tag === "link" && (asset.rel.includes("stylesheet") || /\.css($|\?)/i.test(path));
+    if (isCss && cssCandidates.length < 6 && !cssCandidates.includes(asset.url.toString())) {
+      cssCandidates.push(asset.url.toString());
+    }
+
+    if (asset.tag === "script" || isCss) {
       const filename = path.split("/").pop() ?? path;
+      const pathLower = path.toLowerCase();
       let matchedLib = false;
-      for (const lib of LIBRARIES) {
-        const m = `${path}`.match(lib.fileRx);
-        // Hindari cocok longgar: nama library harus muncul sebagai segmen/nama file.
-        if (m && new RegExp(`(^|[/._-])${lib.npm}([/._@-]|$)`, "i").test(path)) {
-          matchedLib = true;
-          const version = m[1] && /^\d+\.\d+/.test(m[1]) ? m[1] : null;
-          upsertComponent(components, {
-            name: lib.name,
-            kind: "library",
-            version,
-            versionConfidence: version ? "sedang" : "tidak diketahui",
-            evidence: `Script dimuat: ${asset.url.toString()}`,
-            npmPackage: lib.npm,
-            note: version ? "Versi dari nama/path file; dikuatkan dari banner file bila terbaca." : null,
-            checkedCve: false,
-          });
-          if (assetChecks.filter((a) => a.type === "js-banner").length < 8) {
-            assetChecks.push({ type: "js-banner", url: asset.url.toString(), componentName: lib.name });
-          }
-          break;
+      for (const lib of LIB_DEFS) {
+        if (isCss && !lib.cssOk) continue;
+        const m = libMatchesPath(lib, pathLower);
+        if (!m) continue;
+        matchedLib = true;
+        const version = m.version ?? verClean;
+        upsertComponent(components, {
+          name: lib.name,
+          kind: lib.kind,
+          version,
+          versionConfidence: version ? "sedang" : "tidak diketahui",
+          evidence: `${isCss ? "Stylesheet" : "Script"} dimuat: ${asset.url.toString()}`,
+          npmPackage: lib.npm,
+          note: version
+            ? "Versi dari nama/path file; dikuatkan dari banner file bila terbaca."
+            : NO_VERSION_NOTE,
+          checkedCve: false,
+        });
+        // Banner file menguatkan versi (dan bisa memberi versi yang belum ada).
+        const queued = assetChecks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
+        if (!queued && lib.bannerRx && assetChecks.filter((a) => a.type === "js-banner").length < 14) {
+          assetChecks.push({ type: "js-banner", url: asset.url.toString(), componentName: lib.name });
         }
+        break;
       }
-      if (!matchedLib && asset.url.hostname !== finalUrl.hostname) {
+      if (!matchedLib && asset.tag === "script" && asset.url.hostname !== finalUrl.hostname) {
         const host = asset.url.hostname;
         const entry = thirdParty.get(host) ?? { count: 0, sri: 0, example: filename };
         entry.count += 1;
@@ -608,6 +838,86 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         thirdParty.set(host, entry);
       }
     }
+  }
+
+  // Marker khas di HTML: atribut/global yang hanya ditulis framework itu.
+  // Substring pendek/nama vendor polos tidak dipakai; semua pola di bawah
+  // adalah string khas yang panjang.
+  const htmlMarkers: {
+    rx: RegExp; name: string; kind: Component["kind"]; npm: string | null;
+    evidence: string; versionGroup?: boolean;
+  }[] = [
+    { rx: /ng-version=["'](\d+\.\d+\.\d+)["']/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut ng-version pada elemen root Angular", versionGroup: true },
+    { rx: /_nghost-[a-z0-9-]+/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut _nghost- khas Angular di DOM" },
+    { rx: /\bng-app=/, name: "AngularJS", kind: "framework", npm: "angular", evidence: "Atribut ng-app khas AngularJS" },
+    { rx: /data-reactroot|data-reactid=/, name: "React", kind: "framework", npm: "react", evidence: "Atribut data-reactroot/data-reactid khas React" },
+    { rx: /data-v-app/, name: "Vue", kind: "framework", npm: "vue", evidence: "Atribut data-v-app khas mount Vue 3" },
+    { rx: /window\.__NUXT__|__NUXT__\s*=|data-n-head/, name: "Nuxt", kind: "framework", npm: "nuxt", evidence: "Global __NUXT__/data-n-head khas Nuxt" },
+    { rx: /__NEXT_DATA__|self\.__next_f/, name: "Next.js", kind: "framework", npm: "next", evidence: "Global __NEXT_DATA__/__next_f khas Next.js" },
+    { rx: /data-sveltekit/, name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit", evidence: "Atribut data-sveltekit khas SvelteKit" },
+    { rx: /data-svelte-h/, name: "Svelte", kind: "framework", npm: "svelte", evidence: "Atribut data-svelte-h khas Svelte" },
+    { rx: /<astro-island|data-astro-cid/, name: "Astro", kind: "framework", npm: "astro", evidence: "Elemen <astro-island>/data-astro-cid khas Astro" },
+    { rx: /id=["']___gatsby["']/, name: "Gatsby", kind: "framework", npm: "gatsby", evidence: "Elemen #___gatsby khas Gatsby" },
+    { rx: /__remixContext|__remixManifest/, name: "Remix", kind: "framework", npm: "@remix-run/react", evidence: "Global __remixContext khas Remix" },
+    { rx: /class=["'][^"']*\bember-(view|application)\b/, name: "Ember", kind: "framework", npm: "ember-source", evidence: "Class ember-view/ember-application khas Ember" },
+    { rx: /\bx-data=/, name: "Alpine.js", kind: "framework", npm: "alpinejs", evidence: "Atribut x-data khas Alpine.js" },
+    { rx: /\bhx-(get|post|put|patch|delete|trigger)=/, name: "HTMX", kind: "framework", npm: "htmx.org", evidence: "Atribut hx-* khas HTMX" },
+    { rx: /q:version=["'](\d+\.\d+\.\d+)["']/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:version pada container Qwik", versionGroup: true },
+    { rx: /q:container/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:container khas Qwik" },
+    { rx: /_\$HY\s*=/, name: "Solid", kind: "framework", npm: "solid-js", evidence: "Global _$HY khas hidrasi Solid" },
+    { rx: /__REDUX_DEVTOOLS/, name: "Redux", kind: "library", npm: "redux", evidence: "Global __REDUX_DEVTOOLS khas Redux" },
+    { rx: /--tw-(translate|rotate|scale|shadow|ring|backdrop)-/, name: "Tailwind CSS", kind: "library", npm: "tailwindcss", evidence: "Variabel CSS --tw-* khas output Tailwind CSS" },
+    { rx: /class=["'][^"']*\bfa-(solid|regular|brands)\s+fa-/, name: "Font Awesome", kind: "library", npm: "@fortawesome/fontawesome-free", evidence: "Class ikon fa-solid/fa-brands khas Font Awesome" },
+    { rx: /webpackChunk|__webpack_require__|webpackJsonp/, name: "Webpack", kind: "build", npm: null, evidence: "Global webpackChunk/__webpack_require__ khas bundle Webpack" },
+    { rx: /parcelRequire/, name: "Parcel", kind: "build", npm: null, evidence: "Global parcelRequire khas bundle Parcel" },
+    { rx: /\/@vite\/client/, name: "Vite", kind: "build", npm: null, evidence: "Client HMR /@vite/client khas Vite" },
+    { rx: /drupalSettings|data-drupal-selector/, name: "Drupal", kind: "cms", npm: null, evidence: "drupalSettings/data-drupal-selector khas Drupal" },
+    { rx: /[?&]option=com_[a-z]+/, name: "Joomla", kind: "cms", npm: null, evidence: "Parameter option=com_* khas Joomla" },
+    { rx: /Mage\.Cookies|Magento_[A-Za-z]+/, name: "Magento", kind: "cms", npm: null, evidence: "Global Mage.Cookies/modul Magento_* khas Magento" },
+    { rx: /Shopify\.theme|myshopify\.com/, name: "Shopify", kind: "cms", npm: null, evidence: "Global Shopify.theme/domain myshopify.com khas Shopify" },
+    { rx: /name=["']csrfmiddlewaretoken["']/, name: "Django", kind: "framework", npm: null, evidence: "Field csrfmiddlewaretoken khas Django" },
+    { rx: /name=["']csrf-param["']\s+content=["']authenticity_token["']/, name: "Ruby on Rails", kind: "framework", npm: null, evidence: "Meta csrf-param authenticity_token khas Ruby on Rails" },
+    { rx: /name=["']__VIEWSTATE["']/, name: "ASP.NET", kind: "framework", npm: null, evidence: "Field __VIEWSTATE khas ASP.NET Web Forms" },
+    { rx: /class=["'][^"']*\bsf-toolbar\b|\/_wdt\//, name: "Symfony", kind: "framework", npm: null, evidence: "Toolbar profiler sf-toolbar/_wdt khas Symfony" },
+    { rx: /YII_CSRF_TOKEN|\/yii\.js(\?|["'])/, name: "Yii", kind: "framework", npm: null, evidence: "Token YII_CSRF_TOKEN/aset yii.js khas Yii" },
+    { rx: /id=["']__docusaurus["']/, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core", evidence: "Elemen #__docusaurus khas Docusaurus" },
+  ];
+  for (const marker of htmlMarkers) {
+    const m = html.match(marker.rx);
+    if (!m) continue;
+    const version = marker.versionGroup ? (m[1] ?? null) : null;
+    upsertComponent(components, {
+      name: marker.name,
+      kind: marker.kind,
+      version,
+      versionConfidence: version ? "kuat" : "tidak diketahui",
+      evidence: version ? `${marker.evidence}: ${m[0]}` : marker.evidence,
+      npmPackage: marker.npm,
+      note: version ? null : NO_VERSION_NOTE,
+      checkedCve: false,
+    });
+  }
+  // Vite produksi: dua sinyal sekaligus (module script ber-hash di /assets/
+  // + modulepreload) — satu sinyal saja tidak cukup.
+  if (
+    /<script[^>]+type=["']module["'][^>]+src=["'][^"']*\/assets\/[^"']*-[A-Za-z0-9_-]{8,}\.js["']/.test(html) &&
+    /rel=["']modulepreload["']/.test(html)
+  ) {
+    upsertComponent(components, {
+      name: "Vite",
+      kind: "build",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: "Pola aset khas Vite: module script ber-hash di /assets/ + modulepreload",
+      npmPackage: null,
+      note: NO_VERSION_NOTE,
+      checkedCve: false,
+    });
+  }
+  // Banner di CSS terkompilasi (Tailwind/Bootstrap/Font Awesome) diperiksa
+  // tahap 2; maksimal 3 berkas CSS pertama yang dirujuk.
+  for (const url of cssCandidates.slice(0, 3)) {
+    assetChecks.push({ type: "css-banner", url, componentName: "" });
   }
 
   if (wordpressSeen && !components.some((c) => c.name === "WordPress")) {
@@ -681,7 +991,11 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     notes.push("Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.");
   }
 
-  const trimmedChecks = assetChecks.slice(0, 16);
+  // Prioritas bukti tahap 2: banner JS/CSS (menentukan CVE) dulu, lalu
+  // readme/header WordPress; total dibatasi agar scan tetap cepat.
+  const checkRank = (a: AssetCheck) =>
+    a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" ? 3 : 2;
+  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, 24);
   return {
     target: target.hostname,
     finalUrl: page.url,
@@ -714,35 +1028,58 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
   await Promise.all(
     checks.map(async (check) => {
       const comp = partial.components.find((c) => c.name === check.componentName);
-      if (!comp) return;
+      if (!comp && check.type !== "css-banner") return;
       try {
         const url = new URL(check.url);
         const res = await safeFetch(url, resolve, { maxBytes: 262_144, timeoutMs: 8_000, maxRedirects: 3 });
         if (res.status >= 400) return;
-        if (check.type === "js-banner") {
-          const lib = LIBRARIES.find((l) => l.name === check.componentName);
-          const m = lib ? res.body.slice(0, 65_536).match(lib.bannerRx) : null;
+        if (check.type === "js-banner" && comp) {
+          const lib = LIB_DEFS.find((l) => l.name === check.componentName && l.bannerRx);
+          const m = lib?.bannerRx ? res.body.slice(0, 131_072).match(lib.bannerRx) : null;
           if (m?.[1]) {
-            comp.version = m[1];
+            // Three.js mengumumkan REVISION (mis. 160) = versi npm 0.160.0.
+            comp.version = comp.name === "Three.js" && /^\d+$/.test(m[1]) ? `0.${m[1]}.0` : m[1];
             comp.versionConfidence = "kuat";
             comp.evidence = `Banner versi di file ${url.pathname}: "${m[0]}"`;
             comp.note = null;
           }
-        } else if (check.type === "wp-readme") {
+        } else if (check.type === "css-banner") {
+          // CSS terkompilasi sering membawa banner versi di komentar awal.
+          const cssBanners: { rx: RegExp; name: string; npm: string }[] = [
+            { rx: /tailwindcss v(\d+\.\d+\.\d+)/, name: "Tailwind CSS", npm: "tailwindcss" },
+            { rx: /Bootstrap v(\d+\.\d+\.\d+)/, name: "Bootstrap", npm: "bootstrap" },
+            { rx: /Font Awesome Free (\d+\.\d+\.\d+)/, name: "Font Awesome", npm: "@fortawesome/fontawesome-free" },
+          ];
+          for (const b of cssBanners) {
+            const m = res.body.slice(0, 131_072).match(b.rx);
+            if (m?.[1]) {
+              upsertComponent(partial.components, {
+                name: b.name,
+                kind: "library",
+                version: m[1],
+                versionConfidence: "kuat",
+                evidence: `Banner versi di CSS ${url.pathname}: "${m[0]}"`,
+                npmPackage: b.npm,
+                note: null,
+                checkedCve: false,
+              });
+            }
+          }
+        } else if (check.type === "wp-readme" && comp) {
           const m = res.body.match(/Stable tag:\s*(\d+\.\d+(?:\.\d+)?)/i);
           if (m?.[1]) {
             comp.version = m[1];
             comp.versionConfidence = "kuat";
             comp.evidence = `${url.pathname} → Stable tag: ${m[1]}`;
           }
-        } else if (check.type === "wp-theme-css") {
+        } else if (check.type === "wp-theme-css" && comp) {
           const m = res.body.slice(0, 8192).match(/^\s*Version:\s*(\d+\.\d+(?:\.\d+)?)/im);
           if (m?.[1]) {
             comp.version = m[1];
             comp.versionConfidence = "kuat";
             comp.evidence = `Header ${url.pathname} → Version: ${m[1]}`;
           }
-        } else if (check.type === "wp-json") {
+        } else if (check.type === "wp-json" && comp) {
           if (res.body.includes('"namespaces"')) {
             comp.evidence = "Endpoint publik /wp-json/ merespons; versi core tidak diumumkan di sana";
           }
@@ -870,7 +1207,19 @@ export async function stageMatchCves(
   const matchStarted = Date.now();
   const findings: Finding[] = [];
   const notes = [...partial.notes];
-  const checkable = partial.components.filter((c) => c.npmPackage && c.version);
+  // Jaring pengaman versi Three.js: revisi polos (160) bukan versi npm.
+  for (const c of partial.components) {
+    if (c.name === "Three.js" && c.version && /^\d+$/.test(c.version)) {
+      c.version = `0.${c.version}.0`;
+    }
+  }
+  const checkable = partial.components.filter(
+    (c) =>
+      c.npmPackage &&
+      c.version &&
+      // Paket npm ckeditor4 hanya sah untuk CKEditor 4; v5+ tidak diklaim.
+      !(c.name === "CKEditor" && !c.version.startsWith("4.")),
+  );
   let osvFailed = false;
 
   await Promise.all(
@@ -959,6 +1308,15 @@ export async function stageMatchCves(
     if ((y.cvss ?? -1) !== (x.cvss ?? -1)) return (y.cvss ?? -1) - (x.cvss ?? -1);
     return (y.epss ?? -1) - (x.epss ?? -1);
   });
+
+  // Urutan stack: framework, CMS, plugin/theme, library, build tool,
+  // runtime, server, script pihak ketiga; nama sebagai penentu seri.
+  const kindRank: Record<Component["kind"], number> = {
+    framework: 0, cms: 1, plugin: 2, theme: 3, library: 4, build: 5, runtime: 6, server: 7, script: 8,
+  };
+  partial.components.sort(
+    (a, b) => kindRank[a.kind] - kindRank[b.kind] || a.name.localeCompare(b.name),
+  );
 
   const uncheckedVersioned = partial.components.some((c) => c.version && !c.checkedCve);
   const anyChecked = partial.components.some((c) => c.checkedCve);

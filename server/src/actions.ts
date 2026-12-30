@@ -14,7 +14,7 @@ import {
 
 const componentSchema = z.object({
   name: z.string(),
-  kind: z.enum(["server", "runtime", "cms", "plugin", "theme", "library", "script", "framework"]),
+  kind: z.enum(["server", "runtime", "cms", "plugin", "theme", "library", "script", "framework", "build"]),
   version: z.string().nullable(),
   versionConfidence: z.enum(["kuat", "sedang", "tidak diketahui"]),
   evidence: z.string(),
