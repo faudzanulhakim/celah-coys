@@ -22,6 +22,10 @@ const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
 const KIND_LABEL: Record<Component["kind"], string> = {
   server: "Server", runtime: "Runtime", cms: "CMS", plugin: "Plugin",
   theme: "Theme", library: "Library JS", script: "Script pihak ketiga", framework: "Framework",
+  build: "Build tool",
+};
+const KIND_RANK: Record<Component["kind"], number> = {
+  framework: 0, cms: 1, plugin: 2, theme: 3, library: 4, build: 5, runtime: 6, server: 7, script: 8,
 };
 const HEADER_LABEL: Record<string, string> = {
   "strict-transport-security": "HSTS",
@@ -642,7 +646,14 @@ function VerdictRail({ result }: { result: ScanResult }) {
     ["Server", result.serverHeader ?? "tidak diumumkan"],
     ["Aset dirujuk", result.assetCount ? `${result.assetCount} aset` : "tidak tercatat"],
     ["Bukti aset diperiksa", result.assetChecksCount ? `${result.assetChecksCount} berkas` : "tidak ada"],
-    ["Komponen terdeteksi", `${result.components.length} komponen`],
+    ["Komponen terdeteksi", (() => {
+      const fw = result.components.filter((c) => c.kind === "framework").length;
+      const lib = result.components.filter((c) => c.kind === "library").length;
+      const parts = [`${result.components.length} komponen`];
+      if (fw) parts.push(`${fw} framework`);
+      if (lib) parts.push(`${lib} library`);
+      return parts.join(" · ");
+    })()],
   ];
 
   return (
@@ -730,8 +741,9 @@ function HistoryRail(props: {
         </ul>
       )}
       <p className="mt-4 border-t border-[var(--border)] pt-4 text-[12px] leading-relaxed text-[var(--dim)]">
-        CVE yang dicocokkan baru library JS (OSV). WordPress, PHP, dan server
-        terdeteksi beserta buktinya, statusnya belum terverifikasi — bukan aman.
+        CVE dicocokkan untuk framework dan library berpaket npm yang versinya
+        terbukti (OSV). Komponen lain terdeteksi beserta buktinya, statusnya
+        belum terverifikasi — bukan aman.
       </p>
     </section>
   );
@@ -977,7 +989,7 @@ function StackTable({ result }: { result: ScanResult }) {
   const rows = useMemo(() => {
     const list = result.components.map((c) => ({ c, status: componentStatus(c, result.findings) }));
     if (sort === "nama") list.sort((a, b) => a.c.name.localeCompare(b.c.name));
-    else if (sort === "lapisan") list.sort((a, b) => KIND_LABEL[a.c.kind].localeCompare(KIND_LABEL[b.c.kind]) || a.c.name.localeCompare(b.c.name));
+    else if (sort === "lapisan") list.sort((a, b) => KIND_RANK[a.c.kind] - KIND_RANK[b.c.kind] || a.c.name.localeCompare(b.c.name));
     else list.sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.c.name.localeCompare(b.c.name));
     return list;
   }, [result, sort]);
