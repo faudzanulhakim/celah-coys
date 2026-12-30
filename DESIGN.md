@@ -1,194 +1,184 @@
 ---
 colors:
-  ground: { value: "#e7e4f2", job: "mutiara lavender tempat panel kaca melayang, cahaya retakan menyebar di atasnya" }
-  card: { value: "#171126", job: "konsol instrumen obsidian: wordmark, form scan, arsip" }
-  surface: { value: "#ffffff", job: "lembar laporan kaca frosted terang di seberang retakan" }
-  ink: { value: "#1a1429", job: "teks utama laporan dan vonis" }
-  muted: { value: "#655c7d", job: "label pengukuran, waktu, keterangan bukti" }
-  hairline: { value: "#d9d3ea", job: "garis antar baris dan tepi panel kaca" }
-  accent: { value: "#e8441c", job: "bara retakan: tombol Scan, garis patahan bercahaya, fokus" }
-  on-accent: { value: "#fff7ed", job: "teks di atas tombol Scan" }
-  error: { value: "#cf2418", job: "vonis Bahaya, CVE terkonfirmasi, penanda KEV" }
-  warning: { value: "#a85a00", job: "vonis Kemungkinan dan header yang hilang" }
+  ground: { value: "#e4e8e6", job: "kabut sejuk latar halaman, cahaya radial halus" }
+  surface: { value: "#fbfcfb", job: "ledger bukti dan rel arsip, permukaan lembut membulat berbayangan halus" }
+  ink: { value: "#16191d", job: "tinta utama di atas ledger" }
+  muted: { value: "#5f666d", job: "label tenang, waktu, keterangan bukti" }
+  hairline: { value: "#e0e5e0", job: "garis antar baris ledger" }
+  accent: { value: "#e8321e", job: "cahaya merah dari titik dampak: tombol Scan, KEV, vonis Bahaya" }
+  on-accent: { value: "#ffffff", job: "teks di atas tombol Scan" }
+  error: { value: "#d92d20", job: "vonis Bahaya dan CVE terkonfirmasi" }
+  warning: { value: "#b54708", job: "vonis Kemungkinan dan header yang hilang" }
   success: { value: "#067647", job: "vonis Aman dan komponen tidak terdampak" }
 typography:
-  display: { value: "Sora, Barlow, sans-serif", job: "wordmark CELAH, kata vonis, judul bagian — geometris modern berkarakter", substitute: "Barlow" }
-  body: { value: "Barlow, system-ui, sans-serif", job: "seluruh antarmuka Bahasa Indonesia", substitute: "system-ui" }
-  mono: { value: "IBM Plex Mono, ui-monospace, monospace", job: "domain, versi, ID CVE, bukti mentah, angka ukur", substitute: "ui-monospace" }
+  display: { value: "Archivo, system-ui, sans-serif", job: "wordmark, vonis raksasa di bidang kaca, angka metrik dan CVSS; tracking rapat -0.032em", substitute: "system-ui" }
+  body: { value: "Archivo, system-ui, sans-serif", job: "seluruh antarmuka Bahasa Indonesia", substitute: "system-ui" }
+  mono: { value: "IBM Plex Mono, ui-monospace, monospace", job: "domain, ID CVE, bukti mentah, jam pantau saja", substitute: "ui-monospace" }
 spacing:
-  gutter: { value: "42px", job: "lebar maksimum jurang retakan bercahaya antara konsol dan laporan saat Bahaya" }
-  stack: { value: "24px", job: "padding panel temuan dan baris riwayat" }
-  section: { value: "56px", job: "jarak antar bagian laporan" }
+  gutter: { value: "20px", job: "jarak bidang kaca ke rel arsip dan ledger, komposisi bernapas" }
+  stack: { value: "16px", job: "padding baris temuan dan arsip" }
+  section: { value: "40px", job: "jarak antar bagian ledger" }
 rounded:
-  input: { value: "16px", job: "input domain dan tombol Scan, sudut membulat elegan" }
-  chip: { value: "999px", job: "penanda status dan KEV berbentuk kapsul lembut" }
+  input: { value: "16px", job: "input dan tombol Scan membulat lembut di bar frosted melayang" }
+  chip: { value: "16px", job: "label cabang retak frosted membulat; penanda status kapsul penuh" }
 ---
 
 # CELAH — DESIGN
 
 Direction decision: user-picked (pengguna memilih motif celah/retakan
-2026-12-30, menolak lempeng basalt sebagai kaku dan UI minimal generik, lalu
-memerintahkan yang keren, canggih, berkarakter, modern, retakan dipertahankan;
-eksekusi arah didelegasikan). Diagnosis penolakan: permukaan batu datar, tepi
-tajam 4px, huruf condensed uppercase, tanpa kedalaman, cahaya, atau gerak —
-minimal generik berkostum geologi. Redesign ini mempertahankan retakan sebagai
-struktur, mengganti materialnya jadi kaca retak bercahaya.
+2026-12-30 dan menolak berurutan: dokumen polos, reskin lilac-magenta,
+lempeng basalt kaku, kaca bercahaya norak, clean realistis jadul, dan hero
+SaaS pine-koral sebagai "ga menarik ga modern gapunya ciri khas masih
+keliatan AI"; eksekusi arah didelegasikan dengan perintah memaksimalkan
+Slopbane). Diagnosis putaran ini: retakan sebelumnya hanya garis dekoratif
+di atas kerangka template; sekarang retakan adalah struktur datanya.
 Surface: Operate (tool scanner satu tugas).
-2026 system: Dark-First Controlled Maximalism pada konsol, kaca frosted terang
-pada laporan — kedalaman berlapis dengan satu sumber cahaya: retakan.
+2026 system: Tactile Realism — satu objek fisik dominan (bidang kaca
+berbingkai aluminium) yang keadaannya berubah oleh data nyata.
 
 ## Product direction
 
 - Audience: pemilik web/UMKM, developer, IT infrastructure yang memantau domain publik.
 - Job: masukkan domain, tahu komponen apa yang terekspos, versinya terbukti dari mana,
   CVE apa yang cocok, dan update ke versi berapa.
-- Primary action: satu tombol Scan bara di konsol obsidian.
-- Content inventory: konsol melayang (wordmark beretakan, form, spesimen contoh,
-  arsip riwayat), lembar laporan kaca (vonis dramatis, strip angka, metadata,
-  temuan CVE, stack, permukaan publik), catatan kaki batas prototype.
-- Trust surface: setiap klaim CVE menampilkan bukti versi persisnya; banner server
-  tidak pernah jadi CVE terkonfirmasi; data kosong tidak diisi karangan.
+- Primary action: satu tombol Scan merah di bingkai bawah bidang kaca.
+- Content inventory: bidang kaca permukaan publik (titik dampak, cabang
+  retak per temuan berlabel CVE, skala ancaman, form di bingkai), rel vonis
+  + arsip insiden di tepi kanan, ledger bukti satu permukaan di bawah
+  (temuan, stack, permukaan publik).
+- Trust surface: setiap cabang retak adalah temuan nyata dengan bukti versi
+  persisnya; banner server tidak pernah jadi CVE terkonfirmasi; kaca utuh
+  berarti belum ada target, bukan klaim aman.
 
-Empty state: konsol penuh + lembar kaca berisi penampang lapisan yang akan diperiksa sebagai strata melayang bergeser, tanpa contoh hasil karangan.
-Loading state: probe menyusuri retakan bercahaya, bar progres gradien bara-violet, simpul tahap menyala mengikuti tiga tahap nyata.
-Error state: pesan spesifik per sebab (domain tidak resolve, target non-publik ditolak, timeout, HTTP error) di panel kaca merah konsol.
-Success state: kata vonis display besar masuk dengan blur-to-sharp, jurang retakan melebar dan berubah warna mengikuti vonis, lalu temuan dan stack.
+Empty state: bidang kaca utuh berbingkai aluminium, cincin tegangan konsentris di titik dampak, label lapisan terukir di kaca, arsip insiden kosong yang jujur.
+Loading state: retakan menjalar bertahap dari titik dampak mengikuti tiga tahap scan nyata, sapuan cahaya menyusuri kaca, target tampil terkunci.
+Error state: pesan spesifik per sebab (domain tidak resolve, target non-publik ditolak, timeout, HTTP error) di bingkai bawah bidang kaca.
+Success state: vonis raksasa di kaca, cabang retak per temuan (panjang CVSS, tebal EPSS, merah KEV) berlabel CVE terpaku di ujung cabang, ledger bukti mengalir di bawah.
 
-Signature interaction: menekan Scan membuat probe bercahaya menyusuri garis retakan vertikal dari konsol ke laporan; saat vonis tiba, jurang retakan melebar/menyempit dan berubah warna mengikuti tingkat bahaya nyata.
+Signature interaction: tombol Scan di bingkai bawah bidang kaca — saat ditekan, titik dampak berdenyut, cabang retak SVG menggambar keluar (stroke-dashoffset) mengikuti tiga tahap, lalu label CVE di ujung cabang bisa diklik dan halaman scroll ke baris detail buktinya di ledger.
 
 ## Reference provenance
 
-- https://www.wiz.io/platform shipped, Wiz cloud security platform, composition hero asimetris lega dengan objek terhubung simpul, imagery ilustrasi garis biru-pink ditolak, interaction form email + CTA kapsul, content data jalur serangan terhubung antar simpul, imagery object simpul terhubung; screenshot .slopbane/refs/wiz-platform.jpg
-- https://axiom.co/blog/introducing-ai-engineering-toolkit shipped, Axiom observability, composition kolom gelap pekat dengan satu aksen oranye, imagery tanpa foto hanya panel data, interaction baris bernomor dalam satu kontainer membulat, content data telemetri mono dan trace waterfall, imagery object panel trace; screenshot .slopbane/refs/axiom.jpg
-- https://www.chainguard.dev/docs/get-started/what-is-chainguard shipped, Chainguard supply-chain security, composition rel kiri + konten lega, imagery tanpa foto, interaction pencarian dan keadaan terpilih lembut violet, content data provenance dan CVE, imagery object tanpa foto; screenshot .slopbane/refs/chainguard-docs.jpg
-- https://hackdesign.org/toolkit/raycast/ shipped, profil Raycast command center, composition tipografi raksasa rapat + tabel spesifikasi, imagery ikon produk gelap beraksen merah, interaction satu bar perintah keyboard-first, content data spesifikasi baris hairline, imagery object ikon perintah; screenshot .slopbane/refs/raycast-profile.jpg
-- https://socket.dev/features/sca shipped, Socket SCA, composition panel alert hidup di hero, imagery panel produk, interaction alert dependency real-time, content data CVE reachable dan kebijakan warn/monitor/block, imagery object panel alert; screenshot gagal blank, trait dari teks halaman terindeks.
+- https://earthquakelivemap.com/ shipped, peta gempa hidup di luar kategori keamanan, composition bidang observasi gelap mendominasi layar dengan angka magnitudo sebagai bahasa pertama, imagery peta/globe data nyata, interaction klik kejadian untuk terbang ke titiknya, content data magnitudo/waktu/kedalaman, imagery object globe seismik; screenshot .slopbane/refs/earthquakelivemap.jpg
+- https://teenage.engineering/products/op-1 shipped, instrumen fisik OP-1 field, composition objek aluminium utuh di tengah ruang lega dengan label kecil tercetak, imagery foto produk nyata, interaction tombol fisik berlabel, content data spesifikasi instrumen, imagery object slab aluminium; screenshot .slopbane/refs/teenage-op1.jpg
+- https://commons.wikimedia.org/wiki/File:Broken_car_window_truck_2015-09-14b.JPG shipped, foto material kaca kendaraan retak dari titik dampak, composition bidang kaca memenuhi bingkai, imagery foto fraktur nyata, interaction tidak ada, content data pola retak radial dan konsentris, imagery object kaca retak; screenshot .slopbane/refs/broken-car-window.jpg
+- https://www.beyondevidence.in/courses/forensic-physics?module=1 shipped, fisika forensik kaca, composition modul belajar, imagery diagram fraktur, interaction diagram interaktif pola retak, content data aturan retak radial terbentuk lebih dulu dan konsentris mengelilingi titik dampak, imagery object diagram kaca; screenshot .slopbane/refs/beyond-evidence.jpg
 
 ## Visual traits
 
-- Wiz: ruang lega asimetris, CTA kapsul, simpul terhubung sebagai bahasa risiko; ditolak: ilustrasi perisai, logo wall, tiga kartu fitur.
-- Axiom: kedalaman near-black, satu aksen oranye menyala, metadata mono, baris hairline dalam satu kontainer membulat; ditolak: kolom blog sempit dan hitam polos tanpa cahaya.
-- Chainguard: hierarki huruf tegas, satu aksen violet, keadaan terpilih lembut; ditolak: kepadatan docs dan rel navigasi generik.
-- Raycast: satu bar perintah sebagai pusat ritual, tipografi rapat berkarakter; ditolak: halaman profil dan tabel spesifikasi.
-- CELAH: konsol obsidian melayang | retakan bercahaya {spacing.gutter} | lembar kaca frosted; cahaya bara-violet lahir dari retakan, bukan ornamen; radius {rounded.input}/{rounded.chip}.
+- EarthquakeLiveMap: bidang observasi mendominasi, angka kejadian terbesar jadi bahasa pertama, warna hanya mengkodekan magnitudo; ditolak: kartu kejadian bertumpuk dan pill filter.
+- Teenage Engineering OP-1: objek fisik aluminium utuh, label instrumen kecil tercetak, satu titik merah, ruang lega tanpa dekorasi; ditolak: halaman marketing produk dan foto stok.
+- Kaca retak Wikimedia: fraktur radial + konsentris dari satu titik dampak memenuhi bidang; ditolak: foto itu sendiri sebagai latar tempelan.
+- Forensik kaca: retak radial menjalar keluar, konsentris mengelilingi dampak, urutan terbaca dari pola; ditolak: kostum kursus dan modal login.
+- CELAH: bidang kaca {colors.ground} berbingkai aluminium | titik dampak terkunci | cabang retak data nyata berlabel {rounded.chip}; cahaya {colors.accent} hanya dari dampak dan KEV.
 
 ## Reference skeletons
 
-- Wiz: nav > hero dua kolom ilustrasi > logo wall > tiga kartu.
-- Axiom: nav gelap > kolom artikel > panel baris bernomor > blok kode.
-- Chainguard: rel docs kiri > artikel > rel kanan daftar isi.
-- Raycast profile: judul raksasa > paragraf + ikon > tabel spesifikasi.
-- CELAH (divergen): konsol obsidian melayang | jurang retakan bercahaya | lembar laporan kaca mengalir; tanpa nav, tanpa logo wall, tanpa kolom tengah.
+- EarthquakeLiveMap: judul > kartu kejadian > peta globe > tabel.
+- OP-1: nav label > kalimat produk > foto objek utuh > spesifikasi.
+- Wikimedia: nav arsip > judul berkas > foto > metadata.
+- Beyond Evidence: rel modul > materi > diagram.
+- CELAH (divergen): strip instrumen > bidang kaca fraktur + rel arsip tepi > ledger bukti satu permukaan; tanpa nav, tanpa hero pemasaran, tanpa kolom tengah.
 
 ## Synthesis matrix
 
-- Wiz: taken ruang lega dan simpul risiko terhubung; developed simpul jadi cabang retak per temuan sebanding CVSS/EPSS; refused ilustrasi dan logo wall.
-- Axiom: taken kedalaman gelap, satu aksen menyala, mono metadata; developed aksen jadi cahaya bara yang keluar dari retakan dan mengkodekan vonis; refused hitam polos blog.
-- Chainguard: taken hierarki tegas dan aksen violet kedua; developed violet jadi ujung gradien retakan melawan bara; refused rel docs.
-- Raycast: taken ritual satu bar perintah; developed bar jadi konsol scan utuh berisi form, spesimen, arsip; refused profil produk.
-- Socket: taken alert hidup dan CVE reachable sebagai prioritas; developed KEV/EPSS jadi ketebalan dan warna cabang retak; refused panel marketing.
+- EarthquakeLiveMap: taken bidang observasi dominan dan angka kejadian sebagai bahasa pertama; developed magnitudo jadi vonis + skala ancaman 4 tingkat di kaca; refused kartu kejadian dan pill.
+- OP-1: taken objek aluminium utuh, label kecil tercetak, satu titik merah; developed bingkai aluminium + sekrup sudut + label lapisan terukir + form sebagai kontrol bingkai; refused marketing produk.
+- Kaca retak Wikimedia: taken fraktur radial-konsentris memenuhi bidang; developed pola itu digambar ulang dari data scan, bukan foto; refused latar foto tempelan.
+- Forensik kaca: taken aturan radial menjalar dan konsentris mengelilingi dampak; developed cincin tegangan sebanyak tingkat ancaman dan cabang per temuan; refused kostum kursus.
 
-Upgrade thesis: gabungan ini lebih bisa dipertanggungjawabkan daripada tiap referensi karena vonisnya membawa bukti versi dan label keyakinan anti-false-positive, dan cahayanya mengkodekan tingkat bahaya nyata, bukan sekadar dekorasi premium.
-Physical structure: observatorium kaca retak — konsol obsidian dan lembar laporan frosted adalah dua pecahan satu kaca, jurang retakan bercahaya di antaranya melebar mengikuti vonis.
+Upgrade thesis: gabungan ini lebih bisa dipertanggungjawabkan daripada tiap referensi karena pola frakturnya bukan ilustrasi — tiap cabang adalah CVE nyata yang panjang, tebal, dan warnanya diturunkan dari CVSS, EPSS, dan KEV, dengan bukti versi satu klik di ledger.
+Physical structure: permukaan publik target sebagai bidang kaca/viewport besar berbingkai aluminium yang retak dari titik dampak; form terintegrasi di bingkai bawahnya, laporan mengalir peta fraktur lalu ledger bukti, riwayat rel tepi arsip insiden.
 Owner eye loop: first render is a draft; screenshot hero and full page compared against references and benchmarks; rebuild structure if it reads as a section tour; owner verdict pending.
 
-## Arah turunan referensi (2026-12-30, putaran kaca retak)
+## Arah turunan referensi
 
-- A. Observatorium kaca retak (Axiom kedalaman + Wiz simpul + Raycast ritual): konsol gelap melayang, retakan bercahaya mengkodekan vonis, laporan frosted. TERPILIH — retakan jadi sumber cahaya dan struktur, bukan motif tempelan.
-- B. Markas keamanan terang (Wiz dekat): lega dan kapsul, retakan garis terang. Ditolak: terlalu dekat marketing SaaS generik.
-- C. Instrumen docs violet (Chainguard dekat): rapi dan tegas. Ditolak: kepadatan dokumentasi, kurang dramatis.
-- D. Bar perintah tunggal (Raycast dekat): fokus ekstrem. Ditolak: laporan detail kehilangan ruang.
+- A. Bidang kaca dampak (peta gempa + OP-1 + fraktur forensik): kaca berasap berbingkai aluminium mendominasi, retakan data nyata, ledger terang. TERPILIH — satu objek fisik jadi struktur, retakan terlihat dari seberang ruangan.
+- B. Globe permukaan (peta gempa dekat): target sebagai globe simpul. Ditolak: metafora geografi tidak cocok domain, risiko kostum dashboard.
+- C. Slab instrumen terang penuh (OP-1 dekat): seluruh halaman aluminium terang. Ditolak: vonis Bahaya kehilangan bidang gelap tempat cahaya dampak terbaca.
+- D. Foto kaca retak sebagai hero (Wikimedia dekat): dramatis tapi statis. Ditolak: retakan tidak berubah oleh hasil scan, jadi dekorasi.
 
 ## Identity record
 
-Product ritual: pemilik web memasukkan domainnya sekali, membaca vonis, lalu memperbaiki komponen yang ditunjuk buktinya.
-Dominant object: jurang retakan bercahaya vertikal antara konsol obsidian dan lembar kaca, lebar dan warnanya dari vonis nyata.
-Not copied: ilustrasi Wiz, kolom blog Axiom, rel docs Chainguard, dan lempeng basalt CELAH sebelumnya sengaja tidak disalin.
-Taste profile: bersih-elegan, modern canggih berkarakter, kedalaman berlapis, sudut membulat, satu aksen kuat, daftar terbaca tanpa card pisah-pisah berlebihan; pastel generik dan minimal kaku REJECTED-BEFORE.
-Hero imagery: product object, konsol dan kepala vonis adalah objek utama layar pertama; tool Operate tanpa foto stok dan tanpa ilustrasi generik.
+Product ritual: pemilik web mengunci domainnya di titik dampak sekali, membaca peta frakturnya, lalu memperbaiki komponen yang ditunjuk cabangnya.
+Dominant object: bidang kaca permukaan publik berbingkai aluminium dengan titik dampak dan cabang retak data nyata.
+Not copied: globe dan kartu kejadian EarthquakeLiveMap, foto produk OP-1, foto kaca Wikimedia, dan hero SaaS CELAH sebelumnya sengaja tidak disalin.
+Taste profile: bersih-elegan, modern canggih berkarakter, objek fisik sebagai struktur (Ruma Node, UMKM shopfront, Mahjong, slot demo), satu aksen kuat; pastel generik, minimal kaku, dan hero SaaS REJECTED-BEFORE.
+Hero imagery: product object, bidang kaca fraktur adalah objek utama layar pertama; tool Operate tanpa foto stok dan tanpa ilustrasi generik.
 
 ## Composition record
 
-Composition arc: instrumen (konsol: wordmark+form+arsip) > retakan (jurang bercahaya pengkode vonis) > vonis (kepala lembar kaca) > bukti (temuan+stack+permukaan) > catatan kaki.
-Dominant object: jurang retakan bercahaya vertikal penuh tinggi.
-Wow moment: retakan melebar, memerah, dan berdenyut cahaya saat vonis Bahaya tiba; menyempit jadi garis rambut hijau saat Aman.
-Thread: garis retakan yang sama berlanjut dari atas ke bawah halaman dan ke latar, cabang per temuan menyimpang darinya sebanding risiko.
+Composition arc: strip instrumen (wordmark + jam pantau + status) > bidang kaca (dampak + fraktur + form bingkai) > rel tepi (vonis + arsip insiden) > ledger bukti (temuan + stack + permukaan).
+Dominant object: bidang kaca berbingkai aluminium selebar sisa viewport.
+Wow moment: retakan menjalar dari titik dampak selama scan dan berhenti sebagai peta fraktur berlabel CVE; KEV menyala merah penuh.
+Thread: cabang retak yang sama berlanjut dari bidang kaca ke glyph cabang di tiap baris temuan ledger.
 
 ## Seed layout consequence
 
-Objek kaca retak mengubah layout jadi konsol melayang + lembar frosted selebar sisa viewport dipisah jurang bercahaya, bukan kolom tengah atau grid dashboard.
-Palette source: obsidian {colors.card}, mutiara lavender {colors.ground}, bara {colors.accent} dan violet ujung retakan — material kaca retak bercahaya, bukan palet kategori keamanan.
-Physical continuity: retakan yang sama berlanjut throughout scroll dan latar; konsol dan lembar adalah dua pecahan satu kaca di every section, bukan hero bermotif lalu section polos.
-Real evidence assets: none — no fake CSS visuals; bukti tampil sebagai data scan nyata pengguna (favicon target, bukti mono, meter dari nilai nyata).
-Section rhythm variation: konsol gelap dense melayang, kepala vonis dramatis lega, temuan panel kaca bercabang, stack table rapat, permukaan panel ukur; density dan bentuk berbeda per bagian.
+Objek kaca dampak mengubah layout jadi bidang full-bleed asimetris + rel arsip tepi + ledger satu permukaan, bukan kolom tengah 1240px atau grid dashboard.
+Palette source: aluminium {colors.ground}, kaca berasap, ledger {colors.surface}, merah cahaya dampak {colors.accent} — material objeknya, bukan palet kategori keamanan.
+Physical continuity: bidang kaca yang sama memegang keadaan kosong, memindai, dan vonis; glyph cabang berlanjut throughout ledger di every section, bukan hero bermotif lalu section polos.
+Real evidence assets: none — no fake CSS visuals; bukti tampil sebagai data scan nyata pengguna (favicon target, bukti mono, cabang dari nilai nyata).
+Section rhythm variation: bidang kaca gelap dramatis, rel vonis angka besar, temuan baris ledger ber-glyph cabang, stack tabel rapat, permukaan baris ukur; density dan bentuk berbeda per bagian.
 
 ## Material system
 
-Kaca frosted {colors.surface} berblur di atas mutiara lavender {colors.ground}
-melawan obsidian {colors.card} bergradien cahaya, tinta {colors.ink}, bara
-{colors.accent} hanya keluar dari retakan dan tombol. Bayangan lembut berlapis,
-sudut membulat {rounded.input}/{rounded.chip}, gradien halus bara-violet lahir
-dari retakan. Signature move: Dominant Object + The Breakout — retakan membelah
-halaman, bercahaya, dan mengkodekan vonis. Warna vonis hanya dari hasil nyata.
+Aluminium {colors.ground} mengelilingi kaca berasap berbingkai tebal bersekrup
+sudut, ledger {colors.surface} datar melawan tinta {colors.ink}, merah
+{colors.accent} hanya keluar dari titik dampak, KEV, dan tombol Scan.
+Kontrol bersudut tegas {rounded.input}/{rounded.chip}, tanpa kapsul, tanpa
+kartu bertumpuk. Signature move: Dominant Object + The Breakout — fraktur
+membelah bidang dan mengkodekan risiko. Warna vonis hanya dari hasil nyata.
 
 ## Signature decisions
 
-- Layout asimetris konsol melayang + lembar kaca: jurang retakan bercahaya vertikal penuh tinggi; lebar 8px Aman, 19px Belum, 30px Kemungkinan, 42px Bahaya, warna dan glow mengikuti vonis.
-- Cabang retak per temuan tergambar animasi: panjang sebanding CVSS, ketebalan sebanding EPSS, merah menyala bila KEV; bentuk diturunkan dari ID CVE.
-- Wordmark Sora ekstrabold dengan huruf A gradien bara-violet dan garis retak bercahaya di bawahnya; vonis masuk blur-to-sharp.
-- Konsol obsidian berisi form besar, spesimen kaca, arsip hidup; satu tombol primer Scan bara bergradien.
-- Bar proporsi membulat berpendar dari hitungan komponen nyata, strip angka dalam panel kaca inset.
+- Bidang kaca berbingkai aluminium + sekrup sudut mendominasi layar pertama; form Scan terintegrasi di bingkai bawah kaca, bukan hero pemasaran terpisah.
+- Cabang retak per temuan digambar dari data: panjang sebanding CVSS, tebal sebanding EPSS, merah penuh bila KEV, label CVE terpaku di ujung cabang dan bisa diklik ke detail.
+- Cincin tegangan konsentris sebanyak tingkat ancaman nyata mengelilingi titik dampak terkunci ber-reticle dengan favicon target.
+- Keadaan kosong adalah kaca utuh berlabel lapisan terukir; belum-terverifikasi tampil sebagai cabang abu berlabel komponen, bukan diklaim aman.
+- Rel tepi arsip insiden berbar severity dan ledger bukti satu permukaan berhairline, tanpa kartu radius besar.
 
 ## Known gaps
 
 - Pencocokan CVE WordPress core/plugin belum tersedia (OSV tidak menutupinya); komponennya ditampilkan dengan versi + bukti dan label belum tercocokkan.
 - Mode terverifikasi pemilik domain dan alert pantauan di luar prototype ini.
+- Celah teoretis DNS-rebinding TOCTOU pada pengambil halaman: validasi dan fetch me-resolve terpisah, mitigasi berlapis ada, pinning koneksi belum.
 
 ## Screenshot critique
 
-Screenshot critique: hero desktop dan mobile keadaan siaga (beacon SIAGA, radar, lapisan diawasi), full page laporan Bahaya getbootstrap.com/docs/3.4/ (6 CVE, 1 KEV, banner alarm, skala ancaman level 4) dan laporan PERIKSA example.com dibandingkan ke Elastic (triase severity terambil, kepadatan Kibana ditolak), Defender (insiden+bukti terambil, antrean enterprise ditolak), Axiom (kedalaman terambil, blog ditolak). Stiff points: konsol sticky menyimpan posisi scroll internal saat laporan dibuka dari arsip sehingga beacon bisa di luar layar; strata kosong bergeser tetap terbaca sebagai daftar. Keputusan: ship putaran kewaspadaan ini, owner verdict pending.
+Screenshot critique: hero desktop dan mobile keadaan kosong (kaca utuh, cincin tegangan, form bingkai, strip kunci uji) dan full page laporan dibandingkan ke EarthquakeLiveMap (bidang observasi terambil, kartu ditolak), OP-1 (objek aluminium + label terambil, marketing ditolak), dan benchmark objek-fisik pemilik (Ruma Node, UMKM, Mahjong, slot demo). Stiff points: rel legenda dan chip contoh putaran pertama dibuang atas kritik audit, label lapisan kini terukir di kaca; bidang kosong masih gelap dominan. Rebuild/ship decision: ship putaran ini setelah verifikasi laporan Bahaya dan belum-terverifikasi nyata, owner verdict pending.
 
-## Gate report (putaran kaca retak 2026-12-30, skor mentah)
+## Gate report (putaran bidang kaca dampak 2026-12-30, skor mentah)
 
 - design_gate --strict: PASS.
-- ship_gate: FAIL apa adanya. Lolos: design_gate, spec compliance, deep_scan render vibe 0 genericness 0, design_check, promise, data_realism, taste, clone distance, divergence 1.00, convergence, motion_qa, voice, copy_lint, layout grammar, stiffness 1 temuan. Gagal: detector 11>10 hard 1, render_check geometry, deep_scan centroid washed, skeleton band, liveness 2, visual fingerprint, tidiness — mayoritas mengukur shell statis tanpa server action yang dirender gate, bukan aplikasi hidup; render nyata diverifikasi lewat audit probe (kosong desktop+mobile, progres tahap 3, laporan Bahaya getbootstrap.com/docs/3.4/ 6 CVE terkonfirmasi 1 KEV, arsip terisi). Skor tidak diklaim sebagai bukti keren; vonis mata pemilik pending.
+- detector source: 81/100 mentah atas App.tsx+theme.css, mayoritas false
+  positive teritemisasi (example.com memang target contoh yang dipertahankan,
+  label form htmlFor tidak terbaca detector, label ukiran 10-11px disengaja,
+  arbitrary values Tailwind). Di dalam ship_gate detector terukur 11/100.
+- ship_gate: FAIL apa adanya. Lolos: design_gate, spec compliance,
+  deep_scan render vibe 0 genericness 0, design_check, promise,
+  data_realism, taste, clone distance, divergence 1.00, convergence,
+  motion_qa, voice, copy_lint, layout grammar, stiffness 1 temuan. Gagal:
+  detector 11>10 hard 1, render_check geometry, deep_scan centroid washed,
+  skeleton band, liveness 2, visual fingerprint, tidiness — gate me-render
+  shell statis tanpa server action. Skor tidak diklaim sebagai bukti
+  anti-slop atau keren; vonis mata pemilik pending.
 
-## Putaran kewaspadaan keamanan (2026-12-30, koreksi pemilik)
+## Pelembutan bahasa visual (2026-12-30, "Jangan kakuu UI nya")
 
-Pemilik: UI modern retakan "kurang terasa nuansa keamanan kewaspadaannya".
-Retakan observatorium kaca dipertahankan; ditambah lapisan operasi keamanan
-yang seluruhnya terikat data nyata, tanpa kostum hacker hijau dan tanpa
-kembali kaku.
+Vonis pemilik atas putaran bidang kaca: bingkai aluminium bersekrup, tepi
+tajam 0px, label mono uppercase terukir, strip uji tersegmentasi, dan
+Chakra Petch terasa kaku. Identitas dipertahankan (bidang kaca permukaan
+publik, cabang retak dari CVSS/EPSS/KEV nyata, nuansa siaga), eksekusi
+dilembutkan: kaca cair frosted membulat 32px melayang tanpa bingkai dan
+sekrup, cabang fraktur digambar kurva organik halus (Catmull-Rom) dengan
+glow blur dan halo dampak bernapas, cahaya bidang mengikuti vonis, form
+jadi bar frosted melayang berinput/tombol membulat besar, contoh target
+chip kapsul ringkas, status siaga kapsul tenang, rel dan ledger permukaan
+lembut 28px berbayangan berlapis, judul sentence-case, chip status kapsul,
+spacing lega. Tipografi satu keluarga Archivo (display tracking rapat),
+mono hanya untuk data mentah. Animasi: retakan mengalir 1,5s, label cabang
+muncul berurutan, vonis naik halus, hover terangkat; reduced-motion
+dihormati. Mesin scan, data, dan isi laporan tidak berubah.
 
-Referensi security operations shipped yang diriset putaran ini:
-- https://www.elastic.co/guide/en/security/8.3/es-ui-overview.html shipped, Elastic Security, composition ringkasan alert per severity + workspace investigasi, imagery tanpa foto, interaction triase alert dan timeline, content data severity/risk score/host, imagery object daftar alert; trait dari teks dokumentasi resmi.
-- https://learn.microsoft.com/en-us/defender-xdr/investigate-incident-cases shipped, Microsoft Defender XDR, composition antrean insiden + attack story, imagery graf insiden, interaction prioritas dan bukti per alert, content data severity/impacted assets/evidence, imagery object graf serangan; trait dari teks dokumentasi resmi.
-- https://docs.datadoghq.com/security/cloud_siem/?lang_pref=en shipped, Datadog Cloud SIEM, composition overview sinyal + entitas berisiko tinggi, imagery panel sinyal, interaction investigasi sinyal, content data security signals dan kasus terbuka, imagery object panel sinyal; trait dari teks dokumentasi resmi.
-- https://developer.crowdstrike.com/foundry/experience-capabilities/dashboards/ shipped, CrowdStrike Falcon, composition dashboard deteksi per severity, imagery widget data, interaction drill-down deteksi, content data severity dan threat graph, imagery object widget deteksi; trait dari teks dokumentasi resmi.
-
-Trait diambil/dikembangkan/ditolak:
-- Elastic: diambil triase severity sebagai bahasa pertama; dikembangkan jadi tingkat ancaman global SIAGA/MEMINDAI/AMAN/PERIKSA/BAHAYA yang hidup dari vonis; ditolak kepadatan Kibana dan navigasi SIEM.
-- Defender: diambil insiden sebagai unit laporan dan bukti per temuan; dikembangkan jadi laporan insiden + target terkunci ber-reticle + prioritas tindak per temuan; ditolak graf entitas generik dan antrean enterprise.
-- Datadog: diambil sinyal berisiko tinggi menonjol di overview; dikembangkan jadi banner alarm KEV dan skala ancaman 4 tingkat; ditolak grid widget dashboard.
-- CrowdStrike: diambil severity deteksi yang tidak bisa diabaikan; dikembangkan jadi zona bahaya pada meter CVSS/EPSS dan cabang retak jalur intrusi; ditolak skor tunggal tanpa bukti.
-
-Keputusan kewaspadaan yang terlihat di screenshot:
-- Beacon tingkat ancaman di konsol berdenyut (cepat saat BAHAYA/MEMINDAI, lambat saat tenang) dengan jam pantau hidup dan target terkunci.
-- Tepi peringatan tipis di atas lembar laporan dan warna --alert global mengikuti vonis; retakan berdenyut alarm saat Bahaya.
-- Pemindaian: sapuan cahaya menyusuri lembar, target tampil terkunci reticle, tahap berbahasa operasi keamanan.
-- Vonis sebagai alarm insiden: strip laporan insiden, skala ancaman, banner KEV berdenyut, tag Prioritas tindak sekarang, bukti forensik.
-- Keadaan awal siaga: radar sapuan lambat, lapisan perimeter berstatus diawasi, arsip insiden berbar severity.
-
-## Gate report (putaran kewaspadaan 2026-12-30, skor mentah)
-
-- design_gate --strict: PASS (setelah kritik screenshot diperbarui).
-- ship_gate: FAIL apa adanya, pola sama seperti putaran sebelumnya — gate
-  me-render shell statis tanpa server action. Lolos: design_check, promise,
-  data_realism, taste, clone distance, divergence 1.00, convergence, motion_qa,
-  voice, copy_lint, layout grammar, stiffness 1 temuan. Gagal: detector,
-  rendered DOM, deep_scan centroid washed (vibe 4, genericness 0), skeleton
-  band, liveness 2, visual fingerprint, tidiness. Render nyata diverifikasi
-  lewat audit probe: siaga desktop+mobile, MEMINDAI tahap 3, laporan Bahaya
-  getbootstrap.com/docs/3.4/ (6 CVE, 1 KEV, skala level 4, banner alarm),
-  laporan PERIKSA example.com (skala level 3). Skor tidak diklaim sebagai
-  bukti kewaspadaan terasa; vonis mata pemilik pending.
+Gate putaran pelembutan: design_gate --strict PASS (14 screenshot referensi terarsip). Skor tidak diklaim sebagai bukti tidak kaku; vonis mata pemilik pending.
