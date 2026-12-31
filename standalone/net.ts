@@ -49,13 +49,13 @@ function isPrivate(ip: string): boolean {
   );
 }
 
-export async function tlsProbe(hostname: string): Promise<TlsInfo | null> {
+export async function tlsProbe(hostname: string, address?: string | null): Promise<TlsInfo | null> {
   if (isBlockedHost(hostname)) return null;
-  let addresses: string[];
+  let addresses: string[] = [];
   try {
     addresses = await resolveDns(hostname);
   } catch {
-    return null;
+    if (!address) return null;
   }
   if (addresses.length === 0 || addresses.some((ip) => !isPlaceholder(ip) && isPrivate(ip))) {
     return null;
@@ -63,7 +63,13 @@ export async function tlsProbe(hostname: string): Promise<TlsInfo | null> {
   // Pin ke alamat tervalidasi. Bila resolusi hanya memberi placeholder
   // proxy egress, alamat asli tidak diketahui: probe dibatalkan jujur,
   // bukan fallback ke hostname.
-  const pinned = addresses.find((ip) => !isPlaceholder(ip));
+  // IP dari DoH (hasil fetchDnsSurface) divalidasi ulang di sini: hanya
+  // IPv4 publik non-placeholder yang boleh dipin, dengan SNI hostname asli.
+  const pinnedFromDoh =
+    address && /^\d+\.\d+\.\d+\.\d+$/.test(address) && !isPlaceholder(address) && !isPrivate(address)
+      ? address
+      : null;
+  const pinned = pinnedFromDoh ?? addresses.find((ip) => !isPlaceholder(ip));
   if (!pinned) return null;
   return await new Promise<TlsInfo | null>((resolve) => {
     const socket = connect(
@@ -86,6 +92,15 @@ export async function tlsProbe(hostname: string): Promise<TlsInfo | null> {
                 : null,
             protocol: socket.getProtocol(),
             authorized: socket.authorized,
+            san: (cert.subjectaltname ?? "")
+              .split(/,\s*/)
+              .map((entry) => entry.replace(/^DNS:/i, "").trim())
+              .filter(Boolean)
+              .slice(0, 12),
+            cipher: (() => {
+              const c = socket.getCipher();
+              return c?.name ? `${c.name}${c.version ? ` (${c.version})` : ""}` : null;
+            })(),
           });
         } catch {
           resolve(null);
