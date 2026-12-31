@@ -1,5 +1,6 @@
-// Resolusi DNS + probe TLS untuk server mandiri CELAH.
-// Probe TLS dipin ke alamat publik tervalidasi dengan SNI hostname asli.
+// DNS resolution + TLS probe for the standalone CELAH server.
+// The TLS probe is pinned to a validated public address with the real
+// hostname as SNI.
 
 import { lookup } from "node:dns/promises";
 import { connect } from "node:tls";
@@ -13,7 +14,7 @@ export async function resolveDns(hostname: string): Promise<string[]> {
 function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return true;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) return true; // IP literal tidak di-probe
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":")) return true; // IP literals are not probed
   return !host.includes(".");
 }
 
@@ -60,11 +61,11 @@ export async function tlsProbe(hostname: string, address?: string | null): Promi
   if (addresses.length === 0 || addresses.some((ip) => !isPlaceholder(ip) && isPrivate(ip))) {
     return null;
   }
-  // Pin ke alamat tervalidasi. Bila resolusi hanya memberi placeholder
-  // proxy egress, alamat asli tidak diketahui: probe dibatalkan jujur,
-  // bukan fallback ke hostname.
-  // IP dari DoH (hasil fetchDnsSurface) divalidasi ulang di sini: hanya
-  // IPv4 publik non-placeholder yang boleh dipin, dengan SNI hostname asli.
+  // Pin to a validated address. When resolution only yields an egress
+  // proxy placeholder, the real address is unknown: the probe is
+  // honestly abandoned instead of falling back to the hostname.
+  // The DoH IP (from fetchDnsSurface) is revalidated here: only a public
+  // non-placeholder IPv4 may be pinned, with the real hostname as SNI.
   const pinnedFromDoh =
     address && /^\d+\.\d+\.\d+\.\d+$/.test(address) && !isPlaceholder(address) && !isPrivate(address)
       ? address

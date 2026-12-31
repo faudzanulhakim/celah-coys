@@ -1,14 +1,14 @@
-// Render headless sungguhan untuk CELAH mandiri: Chromium sistem
-// dikendalikan langsung lewat Chrome DevTools Protocol (tanpa
-// dependensi baru — lebih ramping daripada playwright-core, dan image
-// hanya menambah Chromium sistem). Opsional via CELAH_RENDER=1.
+// Real headless rendering for standalone CELAH: system Chromium driven
+// directly over the Chrome DevTools Protocol (no new dependency — leaner
+// than playwright-core, and the image only adds system Chromium).
+// Optional via CELAH_RENDER=1.
 //
-// Keamanan: user agent jujur CELAH persis, tanpa menyamar, tanpa bypass
-// WAF. Semua request browser diintersep (Fetch domain) dan divalidasi
-// dengan guard anti-SSRF yang sama seperti safeFetch sebelum diteruskan;
-// host/IP non-publik diblokir. Batas waktu total, batas jumlah request,
-// download ditolak, tanpa klik/form submit — hanya muat halaman utama,
-// tunggu network idle singkat, baca DOM/global, selesai.
+// Safety: the exact honest CELAH user agent, no impersonation, no WAF
+// bypass. Every browser request is intercepted (Fetch domain) and
+// validated with the same anti-SSRF guard as safeFetch before being let
+// through; non-public hosts/IPs are blocked. Total time limit, request
+// count limit, downloads denied, no clicks/form submits — only load the
+// homepage, wait for a brief network idle, read the DOM/globals, done.
 
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +47,7 @@ export function chromiumPath(): string | null {
   return null;
 }
 
-// Guard murni untuk pengujian: URL request render boleh diteruskan?
+// Pure guard for tests: may this render request URL be let through?
 export async function renderRequestAllowed(
   rawUrl: string,
   resolve: DnsResolver,
@@ -58,7 +58,7 @@ export async function renderRequestAllowed(
   } catch {
     return false;
   }
-  // data:/blob: tidak menyentuh jaringan; about:blank halaman awal.
+  // data:/blob: never touch the network; about:blank is the start page.
   if (url.protocol === "data:" || url.protocol === "blob:" || rawUrl === "about:blank") {
     return true;
   }
@@ -115,7 +115,7 @@ export async function renderPage(
 ): Promise<RenderOutcome> {
   const chromium = opts?.chromium ?? chromiumPath();
   if (!chromium) {
-    throw new Error("Chromium tidak ditemukan (pasang chromium atau set CELAH_CHROMIUM_PATH).");
+    throw new Error("Chromium not found (install chromium or set CELAH_CHROMIUM_PATH).");
   }
   const timeoutMs = opts?.timeoutMs ?? RENDER_TIMEOUT_MS;
   const maxRequests = opts?.maxRequests ?? RENDER_MAX_REQUESTS;
@@ -140,7 +140,7 @@ export async function renderPage(
   let requests = 0;
   let blockedRequests = 0;
   try {
-    // Port CDP ditulis Chromium ke DevToolsActivePort di user-data-dir.
+    // Chromium writes the CDP port to DevToolsActivePort in the user-data-dir.
     let port = 0;
     const portDeadline = Date.now() + 10_000;
     while (Date.now() < portDeadline) {
@@ -152,17 +152,17 @@ export async function renderPage(
         await Bun.sleep(100);
       }
     }
-    if (!port) throw new Error("Chromium headless tidak membuka port CDP.");
+    if (!port) throw new Error("Headless Chromium did not open a CDP port.");
     const targets = (await (
       await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000) })
     ).json()) as { type?: string; webSocketDebuggerUrl?: string }[];
     const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-    if (!page?.webSocketDebuggerUrl) throw new Error("Target halaman CDP tidak ditemukan.");
+    if (!page?.webSocketDebuggerUrl) throw new Error("CDP page target not found.");
 
     const ws = new WebSocket(page.webSocketDebuggerUrl);
     await new Promise<void>((resolveOpen, rejectOpen) => {
       ws.onopen = () => resolveOpen();
-      ws.onerror = () => rejectOpen(new Error("Koneksi CDP gagal."));
+      ws.onerror = () => rejectOpen(new Error("CDP connection failed."));
     });
     let nextId = 1;
     const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
@@ -224,11 +224,11 @@ export async function renderPage(
     const deadline = Date.now() + timeoutMs;
     const withDeadline = async <T>(promise: Promise<T>, label: string): Promise<T> => {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`Render melewati batas ${Math.round(timeoutMs / 1000)} detik (${label}).`);
+      if (remaining <= 0) throw new Error(`Render exceeded the ${Math.round(timeoutMs / 1000)}s limit (${label}).`);
       return Promise.race([
         promise,
         Bun.sleep(remaining).then(() => {
-          throw new Error(`Render melewati batas ${Math.round(timeoutMs / 1000)} detik (${label}).`);
+          throw new Error(`Render exceeded the ${Math.round(timeoutMs / 1000)}s limit (${label}).`);
         }),
       ]);
     };
@@ -239,7 +239,7 @@ export async function renderPage(
       send("Emulation.setUserAgentOverride", { userAgent: CELAH_USER_AGENT }),
       "setUserAgentOverride",
     );
-    // Download ditolak: render tidak pernah mengunduh berkas target.
+    // Downloads denied: rendering never downloads target files.
     await send("Page.setDownloadBehavior", { behavior: "deny" }).catch(() => undefined);
     await withDeadline(
       send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }),
@@ -247,32 +247,32 @@ export async function renderPage(
     );
     const nav = await withDeadline(send("Page.navigate", { url: targetUrl }), "navigate");
     if (typeof nav.errorText === "string" && nav.errorText) {
-      throw new Error(`Render gagal memuat halaman: ${nav.errorText}`);
+      throw new Error(`Render failed to load the page: ${nav.errorText}`);
     }
-    // Tunggu load + network idle singkat (800 ms tanpa request baru),
-    // tetap di dalam batas waktu total. Tanpa klik, tanpa form submit.
+    // Wait for load + a brief network idle (800 ms with no new request),
+    // staying inside the total time limit. No clicks, no form submits.
     while (Date.now() < deadline) {
       if (loadFired && Date.now() - lastActivityAt >= 800) break;
       await Bun.sleep(100);
     }
-    if (!loadFired) throw new Error("Render timeout: halaman tidak selesai dimuat.");
+    if (!loadFired) throw new Error("Render timeout: the page did not finish loading.");
     const evaluated = await withDeadline(
       send("Runtime.evaluate", {
         expression: PROBE_EXPRESSION,
         returnByValue: true,
         awaitPromise: false,
       }),
-      "probe DOM",
+      "DOM probe",
     );
     const result = evaluated.result as { value?: RenderProbe } | undefined;
-    if (!result?.value) throw new Error("Probe DOM render tidak mengembalikan hasil.");
+    if (!result?.value) throw new Error("Render DOM probe returned no result.");
     ws.close();
     return { probe: result.value, requests, blockedRequests };
   } finally {
     try {
       proc.kill();
     } catch {
-      // proses sudah mati
+      // process already dead
     }
     rmSync(userDataDir, { recursive: true, force: true });
   }

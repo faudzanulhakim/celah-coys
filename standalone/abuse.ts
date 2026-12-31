@@ -1,5 +1,5 @@
-// Helper murni perlindungan abuse + retensi laporan CELAH mandiri.
-// Dipisah dari server.ts agar bisa diunit-test tanpa jaringan.
+// Pure abuse-protection and report-retention helpers for standalone CELAH.
+// Kept apart from server.ts so they can be unit-tested without a network.
 
 export class SlidingWindowLimiter {
   private hits = new Map<string, number[]>();
@@ -9,7 +9,7 @@ export class SlidingWindowLimiter {
     private readonly windowMs: number,
   ) {}
 
-  /** Catat satu hit bila masih di bawah batas; true bila diizinkan. */
+  /** Record one hit if still under the limit; true when allowed. */
   allow(key: string, now = Date.now()): boolean {
     if (this.limit <= 0) return true;
     const kept = (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
@@ -22,7 +22,7 @@ export class SlidingWindowLimiter {
     return true;
   }
 
-  /** Batalkan hit terakhir (mis. scan gagal validasi tidak memakan kuota). */
+  /** Undo the last hit (e.g. a scan that failed validation uses no quota). */
   refund(key: string): void {
     this.hits.get(key)?.pop();
   }
@@ -32,7 +32,7 @@ export class SlidingWindowLimiter {
   }
 }
 
-/** Laporan kedaluwarsa bila selesai (atau dibuat) sebelum cutoff retensi. */
+/** A report is expired when finished (or created) before the retention cutoff. */
 export function isReportExpired(
   finishedAtMs: number | null,
   createdAtMs: number,

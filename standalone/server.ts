@@ -1,15 +1,16 @@
-// Server mandiri CELAH: satu proses Bun menyajikan UI, API scan tanpa
-// login, laporan ber-token, monitoring + webhook, dan badge SVG dinamis.
-// Data di SQLite lokal. Tanpa runtime host apa pun.
+// Standalone CELAH server: one Bun process serves the UI, the no-login
+// scan API, tokened reports, monitoring + webhooks, and dynamic SVG
+// badges. Data lives in local SQLite. No host runtime involved.
+// API errors are bilingual { id, en } via tx(); logs/comments are English.
 
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { desc, eq } from "drizzle-orm";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createActions, normalizeResult, type ActionName } from "../server/src/actions";
+import { createActions, normalizeLegacyResult, type ActionName } from "../server/src/actions";
 import * as schema from "../server/src/schema";
-import { parseTarget, type ScanResult } from "../server/src/scanner";
+import { parseTarget, tx, type ScanResult } from "../server/src/scanner";
 import { badgeSvg } from "../client/src/reportExport";
 import { resolveDns, tlsProbe } from "./net";
 import { renderEnabled, renderPage } from "./render";
@@ -29,9 +30,9 @@ const MAX_CONCURRENT_SCANS = Math.max(1, envInt("MAX_CONCURRENT_SCANS", 3));
 const SCAN_CACHE_TTL_MS = envInt("SCAN_CACHE_TTL_MS", 60 * 60 * 1000);
 const TRUST_PROXY = process.env.TRUST_PROXY === "1";
 const MONITOR_REFRESH_MS = envInt("MONITOR_REFRESH_MS", 60 * 60 * 1000);
-// Laporan scan temporary: default 24 jam, lalu terhapus otomatis dari
-// SQLite. Nilai pecahan diterima (mis. 0.001) untuk pengujian/operator.
-// 0 = retensi dimatikan secara eksplisit oleh operator.
+// Temporary scan reports: 24 hours by default, then automatically
+// deleted from SQLite. Fractional values are accepted (e.g. 0.001) for
+// testing/operators. 0 = retention explicitly disabled by the operator.
 const REPORT_RETENTION_HOURS = (() => {
   const n = Number(process.env.REPORT_RETENTION_HOURS ?? 24);
   return Number.isFinite(n) && n >= 0 ? n : 24;
@@ -122,8 +123,8 @@ CREATE INDEX IF NOT EXISTS nvd_cache_fetched_at_idx ON nvd_cache (fetched_at);
 
 const db = drizzle(sqlite, { schema });
 
-// Hapus laporan kedaluwarsa secara fisik. Tabel monitors tidak disentuh:
-// pantauan milik token pemilik tetap hidup sampai pemilik menghentikannya.
+// Physically delete expired reports. The monitors table is untouched:
+// monitors owned by an owner token live until the owner stops them.
 function cleanupExpiredReports(): number {
   if (REPORT_RETENTION_MS <= 0) return 0;
   const cutoff = Date.now() - REPORT_RETENTION_MS;
@@ -135,8 +136,8 @@ function cleanupExpiredReports(): number {
 function cleanupExpiredChallenges(): void {
   sqlite.query("DELETE FROM owner_challenges WHERE expires_at < ?").run(Date.now());
 }
-// Cache CT log crt.sh hanya segar 24 jam; baris kedaluwarsa dibuang
-// fisik agar nama subdomain lama tidak menumpuk di SQLite.
+// The crt.sh CT-log cache is only fresh for 24 hours; expired rows are
+// physically dropped so old subdomain names do not pile up in SQLite.
 function cleanupExpiredCtCache(): void {
   sqlite
     .query("DELETE FROM ct_cache WHERE fetched_at < ?")
@@ -157,8 +158,8 @@ setInterval(() => {
   cleanupExpiredCtCache();
   cleanupExpiredNvdCache();
 }, 10 * 60 * 1000).unref?.();
-// Cache NVD SQLite 24 jam; render headless hanya bila operator
-// menyalakan CELAH_RENDER=1 (butuh Chromium sistem di image/host).
+// 24-hour SQLite NVD cache; headless rendering only when the operator
+// enables CELAH_RENDER=1 (needs system Chromium in the image/host).
 const nvdCache = {
   async get(key: string): Promise<string | null> {
     const row = sqlite
@@ -184,14 +185,14 @@ const actions = createActions({
   ...(renderEnabled() ? { renderPage } : {}),
 });
 
-// ---------- Perlindungan abuse publik ----------
+// ---------- Public abuse protection ----------
 
 const HOUR_MS = 60 * 60 * 1000;
 const scanLimiter = new SlidingWindowLimiter(RATE_LIMIT_PER_HOUR, HOUR_MS);
 const actionLimiter = new SlidingWindowLimiter(240, 60 * 1000);
 const ownerVerifyLimiter = new SlidingWindowLimiter(30, HOUR_MS);
 let activeScans = 0;
-const scanSlots = new Map<number, number>(); // scanId -> waktu ambil slot
+const scanSlots = new Map<number, number>(); // scanId -> slot taken at
 const cachedScanIds = new Set<number>();
 
 function clientIp(req: Request, server: Bun.Server<undefined>): string {
@@ -206,8 +207,8 @@ function releaseSlot(scanId: number) {
   if (scanSlots.delete(scanId)) activeScans = Math.max(0, activeScans - 1);
 }
 
-// Slot yang ditinggal client (tab ditutup di tengah scan) dibebaskan
-// setelah 10 menit agar tidak mengunci server selamanya.
+// Slots abandoned by a client (tab closed mid-scan) are released after
+// 10 minutes so they cannot lock the server forever.
 setInterval(() => {
   const cutoff = Date.now() - 10 * 60 * 1000;
   for (const [scanId, takenAt] of scanSlots) {
@@ -215,7 +216,7 @@ setInterval(() => {
   }
 }, 60 * 1000).unref?.();
 
-// ---------- Cache hasil scan ----------
+// ---------- Scan result cache ----------
 
 function targetKey(input: string): string | null {
   try {
@@ -260,7 +261,7 @@ function newToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// ---------- Dispatch action dengan kontrol abuse ----------
+// ---------- Action dispatch with abuse controls ----------
 
 interface ActionReply {
   status: number;
@@ -273,7 +274,7 @@ async function dispatch(
   ip: string,
 ): Promise<ActionReply> {
   if (!(action in actions)) {
-    return { status: 404, body: { ok: false, error: "Action tidak dikenal." } };
+    return { status: 404, body: { ok: false, error: tx("Action tidak dikenal.", "Unknown action.") } };
   }
   const name = action as ActionName;
   const def = actions[name] as unknown as {
@@ -284,34 +285,34 @@ async function dispatch(
   try {
     parsed = def.request.parse(args);
   } catch {
-    return { status: 400, body: { ok: false, error: "Parameter tidak valid." } };
+    return { status: 400, body: { ok: false, error: tx("Parameter tidak valid.", "Invalid parameters.") } };
   }
 
-  // Batas umum semua action: 240/menit/IP.
+  // General limit for all actions: 240/minute/IP.
   if (!actionLimiter.allow(ip)) {
-    return { status: 429, body: { ok: false, error: "Terlalu banyak permintaan. Tunggu sebentar." } };
+    return { status: 429, body: { ok: false, error: tx("Terlalu banyak permintaan. Tunggu sebentar.", "Too many requests. Wait a moment.") } };
   }
 
-  // Tantangan/pemeriksaan bukti pemilik: 30/jam/IP.
+  // Owner-proof challenges/checks: 30/hour/IP.
   if (
     (name === "createOwnerChallenge" || name === "checkOwnerVerification") &&
     !ownerVerifyLimiter.allow(ip)
   ) {
     return {
       status: 429,
-      body: { ok: false, error: "Terlalu banyak permintaan verifikasi pemilik dari alamat ini. Coba lagi nanti." },
+      body: { ok: false, error: tx("Terlalu banyak permintaan verifikasi pemilik dari alamat ini. Coba lagi nanti.", "Too many owner-verification requests from this address. Try again later.") },
     };
   }
 
   if (name === "scanStart") {
     const target = String(parsed.target ?? "");
-    // Scan dalam pemilik tidak pernah dijawab cache: verifikasi token
-    // di handler wajib jalan setiap kali.
+    // An owner deep scan is never answered from cache: token verification
+    // in the handler must run every time.
     const deepRequested = Boolean(parsed.requireOwnerVerified || parsed.verifiedOwnerToken);
-    // Cache dulu: domain yang baru discan tidak memakan kuota scan.
+    // Cache first: a recently scanned domain uses no scan quota.
     const cached = deepRequested ? null : await findCachedScan(target);
     if (cached?.resultJson) {
-      const result = normalizeResult(JSON.parse(cached.resultJson) as ScanResult);
+      const result = normalizeLegacyResult(JSON.parse(cached.resultJson) as ScanResult);
       const ownerToken = newToken();
       const [row] = await db
         .insert(schema.scans)
@@ -319,14 +320,14 @@ async function dispatch(
           target: cached.target,
           finalUrl: cached.finalUrl,
           status: "done",
-          stage: "selesai",
-          verdict: cached.verdict,
-          dangerCount: cached.dangerCount,
-          possibleCount: cached.possibleCount,
+          stage: "done",
+          verdict: result.verdict,
+          dangerCount: result.findings.filter((f) => f.confidence === "confirmed").length,
+          possibleCount: result.findings.filter((f) => f.confidence === "possible").length,
           shareToken: newToken(),
           ownerToken,
           partialJson: "{}",
-          resultJson: cached.resultJson,
+          resultJson: JSON.stringify(result),
           finishedAt: new Date(),
         })
         .returning();
@@ -353,7 +354,10 @@ async function dispatch(
         status: 429,
         body: {
           ok: false,
-          error: `Batas ${RATE_LIMIT_PER_HOUR} scan per jam untuk alamat ini tercapai. Coba lagi nanti.`,
+          error: tx(
+            `Batas ${RATE_LIMIT_PER_HOUR} scan per jam untuk alamat ini tercapai. Coba lagi nanti.`,
+            `The limit of ${RATE_LIMIT_PER_HOUR} scans per hour for this address has been reached. Try again later.`,
+          ),
         },
       };
     }
@@ -361,7 +365,7 @@ async function dispatch(
       scanLimiter.refund(ip);
       return {
         status: 429,
-        body: { ok: false, error: "Server sedang memindai domain lain. Coba lagi sebentar." },
+        body: { ok: false, error: tx("Server sedang memindai domain lain. Coba lagi sebentar.", "The server is scanning another domain. Try again shortly.") },
       };
     }
     activeScans += 1;
@@ -372,7 +376,7 @@ async function dispatch(
         scanSlots.set(scanId, Date.now());
       } else {
         activeScans = Math.max(0, activeScans - 1);
-        scanLimiter.refund(ip); // scan yang gagal validasi tidak memakan kuota
+        scanLimiter.refund(ip); // a scan that failed validation uses no quota
       }
       return { status: 200, body: { ok: true, result } };
     } catch (e) {
@@ -399,7 +403,7 @@ async function dispatch(
           result: {
             ok: true,
             error: null,
-            result: normalizeResult(JSON.parse(row.resultJson) as ScanResult),
+            result: normalizeLegacyResult(JSON.parse(row.resultJson) as ScanResult),
             shareToken: row.shareToken,
           },
         },
@@ -407,7 +411,7 @@ async function dispatch(
     }
     return {
       status: 200,
-      body: { ok: true, result: { ok: false, error: "Sesi scan tidak valid. Mulai scan baru.", result: null, shareToken: null } },
+      body: { ok: true, result: { ok: false, error: tx("Sesi scan tidak valid. Mulai scan baru.", "Invalid scan session. Start a new scan."), result: null, shareToken: null } },
     };
   }
 
@@ -421,8 +425,8 @@ async function dispatch(
   }
 }
 
-// Scan penuh satu endpoint untuk API publik: empat tahap dijalankan
-// server. Tahap 4 (CT log) kegagalannya tidak menggagalkan laporan.
+// Full scan in one endpoint for the public API: four stages run on the
+// server. A stage-4 (CT log) failure does not fail the report.
 async function fullScan(target: string, ip: string): Promise<ActionReply> {
   const start = await dispatch("scanStart", { target }, ip);
   if (start.status !== 200) return start;
@@ -446,14 +450,14 @@ async function fullScan(target: string, ip: string): Promise<ActionReply> {
     if (subs.status === 200 && subsResult?.ok && subsResult.result) {
       result = subsResult.result;
     }
-  } catch { /* laporan utama tetap dikembalikan apa adanya */ }
+  } catch { /* the main report is still returned as-is */ }
   return {
     status: 200,
     body: { ok: true, result, shareToken: finishResult.shareToken },
   };
 }
 
-// ---------- Badge SVG dinamis ----------
+// ---------- Dynamic SVG badge ----------
 
 function badgeResponse(svg: string): Response {
   return new Response(svg, {
@@ -464,15 +468,15 @@ function badgeResponse(svg: string): Response {
   });
 }
 
-function unknownBadge(domain: string): string {
+function unknownBadge(domain: string, lang: "id" | "en" = "en"): string {
   return badgeSvg({
     target: domain,
-    verdict: "belum",
+    verdict: "unverified",
     findings: [],
-  } as unknown as Parameters<typeof badgeSvg>[0]);
+  } as unknown as Parameters<typeof badgeSvg>[0], lang);
 }
 
-async function badgeForDomain(domain: string): Promise<Response> {
+async function badgeForDomain(domain: string, lang: "id" | "en" = "en"): Promise<Response> {
   cleanupExpiredReports();
   const clean = domain.trim().toLowerCase().replace(/^www\./, "");
   const rows = await db
@@ -484,20 +488,20 @@ async function badgeForDomain(domain: string): Promise<Response> {
   const row = rows.find(
     (r) => r.resultJson && r.target.toLowerCase().replace(/^www\./, "") === clean,
   );
-  if (!row?.resultJson) return badgeResponse(unknownBadge(clean));
-  const result = normalizeResult(JSON.parse(row.resultJson) as ScanResult);
-  return badgeResponse(badgeSvg(result as Parameters<typeof badgeSvg>[0]));
+  if (!row?.resultJson) return badgeResponse(unknownBadge(clean, lang));
+  const result = normalizeLegacyResult(JSON.parse(row.resultJson) as ScanResult);
+  return badgeResponse(badgeSvg(result as Parameters<typeof badgeSvg>[0], lang));
 }
 
-async function badgeForToken(token: string): Promise<Response> {
+async function badgeForToken(token: string, lang: "id" | "en" = "en"): Promise<Response> {
   cleanupExpiredReports();
   const [row] = await db
     .select()
     .from(schema.scans)
     .where(eq(schema.scans.shareToken, token));
-  if (!row?.resultJson || row.status !== "done") return badgeResponse(unknownBadge("laporan"));
-  const result = normalizeResult(JSON.parse(row.resultJson) as ScanResult);
-  return badgeResponse(badgeSvg(result as Parameters<typeof badgeSvg>[0]));
+  if (!row?.resultJson || row.status !== "done") return badgeResponse(unknownBadge("report", lang));
+  const result = normalizeLegacyResult(JSON.parse(row.resultJson) as ScanResult);
+  return badgeResponse(badgeSvg(result as Parameters<typeof badgeSvg>[0], lang));
 }
 
 // ---------- Static client ----------
@@ -522,12 +526,12 @@ function json(body: unknown, status = 200): Response {
 
 async function serveStatic(pathname: string): Promise<Response> {
   if (!clientDir) {
-    return new Response("Client belum dibuild. Jalankan: bun run build", { status: 503 });
+    return new Response("Client not built yet. Run: bun run build", { status: 503 });
   }
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
   const filePath = resolve(join(clientDir, rel));
   if (!filePath.startsWith(resolve(clientDir))) {
-    return new Response("Tidak ditemukan", { status: 404 });
+    return new Response("Not found", { status: 404 });
   }
   const file = Bun.file(filePath);
   if (await file.exists()) {
@@ -539,14 +543,14 @@ async function serveStatic(pathname: string): Promise<Response> {
       },
     });
   }
-  // SPA fallback untuk route client.
+  // SPA fallback for client routes.
   return new Response(Bun.file(join(clientDir, "index.html")), {
     headers: { ...SECURITY_HEADERS, "cache-control": "no-cache" },
   });
 }
 
-// Pemeriksaan pantauan berkala (handler sendiri melewati yang belum
-// waktunya diperiksa, jadi interval ini aman).
+// Periodic monitor checks (the handler itself skips monitors that are
+// not due yet, so this interval is safe).
 if (MONITOR_REFRESH_MS > 0) {
   setInterval(() => {
     actions.refreshMonitors.handler({}).catch(() => undefined);
@@ -565,15 +569,15 @@ const server = Bun.serve({
       }
       if (url.pathname === "/actions" && req.method === "POST") {
         const text = await req.text();
-        if (text.length > 65_536) return json({ ok: false, error: "Permintaan terlalu besar." }, 413);
+        if (text.length > 65_536) return json({ ok: false, error: tx("Permintaan terlalu besar.", "Request too large.") }, 413);
         let payload: { action?: unknown; args?: unknown };
         try {
           payload = JSON.parse(text) as typeof payload;
         } catch {
-          return json({ ok: false, error: "JSON tidak valid." }, 400);
+          return json({ ok: false, error: tx("JSON tidak valid.", "Invalid JSON.") }, 400);
         }
         if (typeof payload.action !== "string") {
-          return json({ ok: false, error: "Action tidak dikenal." }, 400);
+          return json({ ok: false, error: tx("Action tidak dikenal.", "Unknown action.") }, 400);
         }
         const reply = await dispatch(
           payload.action,
@@ -584,15 +588,15 @@ const server = Bun.serve({
       }
       if (url.pathname === "/api/scan" && req.method === "POST") {
         const text = await req.text();
-        if (text.length > 4096) return json({ ok: false, error: "Permintaan terlalu besar." }, 413);
+        if (text.length > 4096) return json({ ok: false, error: tx("Permintaan terlalu besar.", "Request too large.") }, 413);
         let payload: { target?: unknown };
         try {
           payload = JSON.parse(text) as typeof payload;
         } catch {
-          return json({ ok: false, error: "JSON tidak valid." }, 400);
+          return json({ ok: false, error: tx("JSON tidak valid.", "Invalid JSON.") }, 400);
         }
         if (typeof payload.target !== "string" || !payload.target.trim()) {
-          return json({ ok: false, error: "Isi target domain dulu." }, 400);
+          return json({ ok: false, error: tx("Isi target domain dulu.", "Enter a target domain first.") }, 400);
         }
         const reply = await fullScan(payload.target, ip);
         return json(reply.body, reply.status);
@@ -601,25 +605,25 @@ const server = Bun.serve({
       const reportMatch = url.pathname.match(/^\/api\/report\/([A-Za-z0-9_-]{32,128})$/);
       if (reportMatch?.[1] && req.method === "GET") {
         const data = await actions.getScanByToken.handler({ token: reportMatch[1] });
-        if (!data.result) return json({ ok: false, error: "Laporan tidak ditemukan." }, 404);
+        if (!data.result) return json({ ok: false, error: tx("Laporan tidak ditemukan.", "Report not found.") }, 404);
         return json({ ok: true, result: data.result, shareToken: data.shareToken });
       }
       const badgeTokenMatch = url.pathname.match(/^\/badge\/token\/([A-Za-z0-9_-]{32,128})\.svg$/);
-      if (badgeTokenMatch?.[1]) return badgeForToken(badgeTokenMatch[1]);
+      if (badgeTokenMatch?.[1]) return badgeForToken(badgeTokenMatch[1], url.searchParams.get("lang") === "id" ? "id" : "en");
       const badgeMatch = url.pathname.match(/^\/badge\/(.+)\.svg$/);
-      if (badgeMatch?.[1]) return badgeForDomain(decodeURIComponent(badgeMatch[1]));
+      if (badgeMatch?.[1]) return badgeForDomain(decodeURIComponent(badgeMatch[1]), url.searchParams.get("lang") === "id" ? "id" : "en");
       if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/badge/")) {
-        return json({ ok: false, error: "Endpoint tidak ditemukan." }, 404);
+        return json({ ok: false, error: tx("Endpoint tidak ditemukan.", "Endpoint not found.") }, 404);
       }
       if (req.method !== "GET" && req.method !== "HEAD") {
-        return json({ ok: false, error: "Metode tidak didukung." }, 405);
+        return json({ ok: false, error: tx("Metode tidak didukung.", "Method not supported.") }, 405);
       }
       return serveStatic(url.pathname);
     } catch (e) {
       console.error("celah:", e instanceof Error ? e.message : e);
-      return json({ ok: false, error: "Kesalahan server. Coba lagi." }, 500);
+      return json({ ok: false, error: tx("Kesalahan server. Coba lagi.", "Server error. Please try again.") }, 500);
     }
   },
 });
 
-console.log(`CELAH jalan di http://${HOST}:${server.port} (data: ${DB_PATH})`);
+console.log(`CELAH listening on http://${HOST}:${server.port} (data: ${DB_PATH})`);
