@@ -1,7 +1,7 @@
 {
   "name": "celah",
   "version": "0.1.0",
-  "description": "CELAH — temukan celah CVE di domain publikmu, lengkap dengan buktinya. Web open source tanpa login.",
+  "description": "CELAH — find the CVE cracks in your public domain, evidence included. Open-source, no-login web app.",
   "license": "MIT",
   "type": "module",
   "private": true,

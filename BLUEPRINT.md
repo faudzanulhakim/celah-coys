@@ -1,200 +1,275 @@
-# CELAH — Web Deteksi CVE Domain Publik
+# CELAH — Public-Domain CVE Detection Web App
 
-> Pengganti arah LOOPGUARD (keputusan ADE, 2026-12-30): bukan alat lokal, melainkan **web** untuk mendeteksi kerentanan CVE dari domain publik / web apps.
+> A change of direction from LOOPGUARD (2026-12-30): not a local tool,
+> but a **web app** for detecting CVE vulnerabilities in public domains
+> and web apps.
 >
-> Nama final: **CELAH** (dipilih ADE, 2026-12-30). Ketersediaan domain dan merek dagang belum dicek; cek sebelum repo/rilis publik.
+> Final name: **CELAH** (2026-12-30). Domain and trademark availability
+> have not been checked yet; check before any public repository or
+> release.
 >
-> Tagline: **Temukan celah CVE di domain publikmu, lengkap dengan buktinya.**
+> Tagline: **Find the CVE cracks in your public domain, evidence
+> included.**
 
-## 1. Produk dalam satu kalimat
+## 1. The product in one sentence
 
-Pengguna memasukkan domain publik, web ini mem-fingerprint teknologi yang terlihat dari luar (web server, framework, CMS + plugin/theme, library JavaScript, script pihak ketiga), menentukan versinya dari bukti yang bisa diperiksa, lalu me-render CVE yang cocok dengan versi itu beserta severity, status eksploitasi aktif, dan versi perbaikannya.
+The user enters a public domain; the app fingerprints the technology
+visible from the outside (web server, framework, CMS plus
+plugins/themes, JavaScript libraries, third-party scripts), determines
+versions from checkable evidence, and renders the CVEs matching those
+versions together with severity, active-exploitation status, and the
+fixed version.
 
-Contoh hasil:
+Example result:
 
 ```text
-BAHAYA  WordPress 6.4.2 · plugin Contact Form 7 5.8.3
-        CVE-2024-XXXXX · High 8.8 · dieksploitasi aktif (KEV)
-        Bukti versi: /wp-content/plugins/contact-form-7/readme.txt → Stable tag: 5.8.3
-        Perbaiki: update plugin ke 5.8.4+
+DANGER  WordPress 6.4.2 · plugin Contact Form 7 5.8.3
+        CVE-2024-XXXXX · High 8.8 · actively exploited (KEV)
+        Version evidence: /wp-content/plugins/contact-form-7/readme.txt → Stable tag: 5.8.3
+        Fix: update the plugin to 5.8.4+
 ```
 
-## 2. Bedanya dengan yang sudah ada
+## 2. How it differs from what already exists
 
-Fingerprint teknologi dan pencocokan CVE bukan hal baru: Wappalyzer/WhatWeb mengidentifikasi stack, Retire.js menandai library JS rentan, WPScan memeriksa WordPress, dan Nuclei menjalankan template CVE. Nilai produk ini bukan di daftar teknologinya, melainkan di tiga hal:
+Technology fingerprinting and CVE matching are not new: Wappalyzer and
+WhatWeb identify stacks, Retire.js flags vulnerable JS libraries, WPScan
+checks WordPress, and Nuclei runs CVE templates. The value of this
+product is not its technology list, but three things:
 
-1. **Bukti di setiap klaim.** Tiap CVE menampilkan dari mana versi diketahui (header, file, hash aset, readme plugin), rentang versi terdampak, dan kenapa kondisi CVE-nya terpenuhi di domain ini. Tanpa bukti versi, tidak ada vonis CVE.
-2. **Anti false positive.** Banner server tua tidak otomatis jadi belasan CVE: patch backport distro, versi yang disembunyikan CDN/WAF, dan library yang tidak terpakai harus menurunkan keyakinan, bukan menaikkan alarm.
-3. **Pantau terus, bukan scan sekali.** Domain terverifikasi disimpan stack-nya; saat CVE baru terbit yang cocok dengan stack itu, pengguna diperingatkan tanpa scan agresif berulang.
+1. **Evidence behind every claim.** Each CVE shows where the version is
+   known from (header, file, asset hash, plugin readme), the affected
+   version range, and why the CVE's conditions hold on this domain. No
+   version evidence, no CVE verdict.
+2. **Anti-false-positive.** An old server banner does not automatically
+   become a dozen CVEs: distro backport patches, versions hidden by a
+   CDN/WAF, and unused libraries must lower confidence, not raise the
+   alarm.
+3. **Continuous monitoring, not one-off scans.** A verified domain's
+   stack is stored; when a newly published CVE matches that stack, the
+   user is alerted without repeated aggressive scanning.
 
-Bedanya dengan VANTHEX: ini bukan pentest toolkit dan bukan OSINT. Satu fungsi saja — CVE dari permukaan publik domain — dibuat simpel rapih untuk pemilik web dan tim kecil.
+Difference from VANTHEX: this is not a pentest toolkit and not OSINT.
+One function only — CVEs from a domain's public surface — kept simple
+and neat for website owners and small teams.
 
-## 3. Pengguna
+## 3. Users
 
-- Pemilik website/UMKM/agency yang ingin tahu apakah webnya memakai komponen rentan.
-- Developer yang merilis web apps dan ingin cek cepat sebelum/sesudah deploy.
-- IT infrastructure yang memantau banyak domain perusahaan.
-- Bug bounty hunter untuk triase awal domain in-scope (mode terverifikasi/izin tetap berlaku).
+- Website owners, small businesses, and agencies who want to know
+  whether their site runs vulnerable components.
+- Developers shipping web apps who want a quick check before or after
+  deploying.
+- IT infrastructure teams monitoring many company domains.
+- Bug bounty hunters doing initial triage of in-scope domains (the
+  verified/permission mode still applies).
 
-## 4. Dua mode scan
+## 4. Two scan modes
 
-### Mode cepat (publik, tanpa login)
+### Quick mode (public, no login)
 
-- Hanya mengambil yang memang publik: halaman utama, aset JS/CSS yang dirujuk, header respons, sertifikat TLS, DNS publik.
-- Sejumlah kecil path identitas yang dikenal (mis. `/wp-json/`, favicon) dengan rate limit ketat.
-- Tanpa brute force, tanpa enumerasi direktori, tanpa payload eksploitasi.
-- Hasil: stack terdeteksi + CVE yang cocok dengan bukti versi yang terlihat.
+- Fetches only what is genuinely public: the homepage, referenced
+  JS/CSS assets, response headers, the TLS certificate, public DNS.
+- A small number of known identity paths (e.g. `/wp-json/`, the favicon)
+  under a strict rate limit.
+- No brute force, no directory enumeration, no exploit payloads.
+- Result: the detected stack plus CVEs matching the visible version
+  evidence.
 
-### Mode terverifikasi (pemilik domain)
+### Verified mode (domain owner)
 
-- Verifikasi kepemilikan via DNS TXT, file `/.well-known/`, atau meta tag.
-- Membuka pemeriksaan lebih dalam: enumerasi plugin/theme CMS, inventaris subdomain dari sumber publik, riwayat scan, pemantauan CVE baru, dan alert.
-- Scan terjadwal ringan; stack yang sama tidak di-scan ulang agresif, cukup dicocokkan ke CVE baru.
+- Ownership verification via DNS TXT, a `/.well-known/` file, or a meta
+  tag.
+- Unlocks deeper checks: CMS plugin/theme enumeration, a subdomain
+  inventory from public sources, scan history, new-CVE monitoring, and
+  alerts.
+- Light scheduled scans; an unchanged stack is not rescanned
+  aggressively, only matched against new CVEs.
 
-Mode cepat tidak boleh menjadi alat memetai web orang lain secara agresif: rate limit per domain dan per IP pengguna, antrean adil, dan blokir target non-publik.
+Quick mode must never become a tool for aggressively mapping other
+people's sites: per-domain and per-user-IP rate limits, a fair queue,
+and non-public targets blocked.
 
-## 5. Yang dideteksi
+## 5. What is detected
 
-| Lapisan | Contoh | Sumber bukti versi |
+| Layer | Examples | Version evidence source |
 | --- | --- | --- |
-| Edge/server | nginx, Apache, IIS, Cloudflare | Header `Server`, halaman error, TLS |
-| Runtime/framework | PHP, Laravel, Next.js, Nuxt, Django, Rails, Express | Header, cookie, pola aset, endpoint versi publik |
-| CMS | WordPress, Drupal, Joomla, Magento | Meta generator, `/wp-json/`, file versi publik |
-| Plugin/theme CMS | Contact Form 7, Elementor, WooCommerce | `readme.txt`, header file, hash aset |
-| Library JS | jQuery, React, Angular, Vue, Lodash, Bootstrap | Nama file CDN, komentar versi, hash file, source map publik |
-| Script pihak ketiga | analytics, chat widget, payment JS | URL script + versi, ada/tidak SRI |
-| End-of-life | PHP 7.4, jQuery 1.x, WordPress lama | Versi terdeteksi vs data endoflife.date |
+| Edge/server | nginx, Apache, IIS, Cloudflare | `Server` header, error pages, TLS |
+| Runtime/framework | PHP, Laravel, Next.js, Nuxt, Django, Rails, Express | Headers, cookies, asset patterns, public version endpoints |
+| CMS | WordPress, Drupal, Joomla, Magento | Generator meta, `/wp-json/`, public version files |
+| CMS plugins/themes | Contact Form 7, Elementor, WooCommerce | `readme.txt`, file headers, asset hashes |
+| JS libraries | jQuery, React, Angular, Vue, Lodash, Bootstrap | CDN file names, version comments, file hashes, public source maps |
+| Third-party scripts | analytics, chat widgets, payment JS | Script URL plus version, SRI present or not |
+| End-of-life | PHP 7.4, jQuery 1.x, old WordPress | Detected version vs endoflife.date data |
 
-Di luar lingkup: port scanning, eksploitasi, bypass WAF, credential testing, dan kerentanan logika bisnis. Itu wilayah pentest, bukan produk ini.
+Out of scope: port scanning, exploitation, WAF bypass, credential
+testing, and business-logic vulnerabilities. That is pentest territory,
+not this product.
 
-## 6. Cara kerja
+## 6. How it works
 
 ```text
-Domain publik
+Public domain
    │
-   ├─► Validasi target: DNS publik, blokir IP privat/loopback (anti-SSRF)
-   ├─► Ambil halaman + aset yang dirujuk (rate-limited, tanpa JS execution berat)
-   ├─► Fingerprint: header, HTML, cookie, URL aset, hash file, path identitas
-   ├─► Tentukan versi + bukti + tingkat keyakinan
-   ├─► Cocokkan CVE: OSV/GHSA/NVD per produk+versi, saring rentang & kondisi
-   ├─► Perkaya: CISA KEV, EPSS, end-of-life, versi perbaikan
-   └─► Render: vonis + kartu CVE + bukti + langkah perbaikan
+   ├─► Target validation: public DNS, private/loopback IPs blocked (anti-SSRF)
+   ├─► Fetch the page + referenced assets (rate-limited, no heavy JS execution)
+   ├─► Fingerprint: headers, HTML, cookies, asset URLs, file hashes, identity paths
+   ├─► Determine version + evidence + confidence level
+   ├─► Match CVEs: OSV/GHSA/NVD per product+version, filter ranges & conditions
+   ├─► Enrich: CISA KEV, EPSS, end-of-life, fixed version
+   └─► Render: verdict + CVE cards + evidence + fix steps
 ```
 
-Mesin fingerprint dibuat sendiri dengan signature sebagai data deklaratif. Tidak menginvokasi scanner siap pakai; library standar dan sumber data publik boleh dipakai.
+The fingerprint engine is built in-house with signatures as declarative
+data. No ready-made scanner is invoked; standard libraries and public
+data sources are allowed.
 
-## 7. Render CVE
+## 7. CVE rendering
 
-Satu CVE, satu blok datar. Halaman hasil simpel rapih: ringkasan satu baris di atas, daftar temuan terurut risiko, detail dibuka saat diklik.
+One CVE, one flat block. The results page is simple and neat: a
+one-line summary on top, findings sorted by risk, details opened on
+click.
 
 ```text
-BAHAYA   jQuery 1.12.4 · dimuat di halaman utama
+DANGER   jQuery 1.12.4 · loaded on the homepage
          CVE-2020-11022 · Medium 6.9 · EPSS 0.31
-         XSS lewat HTML yang tidak disanitasi pada .html()
-         Bukti: /assets/jquery-1.12.4.min.js (hash cocok rilis resmi)
-         Perbaiki: upgrade jQuery ke 3.5.0+
+         XSS through unsanitized HTML in .html()
+         Evidence: /assets/jquery-1.12.4.min.js (hash matches the official release)
+         Fix: upgrade jQuery to 3.5.0+
 ```
 
-Aturan render:
+Rendering rules:
 
-- Baris pertama: vonis, komponen, versi, di mana ditemukan.
-- Baris CVE: ID, severity, CVSS, KEV/EPSS bila ada.
-- Satu kalimat dampak bahasa manusia.
-- Bukti versi selalu tampil dan bisa diklik untuk detail mentahnya.
-- Perbaikan konkret: versi aman dan langkah update-nya.
-- Komponen aman/EOL/update tersedia diringkas terpisah, tidak dicampur alarm CVE.
+- First line: verdict, component, version, where it was found.
+- CVE line: ID, severity, CVSS, KEV/EPSS when present.
+- One plain-language sentence of impact.
+- Version evidence always visible, clickable for the raw detail.
+- A concrete fix: the safe version and the update step.
+- Safe/EOL/update-available components are summarized separately, never
+  mixed into the CVE alarm.
 
-## 8. Tingkat keyakinan (anti false positive)
+## 8. Confidence levels (anti-false-positive)
 
-| Label | Arti |
+| Label | Meaning |
 | --- | --- |
-| **Terkonfirmasi terdampak** | Versi terbukti kuat, masuk rentang terdampak, kondisi CVE terpenuhi |
-| **Kemungkinan terdampak** | Versi dari bukti sedang (banner/header), rentang cocok, tetapi backport/kondisi belum bisa dipastikan |
-| **Belum terverifikasi** | Produk terdeteksi, versi tidak terbukti — CVE tidak diklaim |
-| **Tidak terdampak** | Versi terbukti di luar rentang atau sudah versi perbaikan |
-| **End-of-life** | Bukan CVE spesifik, tetapi versi tidak lagi menerima patch keamanan |
+| **Confirmed affected** | Version proven strongly, inside the affected range, CVE conditions met |
+| **Likely affected** | Version from medium evidence (banner/header), range matches, but backport/conditions cannot be confirmed |
+| **Unverified** | Product detected, version not proven — no CVE is claimed |
+| **Not affected** | Version proven outside the range or already at the fixed version |
+| **End-of-life** | Not a specific CVE, but the version no longer receives security patches |
 
-Aturan keras:
+Hard rules:
 
-- Banner `Apache/2.4.6` di distro dengan backport tidak boleh dirender sebagai belasan CVE terkonfirmasi; maksimal `Kemungkinan` dengan catatan backport.
-- Library yang ada di bundle tetapi tidak terbukti terpakai ditandai apa adanya, bukan dinaikkan jadi bahaya.
-- Versi dari nama file yang bisa dipalsukan/diminifikasi tanpa hash cocok = bukti sedang, bukan kuat.
-- CDN/WAF yang menyembunyikan origin membuat lapisan server `Belum terverifikasi`, bukan aman.
-- Data CVE menampilkan tanggal sinkronisasi terakhir; hasil lama diberi label umur data.
+- An `Apache/2.4.6` banner on a distro with backports must never render
+  as a dozen confirmed CVEs; at most `Likely` with a backport note.
+- A library present in a bundle but not proven to be used is labeled as
+  such, not escalated to danger.
+- A version from a file name that could be spoofed/minified without a
+  matching hash is medium evidence, not strong.
+- A CDN/WAF hiding the origin makes the server layer `Unverified`, not
+  safe.
+- CVE data shows its last synchronization date; stale results are
+  labeled with the data's age.
 
-## 9. Sumber data
+## 9. Data sources
 
-- **OSV.dev + GitHub Advisory Database** — pencocokan paket/versi ekosistem (npm, Packagist, PyPI, dan lain-lain).
-- **NVD** — CVE produk non-ekosistem (server, CMS) lewat CPE, dengan pemetaan produk yang dikurasi manual agar tidak salah pasang.
-- **WPScan/advisory CMS** — data plugin/theme WordPress; perhatikan lisensi sumber sebelum dipakai komersial.
-- **CISA KEV** — dieksploitasi aktif. **FIRST EPSS** — prioritas.
-- **endoflife.date** — status dukungan versi.
+- **OSV.dev + GitHub Advisory Database** — ecosystem package/version
+  matching (npm, Packagist, PyPI, and others).
+- **NVD** — non-ecosystem product CVEs (servers, CMSs) via CPE, with a
+  hand-curated product mapping so nothing is mismatched.
+- **WPScan/CMS advisories** — WordPress plugin/theme data; check the
+  source license before commercial use.
+- **CISA KEV** — actively exploited. **FIRST EPSS** — prioritization.
+- **endoflife.date** — version support status.
 
-Sinkronisasi berkala ke database lokal produk; scan tidak bergantung pada API eksternal saat itu juga.
+Periodic synchronization into a local product database; a scan does not
+depend on an external API at that moment.
 
-## 10. Halaman web
+## 10. Web pages
 
 ```text
-/                 Input domain + tombol Scan + contoh hasil
-/hasil/<id>       Ringkasan, daftar temuan, detail CVE, ekspor laporan
-/domain           Domain terverifikasi milik pengguna + status pantauan
-/domain/<id>      Stack tersimpan, riwayat, alert CVE baru
+/                 Domain input + Scan button + example result
+/report/<id>      Summary, findings list, CVE detail, report export
+/domain           The user's verified domains + monitoring status
+/domain/<id>      Stored stack, history, new-CVE alerts
 ```
 
-Satu tombol utama di halaman depan. Tanpa dashboard ramai, tanpa card bertumpuk, tanpa teks penjelasan berlebihan. Laporan bisa diekspor HTML/PDF dan dibagikan lewat tautan terbatas.
+One primary button on the front page. No busy dashboard, no stacked
+cards, no excessive explanatory text. Reports can be exported as
+HTML/PDF and shared through a restricted link.
 
-## 11. Arsitektur
+## 11. Architecture
 
-- **Frontend web** responsif, ringan, tanpa framework berat bila tidak perlu.
-- **API + antrean worker** untuk scan; scan berjalan asinkron dengan progres yang jujur (tahap yang sedang berjalan, bukan spinner tanpa info).
-- **Mesin fingerprint** signature deklaratif + pengambil aset yang aman.
-- **Database** domain, stack, hasil scan, cache CVE; **sinkronisasi CVE** terjadwal.
-- **Pemantauan** mencocokkan CVE baru ke stack tersimpan dan mengirim alert.
+- **Responsive, lightweight web frontend**, no heavy framework unless
+  needed.
+- **API + worker queue** for scans; scans run asynchronously with honest
+  progress (the stage actually running, not an information-free
+  spinner).
+- **Fingerprint engine** with declarative signatures plus a safe asset
+  fetcher.
+- **Database** for domains, stacks, scan results, and the CVE cache;
+  scheduled **CVE synchronization**.
+- **Monitoring** matches new CVEs against stored stacks and sends
+  alerts.
 
-Keamanan produk sendiri (wajib, karena menerima URL dari publik):
+The product's own security (mandatory, because it accepts URLs from the
+public):
 
-- Anti-SSRF: resolusi DNS divalidasi, IP privat/loopback/link-local diblokir, redirect divalidasi ulang, batas ukuran dan waktu respons.
-- Rate limit per pengguna, per IP, dan per domain target; antrean tidak bisa dibanjiri satu pihak.
-- User-agent jujur dengan halaman penjelasan dan cara opt-out untuk pemilik domain.
-- Hasil scan domain orang lain tidak dipublikasikan; tautan hasil memakai token acak.
-- Tidak menyimpan isi halaman target melebihi bukti yang dibutuhkan.
+- Anti-SSRF: DNS resolution validated, private/loopback/link-local IPs
+  blocked, redirects re-validated, response size and time limits.
+- Rate limits per user, per IP, and per target domain; the queue cannot
+  be flooded by one party.
+- An honest user agent with an explanation page and an opt-out path for
+  domain owners.
+- Other people's scan results are never published; result links use a
+  random token.
+- Target page content is not stored beyond the evidence needed.
 
-## 12. Lingkup MVP
+## 12. MVP scope
 
-Masuk:
+In:
 
-- Mode cepat publik + mode terverifikasi DNS TXT.
-- Fingerprint: server header, PHP/Laravel, Next.js/Nuxt, WordPress core + plugin/theme populer, library JS populer, script pihak ketiga + SRI.
-- Pencocokan CVE OSV/GHSA/NVD + KEV/EPSS + end-of-life.
-- Render hasil dengan bukti dan tingkat keyakinan, ekspor laporan.
-- Simpan domain terverifikasi + alert CVE baru via email/Telegram.
+- Public quick mode plus DNS TXT verified mode.
+- Fingerprinting: server headers, PHP/Laravel, Next.js/Nuxt, WordPress
+  core plus popular plugins/themes, popular JS libraries, third-party
+  scripts plus SRI.
+- CVE matching via OSV/GHSA/NVD plus KEV/EPSS plus end-of-life.
+- Result rendering with evidence and confidence levels, report export.
+- Stored verified domains plus new-CVE alerts via email/Telegram.
 
-Di luar MVP: subdomain enumeration mendalam, CMS selain WordPress, scan terautentikasi, API publik, tim/multi-user.
+Out of the MVP: deep subdomain enumeration, CMSs other than WordPress,
+authenticated scans, a public API, teams/multi-user.
 
-## 13. Pengujian
+## 13. Testing
 
-- Fixture situs contoh dengan stack dan versi yang diketahui, termasuk kasus backport dan versi tersembunyi CDN.
-- Uji anti-FP: versi aman tidak menghasilkan CVE, banner saja tidak jadi terkonfirmasi, library tak terpakai tidak jadi bahaya.
-- Uji anti-SSRF: domain yang resolve ke IP privat, redirect ke internal, DNS rebinding.
-- Uji beban antrean dan rate limit.
-- Setiap signature baru wajib fixture positif dan negatif.
+- Fixture sites with known stacks and versions, including backport and
+  CDN-hidden-version cases.
+- Anti-false-positive tests: a safe version produces no CVE, a banner
+  alone never becomes confirmed, an unused library never becomes danger.
+- Anti-SSRF tests: a domain resolving to a private IP, a redirect to an
+  internal address, DNS rebinding.
+- Queue load and rate-limit tests.
+- Every new signature requires a positive and a negative fixture.
 
 ## 14. Roadmap
 
-1. **Mesin inti** — pengambil aset aman, fingerprint WordPress + JS library + server, pencocokan CVE, halaman hasil.
-2. **Verifikasi + pantau** — kepemilikan domain, stack tersimpan, alert CVE baru, riwayat.
-3. **Perluas cakupan** — framework/CMS berikutnya, API, laporan tim.
+1. **Core engine** — safe asset fetcher, WordPress + JS library + server
+   fingerprinting, CVE matching, results page.
+2. **Verify + monitor** — domain ownership, stored stacks, new-CVE
+   alerts, history.
+3. **Broaden coverage** — more frameworks/CMSs, API, team reports.
 
-## 15. Ukuran keberhasilan
+## 15. Success measures
 
-- Pengguna menemukan komponen rentan nyata di domainnya pada scan pertama.
-- CVE terkonfirmasi yang ternyata false positive mendekati nol; setiap laporan FP jadi fixture.
-- Hasil bisa dipahami pemilik web non-teknis: apa yang rentan, buktinya apa, perbaiki bagaimana.
-- Alert CVE baru sampai sebelum pengguna tahu dari berita.
+- A user finds a genuinely vulnerable component on their domain in the
+  first scan.
+- Confirmed CVEs that turn out to be false positives approach zero;
+  every false-positive report becomes a fixture.
+- Results are understandable to a non-technical site owner: what is
+  vulnerable, what the evidence is, how to fix it.
+- A new-CVE alert arrives before the user hears it from the news.
 
-## 16. Keputusan terbuka
+## 16. Open decisions
 
-1. Domain dan merek dagang CELAH.
-2. Bahasa antarmuka default: Indonesia atau Inggris.
-3. Sumber data plugin WordPress dan lisensinya.
-4. Batas mode cepat tanpa login (jumlah scan, kedalaman) untuk mencegah penyalahgunaan.
+1. The CELAH domain and trademark.
+2. Default interface language: Indonesian or English.
+3. The WordPress plugin data source and its license.
+4. No-login quick-mode limits (scan count, depth) to prevent abuse.

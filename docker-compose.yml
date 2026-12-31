@@ -10,13 +10,13 @@ services:
       PORT: "3000"
       HOST: "0.0.0.0"
       DATA_DIR: "/data"
-      # Scan nyata per IP per jam (0 = tanpa batas, tidak disarankan publik)
+      # Real scans per IP per hour (0 = unlimited, not recommended in public)
       RATE_LIMIT_PER_HOUR: "${RATE_LIMIT_PER_HOUR:-10}"
-      # Scan bersamaan maksimum di seluruh server
+      # Maximum concurrent scans across the whole server
       MAX_CONCURRENT_SCANS: "${MAX_CONCURRENT_SCANS:-3}"
-      # Cache hasil scan domain yang sama (ms); 0 = matikan
+      # Same-domain scan result cache (ms); 0 = off
       SCAN_CACHE_TTL_MS: "${SCAN_CACHE_TTL_MS:-3600000}"
-      # Set 1 hanya bila di belakang reverse proxy tepercaya (Caddy/Nginx)
+      # Set 1 only when behind a trusted reverse proxy (Caddy/Nginx)
       TRUST_PROXY: "${TRUST_PROXY:-0}"
     volumes:
       - celah-data:/data

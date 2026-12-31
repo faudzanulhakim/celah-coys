@@ -1,184 +1,316 @@
 ---
 colors:
-  ground: { value: "#e4e8e6", job: "kabut sejuk latar halaman, cahaya radial halus" }
-  surface: { value: "#fbfcfb", job: "ledger bukti dan rel arsip, permukaan lembut membulat berbayangan halus" }
-  ink: { value: "#16191d", job: "tinta utama di atas ledger" }
-  muted: { value: "#5f666d", job: "label tenang, waktu, keterangan bukti" }
-  hairline: { value: "#e0e5e0", job: "garis antar baris ledger" }
-  accent: { value: "#e8321e", job: "cahaya merah dari titik dampak: tombol Scan, KEV, vonis Bahaya" }
-  on-accent: { value: "#ffffff", job: "teks di atas tombol Scan" }
-  error: { value: "#d92d20", job: "vonis Bahaya dan CVE terkonfirmasi" }
-  warning: { value: "#b54708", job: "vonis Kemungkinan dan header yang hilang" }
-  success: { value: "#067647", job: "vonis Aman dan komponen tidak terdampak" }
+  ground: { value: "#e4e8e6", job: "cool mist page background, soft radial light" }
+  surface: { value: "#fbfcfb", job: "evidence ledger and archive rail, soft rounded surface with a gentle shadow" }
+  ink: { value: "#16191d", job: "primary ink on the ledger" }
+  muted: { value: "#5f666d", job: "quiet labels, times, evidence notes" }
+  hairline: { value: "#e0e5e0", job: "rules between ledger rows" }
+  accent: { value: "#e8321e", job: "red light from the impact point: Scan button, KEV, Danger verdict" }
+  on-accent: { value: "#ffffff", job: "text on the Scan button" }
+  error: { value: "#d92d20", job: "Danger verdict and confirmed CVEs" }
+  warning: { value: "#b54708", job: "Likely verdict and missing headers" }
+  success: { value: "#067647", job: "Safe verdict and unaffected components" }
 typography:
-  display: { value: "Archivo, system-ui, sans-serif", job: "wordmark, vonis raksasa di bidang kaca, angka metrik dan CVSS; tracking rapat -0.032em", substitute: "system-ui" }
-  body: { value: "Archivo, system-ui, sans-serif", job: "seluruh antarmuka Bahasa Indonesia", substitute: "system-ui" }
-  mono: { value: "IBM Plex Mono, ui-monospace, monospace", job: "domain, ID CVE, bukti mentah, jam pantau saja", substitute: "ui-monospace" }
+  display: { value: "Archivo, system-ui, sans-serif", job: "wordmark, giant verdict on the glass field, metric and CVSS numbers; tight -0.032em tracking", substitute: "system-ui" }
+  body: { value: "Archivo, system-ui, sans-serif", job: "the whole interface", substitute: "system-ui" }
+  mono: { value: "IBM Plex Mono, ui-monospace, monospace", job: "domains, CVE IDs, raw evidence, monitoring clock only", substitute: "ui-monospace" }
 spacing:
-  gutter: { value: "20px", job: "jarak bidang kaca ke rel arsip dan ledger, komposisi bernapas" }
-  stack: { value: "16px", job: "padding baris temuan dan arsip" }
-  section: { value: "40px", job: "jarak antar bagian ledger" }
+  gutter: { value: "20px", job: "distance from the glass field to the archive rail and ledger, a breathing composition" }
+  stack: { value: "16px", job: "finding and archive row padding" }
+  section: { value: "40px", job: "distance between ledger sections" }
 rounded:
-  input: { value: "16px", job: "input dan tombol Scan membulat lembut di bar frosted melayang" }
-  chip: { value: "16px", job: "label cabang retak frosted membulat; penanda status kapsul penuh" }
+  input: { value: "16px", job: "input and Scan button softly rounded on the floating frosted bar" }
+  chip: { value: "16px", job: "frosted rounded crack-branch labels; full-pill status markers" }
 ---
 
 # CELAH — DESIGN
 
-Direction decision: user-picked (pengguna memilih motif celah/retakan
-2026-12-30 dan menolak berurutan: dokumen polos, reskin lilac-magenta,
-lempeng basalt kaku, kaca bercahaya norak, clean realistis jadul, dan hero
-SaaS pine-koral sebagai "ga menarik ga modern gapunya ciri khas masih
-keliatan AI"; eksekusi arah didelegasikan dengan perintah memaksimalkan
-Slopbane). Diagnosis putaran ini: retakan sebelumnya hanya garis dekoratif
-di atas kerangka template; sekarang retakan adalah struktur datanya.
-Surface: Operate (tool scanner satu tugas).
-2026 system: Tactile Realism — satu objek fisik dominan (bidang kaca
-berbingkai aluminium) yang keadaannya berubah oleh data nyata.
+Direction decision: user-picked (the crack/fracture motif was chosen on
+2026-12-30 after a sequence of rejections: a plain document, a
+lilac-magenta reskin, a stiff basalt slab, garish glowing glass, dated
+clean realism, and a pine-coral SaaS hero, all judged uninteresting,
+unmodern, characterless, and still AI-looking; execution of the
+direction was delegated with an instruction to maximize the design
+process). Diagnosis for this round: the cracks were previously only
+decorative lines over a template frame; now the cracks are the data
+structure itself.
+Surface: Operate (a single-task scanner tool).
+2026 system: Tactile Realism — one dominant physical object (an
+aluminium-framed glass field) whose state changes with real data.
 
 ## Product direction
 
-- Audience: pemilik web/UMKM, developer, IT infrastructure yang memantau domain publik.
-- Job: masukkan domain, tahu komponen apa yang terekspos, versinya terbukti dari mana,
-  CVE apa yang cocok, dan update ke versi berapa.
-- Primary action: satu tombol Scan merah di bingkai bawah bidang kaca.
-- Content inventory: bidang kaca permukaan publik (titik dampak, cabang
-  retak per temuan berlabel CVE, skala ancaman, form di bingkai), rel vonis
-  + arsip insiden di tepi kanan, ledger bukti satu permukaan di bawah
-  (temuan, stack, permukaan publik).
-- Trust surface: setiap cabang retak adalah temuan nyata dengan bukti versi
-  persisnya; banner server tidak pernah jadi CVE terkonfirmasi; kaca utuh
-  berarti belum ada target, bukan klaim aman.
+- Audience: website owners and small businesses, developers, and IT
+  infrastructure teams monitoring public domains.
+- Job: enter a domain, learn which components are exposed, where their
+  versions are proven from, which CVEs match, and which version to
+  update to.
+- Primary action: one red Scan button in the glass field's bottom frame.
+- Content inventory: the public-surface glass field (impact point, a
+  crack branch per finding labeled with its CVE, a threat scale, the
+  form in the frame), a verdict rail plus incident archive at the right
+  edge, and a single-surface evidence ledger below (findings, stack,
+  public surface).
+- Trust surface: every crack branch is a real finding with its exact
+  version evidence; a server banner never becomes a confirmed CVE;
+  intact glass means no target yet, not a claim of safety.
 
-Empty state: bidang kaca utuh berbingkai aluminium, cincin tegangan konsentris di titik dampak, label lapisan terukir di kaca, arsip insiden kosong yang jujur.
-Loading state: retakan menjalar bertahap dari titik dampak mengikuti tiga tahap scan nyata, sapuan cahaya menyusuri kaca, target tampil terkunci.
-Error state: pesan spesifik per sebab (domain tidak resolve, target non-publik ditolak, timeout, HTTP error) di bingkai bawah bidang kaca.
-Success state: vonis raksasa di kaca, cabang retak per temuan (panjang CVSS, tebal EPSS, merah KEV) berlabel CVE terpaku di ujung cabang, ledger bukti mengalir di bawah.
+Empty state: an intact aluminium-framed glass field, concentric stress
+rings at the impact point, layer labels etched into the glass, an honest
+empty incident archive.
+Loading state: cracks spreading in stages from the impact point
+following the three real scan stages, a light sweep traveling across the
+glass, the target shown locked.
+Error state: a specific message per cause (domain does not resolve,
+non-public target rejected, timeout, HTTP error) in the glass field's
+bottom frame.
+Success state: a giant verdict in the glass, a crack branch per finding
+(length from CVSS, thickness from EPSS, red for KEV) with a CVE label
+pinned at the branch tip, the evidence ledger flowing below.
 
-Signature interaction: tombol Scan di bingkai bawah bidang kaca — saat ditekan, titik dampak berdenyut, cabang retak SVG menggambar keluar (stroke-dashoffset) mengikuti tiga tahap, lalu label CVE di ujung cabang bisa diklik dan halaman scroll ke baris detail buktinya di ledger.
+Signature interaction: the Scan button in the glass field's bottom frame
+— when pressed, the impact point pulses, SVG crack branches draw outward
+(stroke-dashoffset) following the three stages, and then the CVE label at
+a branch tip can be clicked to scroll the page to its evidence detail
+row in the ledger.
 
 ## Reference provenance
 
-- https://earthquakelivemap.com/ shipped, peta gempa hidup di luar kategori keamanan, composition bidang observasi gelap mendominasi layar dengan angka magnitudo sebagai bahasa pertama, imagery peta/globe data nyata, interaction klik kejadian untuk terbang ke titiknya, content data magnitudo/waktu/kedalaman, imagery object globe seismik; screenshot .slopbane/refs/earthquakelivemap.jpg
-- https://teenage.engineering/products/op-1 shipped, instrumen fisik OP-1 field, composition objek aluminium utuh di tengah ruang lega dengan label kecil tercetak, imagery foto produk nyata, interaction tombol fisik berlabel, content data spesifikasi instrumen, imagery object slab aluminium; screenshot .slopbane/refs/teenage-op1.jpg
-- https://commons.wikimedia.org/wiki/File:Broken_car_window_truck_2015-09-14b.JPG shipped, foto material kaca kendaraan retak dari titik dampak, composition bidang kaca memenuhi bingkai, imagery foto fraktur nyata, interaction tidak ada, content data pola retak radial dan konsentris, imagery object kaca retak; screenshot .slopbane/refs/broken-car-window.jpg
-- https://www.beyondevidence.in/courses/forensic-physics?module=1 shipped, fisika forensik kaca, composition modul belajar, imagery diagram fraktur, interaction diagram interaktif pola retak, content data aturan retak radial terbentuk lebih dulu dan konsentris mengelilingi titik dampak, imagery object diagram kaca; screenshot .slopbane/refs/beyond-evidence.jpg
+- https://earthquakelivemap.com/ shipped, a live earthquake map outside
+  the security category; composition: a dark observation field
+  dominating the screen with magnitude numbers as the first language;
+  imagery: a real-data map/globe; interaction: click an event to fly to
+  its point; content: magnitude/time/depth data; imagery object: a
+  seismic globe; screenshot .slopbane/refs/earthquakelivemap.jpg
+- https://teenage.engineering/products/op-1 shipped, the OP-1 field
+  physical instrument; composition: a whole aluminium object centered in
+  generous space with small printed labels; imagery: a real product
+  photo; interaction: labeled physical buttons; content: instrument
+  specification data; imagery object: an aluminium slab; screenshot
+  .slopbane/refs/teenage-op1.jpg
+- https://commons.wikimedia.org/wiki/File:Broken_car_window_truck_2015-09-14b.JPG
+  shipped, a photo of vehicle glass cracked from an impact point;
+  composition: the glass field filling the frame; imagery: a real
+  fracture photo; interaction: none; content: radial and concentric
+  crack patterns; imagery object: cracked glass; screenshot
+  .slopbane/refs/broken-car-window.jpg
+- https://www.beyondevidence.in/courses/forensic-physics?module=1
+  shipped, forensic glass physics; composition: a learning module;
+  imagery: fracture diagrams; interaction: interactive diagrams of crack
+  patterns; content: the rule that radial cracks form first and
+  concentric cracks surround the impact point; imagery object: glass
+  diagrams; screenshot .slopbane/refs/beyond-evidence.jpg
 
 ## Visual traits
 
-- EarthquakeLiveMap: bidang observasi mendominasi, angka kejadian terbesar jadi bahasa pertama, warna hanya mengkodekan magnitudo; ditolak: kartu kejadian bertumpuk dan pill filter.
-- Teenage Engineering OP-1: objek fisik aluminium utuh, label instrumen kecil tercetak, satu titik merah, ruang lega tanpa dekorasi; ditolak: halaman marketing produk dan foto stok.
-- Kaca retak Wikimedia: fraktur radial + konsentris dari satu titik dampak memenuhi bidang; ditolak: foto itu sendiri sebagai latar tempelan.
-- Forensik kaca: retak radial menjalar keluar, konsentris mengelilingi dampak, urutan terbaca dari pola; ditolak: kostum kursus dan modal login.
-- CELAH: bidang kaca {colors.ground} berbingkai aluminium | titik dampak terkunci | cabang retak data nyata berlabel {rounded.chip}; cahaya {colors.accent} hanya dari dampak dan KEV.
+- EarthquakeLiveMap: the observation field dominates, the largest event
+  number becomes the first language, color only encodes magnitude;
+  rejected: stacked event cards and filter pills.
+- Teenage Engineering OP-1: a whole physical aluminium object, small
+  printed instrument labels, one red point, generous space without
+  decoration; rejected: a product marketing page and stock photos.
+- Wikimedia cracked glass: radial plus concentric fracture from one
+  impact point filling the field; rejected: the photo itself as a pasted
+  background.
+- Forensic glass: radial cracks spreading outward, concentric cracks
+  surrounding the impact, order readable from the pattern; rejected: a
+  course costume and a login modal.
+- CELAH: a {colors.ground} glass field in an aluminium frame | a locked
+  impact point | real-data crack branches labeled with {rounded.chip};
+  {colors.accent} light only from the impact and KEV.
 
 ## Reference skeletons
 
-- EarthquakeLiveMap: judul > kartu kejadian > peta globe > tabel.
-- OP-1: nav label > kalimat produk > foto objek utuh > spesifikasi.
-- Wikimedia: nav arsip > judul berkas > foto > metadata.
-- Beyond Evidence: rel modul > materi > diagram.
-- CELAH (divergen): strip instrumen > bidang kaca fraktur + rel arsip tepi > ledger bukti satu permukaan; tanpa nav, tanpa hero pemasaran, tanpa kolom tengah.
+- EarthquakeLiveMap: title > event cards > globe map > table.
+- OP-1: label nav > product sentence > whole-object photo >
+  specifications.
+- Wikimedia: archive nav > file title > photo > metadata.
+- Beyond Evidence: module rail > material > diagram.
+- CELAH (divergent): instrument strip > fracture glass field plus edge
+  archive rail > single-surface evidence ledger; no nav, no marketing
+  hero, no center column.
 
 ## Synthesis matrix
 
-- EarthquakeLiveMap: taken bidang observasi dominan dan angka kejadian sebagai bahasa pertama; developed magnitudo jadi vonis + skala ancaman 4 tingkat di kaca; refused kartu kejadian dan pill.
-- OP-1: taken objek aluminium utuh, label kecil tercetak, satu titik merah; developed bingkai aluminium + sekrup sudut + label lapisan terukir + form sebagai kontrol bingkai; refused marketing produk.
-- Kaca retak Wikimedia: taken fraktur radial-konsentris memenuhi bidang; developed pola itu digambar ulang dari data scan, bukan foto; refused latar foto tempelan.
-- Forensik kaca: taken aturan radial menjalar dan konsentris mengelilingi dampak; developed cincin tegangan sebanyak tingkat ancaman dan cabang per temuan; refused kostum kursus.
+- EarthquakeLiveMap: taken — the dominant observation field and event
+  numbers as the first language; developed — magnitude becomes the
+  verdict plus a 4-level threat scale in the glass; refused — event
+  cards and pills.
+- OP-1: taken — the whole aluminium object, small printed labels, one
+  red point; developed — an aluminium frame plus corner screws plus
+  etched layer labels plus the form as a frame control; refused —
+  product marketing.
+- Wikimedia cracked glass: taken — radial-concentric fracture filling
+  the field; developed — the pattern redrawn from scan data, not a
+  photo; refused — a pasted photo background.
+- Forensic glass: taken — the radial-spreading and
+  concentric-surrounding rules; developed — as many stress rings as
+  there are real threat levels, and a branch per finding; refused — a
+  course costume.
 
-Upgrade thesis: gabungan ini lebih bisa dipertanggungjawabkan daripada tiap referensi karena pola frakturnya bukan ilustrasi — tiap cabang adalah CVE nyata yang panjang, tebal, dan warnanya diturunkan dari CVSS, EPSS, dan KEV, dengan bukti versi satu klik di ledger.
-Physical structure: permukaan publik target sebagai bidang kaca/viewport besar berbingkai aluminium yang retak dari titik dampak; form terintegrasi di bingkai bawahnya, laporan mengalir peta fraktur lalu ledger bukti, riwayat rel tepi arsip insiden.
-Owner eye loop: first render is a draft; screenshot hero and full page compared against references and benchmarks; rebuild structure if it reads as a section tour; owner verdict pending.
+Upgrade thesis: this combination is more defensible than each reference
+because its fracture pattern is not an illustration — every branch is a
+real CVE whose length, thickness, and color derive from CVSS, EPSS, and
+KEV, with version evidence one click away in the ledger.
+Physical structure: the target's public surface as a large
+aluminium-framed glass field/viewport cracking from an impact point; the
+form integrated into its bottom frame, the report flowing as a fracture
+map then an evidence ledger, history as an edge incident-archive rail.
+Owner eye loop: first render is a draft; screenshot hero and full page
+compared against references and benchmarks; rebuild structure if it
+reads as a section tour; owner verdict pending.
 
-## Arah turunan referensi
+## Reference-derived directions
 
-- A. Bidang kaca dampak (peta gempa + OP-1 + fraktur forensik): kaca berasap berbingkai aluminium mendominasi, retakan data nyata, ledger terang. TERPILIH — satu objek fisik jadi struktur, retakan terlihat dari seberang ruangan.
-- B. Globe permukaan (peta gempa dekat): target sebagai globe simpul. Ditolak: metafora geografi tidak cocok domain, risiko kostum dashboard.
-- C. Slab instrumen terang penuh (OP-1 dekat): seluruh halaman aluminium terang. Ditolak: vonis Bahaya kehilangan bidang gelap tempat cahaya dampak terbaca.
-- D. Foto kaca retak sebagai hero (Wikimedia dekat): dramatis tapi statis. Ditolak: retakan tidak berubah oleh hasil scan, jadi dekorasi.
+- A. Impact glass field (earthquake map + OP-1 + forensic fracture):
+  smoked glass in an aluminium frame dominating, real-data cracks, a
+  light ledger. CHOSEN — one physical object becomes the structure, the
+  cracks visible from across the room.
+- B. Surface globe (near the earthquake map): the target as a node
+  globe. Rejected: the geography metaphor does not fit a domain, and it
+  risks a dashboard costume.
+- C. A fully light instrument slab (near OP-1): the whole page in light
+  aluminium. Rejected: the Danger verdict loses the dark field where the
+  impact light reads.
+- D. A cracked-glass photo as the hero (near Wikimedia): dramatic but
+  static. Rejected: the cracks would not change with the scan result, so
+  they become decoration.
 
 ## Identity record
 
-Product ritual: pemilik web mengunci domainnya di titik dampak sekali, membaca peta frakturnya, lalu memperbaiki komponen yang ditunjuk cabangnya.
-Dominant object: bidang kaca permukaan publik berbingkai aluminium dengan titik dampak dan cabang retak data nyata.
-Not copied: globe dan kartu kejadian EarthquakeLiveMap, foto produk OP-1, foto kaca Wikimedia, dan hero SaaS CELAH sebelumnya sengaja tidak disalin.
-Taste profile: bersih-elegan, modern canggih berkarakter, objek fisik sebagai struktur (Ruma Node, UMKM shopfront, Mahjong, slot demo), satu aksen kuat; pastel generik, minimal kaku, dan hero SaaS REJECTED-BEFORE.
-Hero imagery: product object, bidang kaca fraktur adalah objek utama layar pertama; tool Operate tanpa foto stok dan tanpa ilustrasi generik.
+Product ritual: a website owner locks their domain at the impact point
+once, reads its fracture map, then fixes the components its branches
+point to.
+Dominant object: the public-surface glass field in an aluminium frame,
+with an impact point and real-data crack branches.
+Not copied: EarthquakeLiveMap's globe and event cards, the OP-1 product
+photo, the Wikimedia glass photo, and the previous CELAH SaaS hero were
+deliberately not copied.
+Taste profile: clean-elegant, modern and sophisticated with character, a
+physical object as structure (the floor-plan, storefront, mahjong, and
+slot-demo benchmarks), one strong accent; generic pastel, stiff
+minimalism, and SaaS heroes are REJECTED-BEFORE.
+Hero imagery: product object — the fracture glass field is the first
+screen's main object; an Operate tool with no stock photos and no
+generic illustration.
 
 ## Composition record
 
-Composition arc: strip instrumen (wordmark + jam pantau + status) > bidang kaca (dampak + fraktur + form bingkai) > rel tepi (vonis + arsip insiden) > ledger bukti (temuan + stack + permukaan).
-Dominant object: bidang kaca berbingkai aluminium selebar sisa viewport.
-Wow moment: retakan menjalar dari titik dampak selama scan dan berhenti sebagai peta fraktur berlabel CVE; KEV menyala merah penuh.
-Thread: cabang retak yang sama berlanjut dari bidang kaca ke glyph cabang di tiap baris temuan ledger.
+Composition arc: instrument strip (wordmark + monitoring clock + status)
+> glass field (impact + fracture + frame form) > edge rail (verdict +
+incident archive) > evidence ledger (findings + stack + surface).
+Dominant object: the aluminium-framed glass field spanning the remaining
+viewport width.
+Wow moment: cracks spreading from the impact point during the scan and
+stopping as a CVE-labeled fracture map; KEV glowing full red.
+Thread: the same crack branch continues from the glass field into the
+branch glyph on each ledger finding row.
 
 ## Seed layout consequence
 
-Objek kaca dampak mengubah layout jadi bidang full-bleed asimetris + rel arsip tepi + ledger satu permukaan, bukan kolom tengah 1240px atau grid dashboard.
-Palette source: aluminium {colors.ground}, kaca berasap, ledger {colors.surface}, merah cahaya dampak {colors.accent} — material objeknya, bukan palet kategori keamanan.
-Physical continuity: bidang kaca yang sama memegang keadaan kosong, memindai, dan vonis; glyph cabang berlanjut throughout ledger di every section, bukan hero bermotif lalu section polos.
-Real evidence assets: none — no fake CSS visuals; bukti tampil sebagai data scan nyata pengguna (favicon target, bukti mono, cabang dari nilai nyata).
-Section rhythm variation: bidang kaca gelap dramatis, rel vonis angka besar, temuan baris ledger ber-glyph cabang, stack tabel rapat, permukaan baris ukur; density dan bentuk berbeda per bagian.
+The impact-glass object changes the layout into an asymmetric full-bleed
+field plus an edge archive rail plus a single-surface ledger, not a
+1240px center column or a dashboard grid.
+Palette source: aluminium {colors.ground}, smoked glass, ledger
+{colors.surface}, impact-light red {colors.accent} — the object's
+materials, not a security-category palette.
+Physical continuity: the same glass field holds the empty, scanning, and
+verdict states; the branch glyph continues throughout the ledger in
+every section, not a themed hero followed by plain sections.
+Real evidence assets: none — no fake CSS visuals; evidence renders as
+the user's real scan data (target favicon, mono evidence, branches from
+real values).
+Section rhythm variation: a dramatic dark glass field, a big-number
+verdict rail, ledger finding rows with branch glyphs, a dense stack
+table, measured surface rows; density and shape differ per section.
 
 ## Material system
 
-Aluminium {colors.ground} mengelilingi kaca berasap berbingkai tebal bersekrup
-sudut, ledger {colors.surface} datar melawan tinta {colors.ink}, merah
-{colors.accent} hanya keluar dari titik dampak, KEV, dan tombol Scan.
-Kontrol bersudut tegas {rounded.input}/{rounded.chip}, tanpa kapsul, tanpa
-kartu bertumpuk. Signature move: Dominant Object + The Breakout — fraktur
-membelah bidang dan mengkodekan risiko. Warna vonis hanya dari hasil nyata.
+Aluminium {colors.ground} surrounding thick-framed smoked glass with
+corner screws, a flat {colors.surface} ledger against {colors.ink} ink,
+{colors.accent} red emerging only from the impact point, KEV, and the
+Scan button. Controls with firm {rounded.input}/{rounded.chip} corners,
+no capsules, no stacked cards. Signature move: Dominant Object + The
+Breakout — the fracture splits the field and encodes risk. Verdict color
+comes only from real results.
 
 ## Signature decisions
 
-- Bidang kaca berbingkai aluminium + sekrup sudut mendominasi layar pertama; form Scan terintegrasi di bingkai bawah kaca, bukan hero pemasaran terpisah.
-- Cabang retak per temuan digambar dari data: panjang sebanding CVSS, tebal sebanding EPSS, merah penuh bila KEV, label CVE terpaku di ujung cabang dan bisa diklik ke detail.
-- Cincin tegangan konsentris sebanyak tingkat ancaman nyata mengelilingi titik dampak terkunci ber-reticle dengan favicon target.
-- Keadaan kosong adalah kaca utuh berlabel lapisan terukir; belum-terverifikasi tampil sebagai cabang abu berlabel komponen, bukan diklaim aman.
-- Rel tepi arsip insiden berbar severity dan ledger bukti satu permukaan berhairline, tanpa kartu radius besar.
+- The aluminium-framed glass field with corner screws dominates the
+  first screen; the Scan form is integrated into the glass's bottom
+  frame, not a separate marketing hero.
+- A crack branch per finding drawn from data: length proportional to
+  CVSS, thickness proportional to EPSS, full red when KEV, a CVE label
+  pinned at the branch tip and clickable through to the detail.
+- As many concentric stress rings as there are real threat levels,
+  surrounding a reticle-locked impact point with the target favicon.
+- The empty state is intact glass with etched layer labels;
+  unverified renders as a gray branch labeled with the component, never
+  claimed safe.
+- An edge incident-archive rail with severity bars and a single-surface
+  hairline evidence ledger, without large-radius cards.
 
 ## Known gaps
 
-- Pencocokan CVE WordPress core/plugin belum tersedia (OSV tidak menutupinya); komponennya ditampilkan dengan versi + bukti dan label belum tercocokkan.
-- Mode terverifikasi pemilik domain dan alert pantauan di luar prototype ini.
-- Celah teoretis DNS-rebinding TOCTOU pada pengambil halaman: validasi dan fetch me-resolve terpisah, mitigasi berlapis ada, pinning koneksi belum.
+- WordPress core/plugin CVE matching was not yet available at prototype
+  time (OSV does not cover it); those components rendered with version
+  plus evidence and a not-yet-matched label.
+- Verified domain-owner mode and monitoring alerts were outside the
+  prototype.
+- A theoretical DNS-rebinding TOCTOU gap in the page fetcher: validation
+  and fetching resolve separately, layered mitigations exist, connection
+  pinning does not yet.
 
 ## Screenshot critique
 
-Screenshot critique: hero desktop dan mobile keadaan kosong (kaca utuh, cincin tegangan, form bingkai, strip kunci uji) dan full page laporan dibandingkan ke EarthquakeLiveMap (bidang observasi terambil, kartu ditolak), OP-1 (objek aluminium + label terambil, marketing ditolak), dan benchmark objek-fisik pemilik (Ruma Node, UMKM, Mahjong, slot demo). Stiff points: rel legenda dan chip contoh putaran pertama dibuang atas kritik audit, label lapisan kini terukir di kaca; bidang kosong masih gelap dominan. Rebuild/ship decision: ship putaran ini setelah verifikasi laporan Bahaya dan belum-terverifikasi nyata, owner verdict pending.
+Screenshot critique: desktop and mobile heroes in the empty state
+(intact glass, stress rings, frame form, test-key strip) and the full
+report page compared against EarthquakeLiveMap (observation field taken,
+cards refused), OP-1 (aluminium object plus labels taken, marketing
+refused), and the owner's physical-object benchmarks (floor plan,
+storefront, mahjong, slot demo). Stiff points: the first round's legend
+rail and example chips were removed after audit criticism, and layer
+labels are now etched into the glass; the empty field is still
+dark-dominant. Rebuild/ship decision: ship this round after verifying a
+real Danger and unverified report, owner verdict pending.
 
-## Gate report (putaran bidang kaca dampak 2026-12-30, skor mentah)
+## Gate report (impact-glass round, 2026-12-30, raw scores)
 
 - design_gate --strict: PASS.
-- detector source: 81/100 mentah atas App.tsx+theme.css, mayoritas false
-  positive teritemisasi (example.com memang target contoh yang dipertahankan,
-  label form htmlFor tidak terbaca detector, label ukiran 10-11px disengaja,
-  arbitrary values Tailwind). Di dalam ship_gate detector terukur 11/100.
-- ship_gate: FAIL apa adanya. Lolos: design_gate, spec compliance,
+- detector source: 81/100 raw over App.tsx+theme.css, mostly itemized
+  false positives (example.com really is the kept example target, form
+  htmlFor labels unreadable by the detector, deliberate 10-11px etched
+  labels, Tailwind arbitrary values). Inside ship_gate the detector
+  measured 11/100.
+- ship_gate: FAIL as-is. Passing: design_gate, spec compliance,
   deep_scan render vibe 0 genericness 0, design_check, promise,
   data_realism, taste, clone distance, divergence 1.00, convergence,
-  motion_qa, voice, copy_lint, layout grammar, stiffness 1 temuan. Gagal:
-  detector 11>10 hard 1, render_check geometry, deep_scan centroid washed,
-  skeleton band, liveness 2, visual fingerprint, tidiness — gate me-render
-  shell statis tanpa server action. Skor tidak diklaim sebagai bukti
-  anti-slop atau keren; vonis mata pemilik pending.
+  motion_qa, voice, copy_lint, layout grammar, stiffness 1 finding.
+  Failing: detector 11>10 hard 1, render_check geometry, deep_scan
+  centroid washed, skeleton band, liveness 2, visual fingerprint,
+  tidiness — the gate renders a static shell without server actions. The
+  scores are not claimed as proof of anti-slop quality; the owner's eye
+  verdict is pending.
 
-## Pelembutan bahasa visual (2026-12-30, "Jangan kakuu UI nya")
+## Visual-language softening (2026-12-30)
 
-Vonis pemilik atas putaran bidang kaca: bingkai aluminium bersekrup, tepi
-tajam 0px, label mono uppercase terukir, strip uji tersegmentasi, dan
-Chakra Petch terasa kaku. Identitas dipertahankan (bidang kaca permukaan
-publik, cabang retak dari CVSS/EPSS/KEV nyata, nuansa siaga), eksekusi
-dilembutkan: kaca cair frosted membulat 32px melayang tanpa bingkai dan
-sekrup, cabang fraktur digambar kurva organik halus (Catmull-Rom) dengan
-glow blur dan halo dampak bernapas, cahaya bidang mengikuti vonis, form
-jadi bar frosted melayang berinput/tombol membulat besar, contoh target
-chip kapsul ringkas, status siaga kapsul tenang, rel dan ledger permukaan
-lembut 28px berbayangan berlapis, judul sentence-case, chip status kapsul,
-spacing lega. Tipografi satu keluarga Archivo (display tracking rapat),
-mono hanya untuk data mentah. Animasi: retakan mengalir 1,5s, label cabang
-muncul berurutan, vonis naik halus, hover terangkat; reduced-motion
-dihormati. Mesin scan, data, dan isi laporan tidak berubah.
+The owner's verdict on the glass-field round: the screwed aluminium
+frame, sharp 0px edges, etched uppercase mono labels, segmented test
+strip, and Chakra Petch felt stiff. The identity was kept (the
+public-surface glass field, crack branches from real CVSS/EPSS/KEV, an
+alert mood) and the execution softened: 32px-rounded frosted liquid
+glass floating without a frame or screws, fracture branches drawn as
+smooth organic curves (Catmull-Rom) with a blurred glow and a breathing
+impact halo, field light following the verdict, the form becoming a
+floating frosted bar with large rounded input/button, example targets as
+compact capsule chips, a calm capsule alert status, rail and ledger as
+soft 28px surfaces with layered shadows, sentence-case headings, capsule
+status chips, generous spacing. One Archivo type family (tight-tracking
+display), mono only for raw data. Animation: cracks flowing over 1.5s,
+branch labels appearing in sequence, the verdict rising smoothly, hover
+lift; reduced-motion respected. The scan engine, data, and report
+contents did not change.
 
-Gate putaran pelembutan: design_gate --strict PASS (14 screenshot referensi terarsip). Skor tidak diklaim sebagai bukti tidak kaku; vonis mata pemilik pending.
+Softening-round gate: design_gate --strict PASS (14 archived reference
+screenshots). The score is not claimed as proof of non-stiffness; the
+owner's eye verdict is pending.

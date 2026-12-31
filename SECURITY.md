@@ -1,54 +1,57 @@
-# Keamanan CELAH
+# CELAH Security
 
-CELAH menerima URL publik dari siapa saja tanpa login, jadi permukaan
-serang utamanya adalah SSRF dan penyalahgunaan sebagai alat scan massal.
-Dokumen ini jujur soal apa yang sudah ditegakkan dan apa batasnya.
+CELAH accepts public URLs from anyone without a login, so its main
+attack surface is SSRF and abuse as a mass-scanning tool. This document
+is honest about what is enforced and where the limits are.
 
-## Yang ditegakkan
+## What is enforced
 
-- Hanya target `http`/`https` publik. `localhost`, suffix internal
-  (`.local`, `.internal`, `.lan`, dan sejenisnya), IP literal privat,
-  loopback, link-local, CGNAT, multicast, dan rentang dokumentasi/
-  benchmarking ditolak.
-- Hostname di-resolve sebelum fetch; bila **salah satu** alamat hasil
-  resolusi non-publik, target ditolak. Setiap redirect divalidasi ulang
-  dengan aturan yang sama, maksimum 5 redirect.
-- Setelah fetch, hostname di-resolve ulang; bila kini mengarah ke
-  non-publik, respons dibuang (deteksi DNS rebinding).
-- Probe sertifikat TLS dipin ke alamat publik tervalidasi dengan SNI
-  hostname asli; host non-publik tidak di-probe.
-- Webhook pantauan wajib HTTPS publik dan melewati validasi anti-SSRF
-  yang sama; payload tidak pernah memuat token pemilik.
-- Batas ukuran respons, timeout per fetch, dan jumlah aset yang diperiksa.
-- Rate limit scan per IP, batas scan bersamaan global, cache hasil scan
-  domain yang sama, dan batas umum permintaan per IP (lihat README).
-- Laporan hanya bisa dibuka lewat token acak 64 hex; tidak ada daftar
-  laporan publik. Menghapus laporan dan mengelola pantauan wajib token
-  pemilik terpisah.
-- Header keamanan pada respons web: CSP, `X-Content-Type-Options`,
+- Only public `http`/`https` targets. `localhost`, internal suffixes
+  (`.local`, `.internal`, `.lan`, and similar), private literal IPs,
+  loopback, link-local, CGNAT, multicast, and documentation/benchmarking
+  ranges are rejected.
+- Hostnames are resolved before fetching; if **any** resolved address is
+  non-public, the target is rejected. Every redirect is re-validated
+  under the same rules, up to 5 redirects.
+- After a fetch, the hostname is resolved again; if it now points to a
+  non-public address, the response is discarded (DNS-rebinding
+  detection).
+- The TLS certificate probe is pinned to a validated public address with
+  the original hostname as SNI; non-public hosts are never probed.
+- Monitoring webhooks must be public HTTPS and pass the same anti-SSRF
+  validation; payloads never contain the owner token.
+- Response size limits, per-fetch timeouts, and a cap on how many assets
+  are inspected.
+- Per-IP scan rate limit, a global concurrent-scan cap, a same-domain
+  result cache, and a general per-IP request limit (see the README).
+- Reports open only through a random 64-hex token; there is no public
+  report listing. Deleting a report and managing monitoring require a
+  separate owner token.
+- Security headers on web responses: CSP, `X-Content-Type-Options`,
   `X-Frame-Options: DENY`, `Referrer-Policy`.
 
-## Batas yang diketahui
+## Known limits
 
-- **Pinning koneksi fetch belum penuh.** `fetch` di Bun tidak menyediakan
-  opsi custom DNS lookup, jadi koneksi HTTP(S) ke target me-resolve
-  hostname secara independen dari validasi kami. Mitigasinya berlapis
-  (validasi sebelum fetch, validasi ulang tiap redirect, resolusi ulang
-  setelah fetch dan respons dibuang bila berubah ke non-publik), tetapi
-  penyerang yang mengendalikan DNS target secara teori masih bisa
-  menjawab publik saat validasi, privat saat koneksi, dan publik lagi
-  saat pemeriksaan ulang. Untuk deploy publik yang sensitif, jalankan
-  CELAH di jaringan terisolasi tanpa akses ke layanan internal/metadata
-  cloud, atau di belakang egress proxy yang menolak alamat privat.
-- CELAH hanya melihat permukaan publik: homepage, aset yang dirujuk,
-  beberapa halaman sitemap, `security.txt`, dan path identitas yang
-  dikenal. Komponen di balik CDN/WAF atau yang tidak mengekspos versi
-  ditandai **Belum terverifikasi**, bukan aman.
-- Banner server tidak pernah menjadi CVE terkonfirmasi karena backport
-  distro bisa menambal tanpa mengubah versi yang dilaporkan.
+- **Fetch connection pinning is not complete.** Bun's `fetch` offers no
+  custom DNS lookup option, so HTTP(S) connections to a target resolve
+  the hostname independently of our validation. Mitigations are layered
+  (validate before fetch, re-validate every redirect, re-resolve after
+  fetch and discard the response if it turned non-public), but an
+  attacker controlling the target's DNS could in theory answer public
+  during validation, private during connection, and public again during
+  the re-check. For sensitive public deployments, run CELAH on an
+  isolated network with no access to internal services or cloud
+  metadata, or behind an egress proxy that rejects private addresses.
+- CELAH only sees the public surface: the homepage, referenced assets, a
+  few sitemap pages, `security.txt`, and known identity paths.
+  Components behind a CDN/WAF or that do not expose a version are marked
+  **Unverified**, not safe.
+- A server banner never becomes a confirmed CVE, because distro
+  backports can patch without changing the reported version.
 
-## Melaporkan kerentanan
+## Reporting a vulnerability
 
-Buka issue di repo ini dengan label `security`, atau hubungi pemilik repo
-secara privat untuk temuan yang belum boleh publik. Sertakan langkah
-reproduksi minimal dan dampaknya; jangan sertakan data pengguna lain.
+Open an issue in this repository with the `security` label, or contact
+the repository owner privately for findings that should not be public
+yet. Include minimal reproduction steps and the impact; do not include
+other users' data.

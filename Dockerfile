@@ -1,8 +1,9 @@
-# CELAH mandiri — multi-stage. Image akhir berisi bundle server, client
-# hasil build, runtime Bun, dan Chromium sistem untuk render headless
-# opsional (CELAH_RENDER). Chromium menambah ukuran image secara
-# signifikan (ratusan MB); matikan render dengan CELAH_RENDER=0 bila
-# tidak dibutuhkan — deteksi SPA jatuh ke analisis bundle JS.
+# Standalone CELAH — multi-stage. The final image contains the server
+# bundle, the built client, the Bun runtime, and system Chromium for the
+# optional headless render (CELAH_RENDER). Chromium makes the image
+# significantly larger (hundreds of MB); turn rendering off with
+# CELAH_RENDER=0 when it is not needed — SPA detection then falls back
+# to JS bundle analysis.
 FROM oven/bun:1.4.4-slim AS deps
 WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./

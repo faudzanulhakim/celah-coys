@@ -1,7 +1,5 @@
 # CELAH
 
-[English](README.md) · [Bahasa Indonesia](README.id.md)
-
 **Find the CVE cracks in your public domain, evidence included.**
 
 CELAH is an open-source, no-login web app that scans a public domain,
@@ -12,6 +10,30 @@ public instance or self-host one in minutes.
 The UI is bilingual (Indonesian/English): it defaults to your browser
 language, and the ID | EN toggle in the header switches it manually.
 Your choice is stored in your browser's localStorage.
+
+## Language architecture
+
+The server is language-neutral: it never decides which language you
+read. Human-readable text in a scan result — notes, evidence
+descriptions, and status explanations — is sent bilingually as
+`{ "id": "...", "en": "..." }` pairs, and the ID | EN toggle in the UI
+picks which side to render. Switching language re-renders the same
+report instantly; no rescan is needed.
+
+Machine-readable values are always English enum codes, identical in
+both UI languages and stable for API/CLI consumers:
+
+| Field | Values |
+| --- | --- |
+| `verdict` | `danger`, `possible`, `safe`, `unverified` |
+| `confidence` (per finding) | `confirmed`, `possible` |
+| `versionConfidence` (per component) | `strong`, `medium`, `unknown` |
+| `method` (SPA detection) | `bundle-analysis`, `headless-render` |
+
+Reports stored by older versions remain readable: the client
+normalizes legacy report shapes on open, so an old shared link or a
+history entry from before this scheme still renders in either
+language.
 
 ## Features
 
@@ -243,9 +265,10 @@ Status badge from a domain's latest scan:
 Or a badge bound to one tokenized report:
 
 ```markdown
-[![CELAH](https://celah.example.com/badge/token/<token>.svg)](https://celah.example.com/?laporan=<token>)
+[![CELAH](https://celah.example.com/badge/token/<token>.svg)](https://celah.example.com/?report=<token>)
 ```
 
+Badges render in English by default; append `?lang=id` for Indonesian.
 A domain that has never been scanned shows an "Unverified" badge, not
 a claim of safety.
 
