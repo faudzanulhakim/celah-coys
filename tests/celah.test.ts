@@ -2,6 +2,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   CELAH_USER_AGENT,
+  applyRenderProbe,
+  cpeForComponent,
+  dedupeFindings,
+  nvdFindings,
   computeSurfaceScore,
   detectBundleComponents,
   detectCdnWaf,
@@ -17,8 +21,11 @@ import {
   stageMatchCves,
   txtProofMatches,
   versionFromQuery,
+  type Component,
+  type Finding,
   type PartialScan,
 } from "../server/src/scanner";
+import { renderRequestAllowed } from "../standalone/render";
 import { SlidingWindowLimiter, isReportExpired } from "../standalone/abuse";
 
 const realFetch = globalThis.fetch;
@@ -155,6 +162,7 @@ describe("label keyakinan", () => {
           },
         });
       }
+      if (url.includes("services.nvd.nist.gov")) return Response.json({ vulnerabilities: [] });
       if (url.includes("endoflife.date")) return Response.json([]);
       if (url.includes("api.first.org")) return Response.json({ data: [] });
       return new Response("not found", { status: 404 });
@@ -437,5 +445,132 @@ describe("analisis bundle JS (tanpa jaringan, bukan render)", () => {
 
   test("substring nama vendor polos tidak jadi deteksi", () => {
     expect(detectBundleComponents("react angular vue jquery bootstrap", "/app.js")).toEqual([]);
+  });
+});
+
+describe("GHSA/NVD + dedupe lintas sumber", () => {
+  const comp = (over: Partial<Component>): Component => ({
+    name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang",
+    evidence: "Header Server: nginx/1.24.0", npmPackage: null, note: null,
+    checkedCve: false, ...over,
+  });
+
+  test("peta CPE hanya komponen terkurasi berversi", () => {
+    expect(cpeForComponent(comp({}))?.cpe).toBe("cpe:2.3:a:f5:nginx:1.24.0");
+    expect(cpeForComponent(comp({ name: "Microsoft IIS", version: "10.0" }))?.product)
+      .toBe("internet_information_services");
+    expect(cpeForComponent(comp({ name: "WordPress", kind: "cms", version: "6.4.2" }))?.bannerOnly).toBe(false);
+    expect(cpeForComponent(comp({ name: "WordPress", kind: "plugin", version: "6.4.2" }))).toBeNull();
+    expect(cpeForComponent(comp({ name: "Cloudflare", version: "1.0" }))).toBeNull();
+    expect(cpeForComponent(comp({ version: null }))).toBeNull();
+    expect(cpeForComponent(comp({ name: "WordPress", kind: "cms", version: "7.3-alpha" }))).toBeNull();
+  });
+
+  test("temuan NVD banner maksimal kemungkinan, rentang divalidasi ulang", () => {
+    const vulns = [
+      {
+        cve: {
+          id: "CVE-2024-1111",
+          descriptions: [{ lang: "en", value: "nginx issue" }],
+          metrics: { cvssMetricV31: [{ cvssData: { baseScore: 7.5, vectorString: "CVSS:3.1/AV:N", baseSeverity: "HIGH" } }] },
+          configurations: [{ nodes: [{ cpeMatch: [{
+            vulnerable: true,
+            criteria: "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*",
+            versionStartIncluding: "1.18.0",
+            versionEndExcluding: "1.25.0",
+          }] }] }],
+          references: [{ url: "https://nvd.nist.gov/vuln/detail/CVE-2024-1111" }],
+        },
+      },
+      {
+        cve: {
+          id: "CVE-2024-2222",
+          descriptions: [{ lang: "en", value: "di luar rentang" }],
+          configurations: [{ nodes: [{ cpeMatch: [{
+            vulnerable: true,
+            criteria: "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*",
+            versionEndExcluding: "1.20.0",
+          }] }] }],
+        },
+      },
+      {
+        cve: {
+          id: "CVE-2024-3333",
+          descriptions: [{ lang: "en", value: "produk lain" }],
+          configurations: [{ nodes: [{ cpeMatch: [{
+            vulnerable: true,
+            criteria: "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+          }] }] }],
+        },
+      },
+    ];
+    const found = nvdFindings(comp({}), vulns as never, null);
+    expect(found.map((f) => f.cveId)).toEqual(["CVE-2024-1111"]);
+    expect(found[0]?.confidence).toBe("kemungkinan");
+    expect(found[0]?.sources).toEqual(["NVD"]);
+    expect(found[0]?.fixedVersion).toBe("1.25.0");
+    expect(found[0]?.affectedRange).toContain("< 1.25.0");
+  });
+
+  test("dedupe menggabung sumber/alias/referensi tanpa duplikat CVE", () => {
+    const base: Finding = {
+      id: "uuid-wpv", component: "Nginx", version: "1.24.0", cveId: "CVE-2024-1111",
+      severityLabel: null, cvss: null, cvssVector: null, summary: "singkat",
+      fixedVersion: null, affectedRange: null,
+      references: [{ type: "Advisory", url: "https://example.com/a" }],
+      kev: false, kevDateAdded: null, epss: null, epssPercentile: null,
+      confidence: "kemungkinan", evidence: "banner", sources: ["WPVulnerability"],
+    };
+    const merged = dedupeFindings([
+      base,
+      { ...base, id: "Nginx|CVE-2024-1111", sources: ["NVD"], cvss: 7.5,
+        summary: "ringkasan NVD yang lebih panjang dari sumber pertama",
+        references: [{ type: "NVD", url: "https://nvd.nist.gov/x" }] },
+      { ...base, id: "jQuery|CVE-2020-11023", component: "jQuery", cveId: "CVE-2020-11023",
+        confidence: "terkonfirmasi", sources: ["OSV", "GHSA"], aliases: ["GHSA-gxr4-xjj5-5px2"] },
+    ]);
+    expect(merged).toHaveLength(2);
+    const nginx = merged.find((f) => f.component === "Nginx");
+    expect(nginx?.sources).toEqual(["WPVulnerability", "NVD"]);
+    expect(nginx?.cvss).toBe(7.5);
+    expect(nginx?.references).toHaveLength(2);
+    expect(nginx?.confidence).toBe("kemungkinan");
+    const jquery = merged.find((f) => f.component === "jQuery");
+    expect(jquery?.aliases).toEqual(["GHSA-gxr4-xjj5-5px2"]);
+  });
+});
+
+describe("guard render headless", () => {
+  test("request non-publik diblokir, publik dan data: lolos", async () => {
+    expect(await renderRequestAllowed("https://example.com/app.js", publicResolver)).toBe(true);
+    expect(await renderRequestAllowed("https://rebind.example.com/", privateResolver)).toBe(false);
+    expect(await renderRequestAllowed("http://127.0.0.1:3000/admin", publicResolver)).toBe(false);
+    expect(await renderRequestAllowed("http://169.254.169.254/latest/meta-data/", publicResolver)).toBe(false);
+    expect(await renderRequestAllowed("file:///etc/passwd", publicResolver)).toBe(false);
+    expect(await renderRequestAllowed("https://foo.local/x", publicResolver)).toBe(false);
+    expect(await renderRequestAllowed("data:text/plain,halo", publicResolver)).toBe(true);
+  });
+
+  test("probe DOM render: versi terbaca kuat, marker tanpa versi tidak diklaim", () => {
+    const partial = partialWith([]);
+    partial.render = {
+      method: "render-headless", rendered: true, requests: 10,
+      blockedRequests: 1, runtimeAssets: 0, note: null,
+    };
+    applyRenderProbe(partial, {
+      finalUrl: "https://example.com/", title: "Fixture",
+      ngVersion: "17.3.0", reactVersion: "19.0.0", reactRoot: true,
+      vueVersion: null, vueApp: false, nextData: true, nuxtApp: false,
+      svelteMarkers: false, alpineVersion: null, jqueryVersion: "3.7.1",
+      angularGlobal: true,
+      assets: ["https://example.com/assets/jquery-3.7.1.min.js", "https://cdn.example.net/lib.js"],
+    });
+    const byName = new Map(partial.components.map((c) => [c.name, c]));
+    expect(byName.get("Angular")?.version).toBe("17.3.0");
+    expect(byName.get("React")?.version).toBe("19.0.0");
+    expect(byName.get("React")?.evidence).toContain("Render headless");
+    expect(byName.get("Next.js")?.version).toBeNull();
+    expect(byName.get("jQuery")?.version).toBe("3.7.1");
+    expect(partial.render?.runtimeAssets).toBe(2);
   });
 });
