@@ -458,6 +458,26 @@ const id = {
   ctRecorded: "tercatat di CT log",
   showingSubdomains: (shown: number, total: number) =>
     `Menampilkan ${shown} dari ${total} subdomain tercatat; sisanya tidak ditampilkan agar laporan tetap terbaca.`,
+  publicSurfaceHeading: "Permukaan API & file publik",
+  publicSurfaceIntro:
+    "File publik standar dan referensi API yang dirujuk situs itu sendiri. Endpoint API hanya dicatat keberadaan/metodenya dari HTML/bundle — tidak dipanggil, tanpa payload, tanpa introspeksi GraphQL.",
+  robotsLabel: "robots.txt",
+  robotsPresent: (sitemaps: number, disallow: number, allow: number) =>
+    `hadir · ${sitemaps} sitemap diumumkan · ${disallow} aturan Disallow · ${allow} aturan Allow`,
+  robotsAbsent: "tidak ditemukan",
+  manifestLabel: "Manifest PWA",
+  manifestPresent: (name: string, icons: number) => `hadir · ${name} · ${icons} ikon`,
+  manifestAbsent: "tidak ditemukan",
+  serviceWorkerLabel: "Service worker",
+  serviceWorkerPresent: "dirujuk halaman dan terbaca",
+  serviceWorkerAbsent: "tidak dirujuk halaman",
+  faviconHashLabel: "Hash favicon",
+  sourceMapsLabel: "Source map publik",
+  sourceMapsValue: (n: number) => `${n} source map yang dirujuk bundle terbaca`,
+  apiRefsLabel: "Referensi API",
+  apiRefsNone: "tidak ada referensi API/GraphQL/WebSocket yang dirujuk halaman/bundle",
+  apiRefsNote: "Dicatat dari referensi situs sendiri; endpoint tidak dipanggil CELAH.",
+  interestingBadge: "menarik",
   scanFull: "Scan penuh",
   scanFullAria: (name: string) => `Scan penuh subdomain ${name}`,
 
@@ -992,6 +1012,26 @@ const en: Strings = {
   ctRecorded: "recorded in CT log",
   showingSubdomains: (shown, total) =>
     `Showing ${shown} of ${total} recorded subdomains; the rest are omitted to keep the report readable.`,
+  publicSurfaceHeading: "API & public file surface",
+  publicSurfaceIntro:
+    "Standard public files and API references the site itself points to. API endpoints are only recorded (existence/method) from HTML/bundles — never called, no payloads, no GraphQL introspection.",
+  robotsLabel: "robots.txt",
+  robotsPresent: (sitemaps, disallow, allow) =>
+    `present · ${sitemaps} sitemap${sitemaps === 1 ? "" : "s"} announced · ${disallow} Disallow rules · ${allow} Allow rules`,
+  robotsAbsent: "not found",
+  manifestLabel: "PWA manifest",
+  manifestPresent: (name, icons) => `present · ${name} · ${icons} icon${icons === 1 ? "" : "s"}`,
+  manifestAbsent: "not found",
+  serviceWorkerLabel: "Service worker",
+  serviceWorkerPresent: "referenced by the page and readable",
+  serviceWorkerAbsent: "not referenced by the page",
+  faviconHashLabel: "Favicon hash",
+  sourceMapsLabel: "Public source maps",
+  sourceMapsValue: (n) => `${n} bundle-referenced source map${n === 1 ? "" : "s"} read`,
+  apiRefsLabel: "API references",
+  apiRefsNone: "no API/GraphQL/WebSocket reference found in the page/bundles",
+  apiRefsNote: "Recorded from the site's own references; CELAH never calls these endpoints.",
+  interestingBadge: "interesting",
   scanFull: "Full scan",
   scanFullAria: (name) => `Full scan of subdomain ${name}`,
 

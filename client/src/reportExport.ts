@@ -99,8 +99,17 @@ export interface ExportResult {
     entries: {
       name: string; checked: boolean; status: number | null; title: string | null;
       server: string | null; cdnWaf: string[]; stack: string[]; note: string | null;
+      interesting?: boolean; interestReasons?: string[];
     }[];
     error: string | null;
+  } | null;
+  publicSurface?: {
+    robots: { present: boolean; url: string | null; sitemaps: string[]; disallowCount: number; allowCount: number; crawlDelay: string | null } | null;
+    manifest: { present: boolean; url: string | null; name: string | null; shortName: string | null; display: string | null; iconCount: number; themeColor: string | null } | null;
+    serviceWorker: { present: boolean; url: string | null } | null;
+    faviconHash: { algorithm: "sha256"; hash: string; bytes: number; contentType: string } | null;
+    sourceMaps: { count: number; examples: string[] };
+    apiReferences: { kind: string; method: string | null; url: string; source: string }[];
   } | null;
   thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
   securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
@@ -202,6 +211,14 @@ const EXPORT_STRINGS = {
     renderLabel: "Render headless",
     renderLine: (requests: number, blocked: number, assets: number) =>
       `Halaman dirender Chromium headless dengan user agent jujur CELAH: ${requests} request diintersep anti-SSRF, ${blocked} diblokir, ${assets} aset runtime terbaca dari DOM hasil render.`,
+    publicSurfaceHeading: "Permukaan API & file publik",
+    robotsPresent: (sitemaps: number, disallow: number, allow: number) =>
+      `hadir · ${sitemaps} sitemap diumumkan · ${disallow} Disallow · ${allow} Allow`,
+    manifestPresent: (name: string, icons: number) => `hadir · ${name} · ${icons} ikon`,
+    serviceWorkerPresent: "dirujuk halaman dan terbaca",
+    apiRefsNone: "tidak ada referensi API/GraphQL/WebSocket yang dirujuk halaman/bundle",
+    apiRefsNote: "Referensi API dicatat dari situs sendiri; endpoint tidak dipanggil CELAH.",
+    interesting: "menarik",
     subdomainsHeading: "Permukaan subdomain (CT log crt.sh)",
     ctUnreadable: (error: string) => `CT log belum terbaca: ${error}`,
     subdomainsNone: (domain: string) => `Tidak ada subdomain ${domain} tercatat di CT log crt.sh.`,
@@ -287,6 +304,14 @@ const EXPORT_STRINGS = {
     renderLabel: "Headless render",
     renderLine: (requests: number, blocked: number, assets: number) =>
       `The page was rendered by headless Chromium with CELAH's honest user agent: ${requests} requests intercepted anti-SSRF, ${blocked} blocked, ${assets} runtime assets read from the rendered DOM.`,
+    publicSurfaceHeading: "API & public file surface",
+    robotsPresent: (sitemaps: number, disallow: number, allow: number) =>
+      `present · ${sitemaps} sitemaps announced · ${disallow} Disallow · ${allow} Allow`,
+    manifestPresent: (name: string, icons: number) => `present · ${name} · ${icons} icons`,
+    serviceWorkerPresent: "referenced by the page and readable",
+    apiRefsNone: "no API/GraphQL/WebSocket reference in the page/bundles",
+    apiRefsNote: "API references recorded from the site itself; CELAH never calls these endpoints.",
+    interesting: "interesting",
     subdomainsHeading: "Subdomain surface (crt.sh CT log)",
     ctUnreadable: (error: string) => `CT log not read yet: ${error}`,
     subdomainsNone: (domain: string) => `No ${domain} subdomain is recorded in the crt.sh CT log.`,
@@ -607,6 +632,28 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
       result.bundleAnalysis.sourceMapsChecked,
     ));
   }
+  if (result.publicSurface) {
+    const ps = result.publicSurface;
+    push(x.publicSurfaceHeading, 14, { bold: true, gapBefore: 20 });
+    kv("robots.txt", ps.robots?.present
+      ? x.robotsPresent(ps.robots.sitemaps.length, ps.robots.disallowCount, ps.robots.allowCount)
+      : x.absent);
+    kv("Manifest PWA", ps.manifest?.present
+      ? x.manifestPresent(ps.manifest.name ?? ps.manifest.shortName ?? "—", ps.manifest.iconCount)
+      : x.absent);
+    kv("Service worker", ps.serviceWorker?.present
+      ? `${x.serviceWorkerPresent}: ${ps.serviceWorker.url ?? ""}` : x.absent);
+    if (ps.faviconHash) kv("Hash favicon", `sha256:${ps.faviconHash.hash} · ${ps.faviconHash.bytes} B`);
+    kv("Source map", `${ps.sourceMaps.count}${ps.sourceMaps.examples.length ? ` · ${ps.sourceMaps.examples.join(", ")}` : ""}`);
+    if (ps.apiReferences.length === 0) {
+      kv("API", x.apiRefsNone);
+    } else {
+      for (const ref of ps.apiReferences) {
+        kv(`API ${ref.kind.toUpperCase()}${ref.method ? ` ${ref.method}` : ""}`, `${ref.url} · ${ref.source}`);
+      }
+      push(x.apiRefsNote, 9.5, { color: DIM });
+    }
+  }
   if (result.subdomains) {
     const subs = result.subdomains;
     push(x.subdomainsHeading, 14, { bold: true, gapBefore: 20 });
@@ -620,10 +667,11 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
         const status = entry.checked
           ? entry.status === null ? x.notConnected : `HTTP ${entry.status}`
           : x.ctRecordedUnchecked;
-        push(`${entry.name} — ${status}${entry.title ? ` · ${entry.title}` : ""}`, 10.5, { bold: true, gapBefore: 8 });
+        push(`${entry.name} — ${status}${entry.interesting ? ` · ${x.interesting}` : ""}${entry.title ? ` · ${entry.title}` : ""}`, 10.5, { bold: true, gapBefore: 8 });
         const detail = [
           entry.stack.length ? entry.stack.join(" · ") : null,
           [entry.server, ...entry.cdnWaf].filter(Boolean).join(" · ") || null,
+          entry.interestReasons?.join(" · "),
           entry.note,
         ].filter(Boolean).join(" — ");
         if (detail) push(detail, 9.5, { color: DIM, indent: 14 });

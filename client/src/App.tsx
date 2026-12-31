@@ -2213,6 +2213,7 @@ function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdoma
         </section>
       )}
       <StackInventoryPanel result={result} />
+      <PublicSurfaceSection result={result} />
       <SurfaceSection result={result} />
       <SubdomainSection result={result} onScanSubdomain={onScanSubdomain} />
       {result.notes.map((note) => (
@@ -2766,6 +2767,74 @@ function SurfaceSection({ result }: { result: ScanResult }) {
   );
 }
 
+// Permukaan API & file publik: robots/manifest/service worker/favicon
+// hash/source map + referensi API yang dirujuk situs sendiri. Endpoint
+// tidak pernah dipanggil dari panel ini.
+function PublicSurfaceSection({ result }: { result: ScanResult }) {
+  const { t } = useLang();
+  const surface = result.publicSurface;
+  if (!surface) return null;
+  return (
+    <>
+      <SectionHeading>{t.publicSurfaceHeading}</SectionHeading>
+      <p className="pt-1 text-[13px] leading-relaxed text-[var(--dim)]">{t.publicSurfaceIntro}</p>
+      <div className="pb-2">
+        <DetailItem label={t.robotsLabel}>
+          {surface.robots?.present
+            ? t.robotsPresent(surface.robots.sitemaps.length, surface.robots.disallowCount, surface.robots.allowCount)
+            : t.robotsAbsent}
+          {surface.robots?.crawlDelay && (
+            <span className="block pt-0.5 text-xs text-[var(--dim)]">Crawl-delay: {surface.robots.crawlDelay}</span>
+          )}
+        </DetailItem>
+        <DetailItem label={t.manifestLabel}>
+          {surface.manifest?.present
+            ? t.manifestPresent(surface.manifest.name ?? surface.manifest.shortName ?? "—", surface.manifest.iconCount)
+            : t.manifestAbsent}
+          {surface.manifest?.present && surface.manifest.display && (
+            <span className="block pt-0.5 text-xs text-[var(--dim)]">display: {surface.manifest.display}</span>
+          )}
+        </DetailItem>
+        <DetailItem label={t.serviceWorkerLabel}>
+          {surface.serviceWorker?.present ? (
+            <>
+              {t.serviceWorkerPresent}
+              <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{surface.serviceWorker.url}</span>
+            </>
+          ) : t.serviceWorkerAbsent}
+        </DetailItem>
+        {surface.faviconHash && (
+          <DetailItem label={t.faviconHashLabel}>
+            <span className="evidence-text font-mono text-xs">
+              sha256:{surface.faviconHash.hash.slice(0, 32)}… · {surface.faviconHash.bytes} B · {surface.faviconHash.contentType}
+            </span>
+          </DetailItem>
+        )}
+        <DetailItem label={t.sourceMapsLabel}>
+          {t.sourceMapsValue(surface.sourceMaps.count)}
+          {surface.sourceMaps.examples.map((ex) => (
+            <span key={ex} className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{ex}</span>
+          ))}
+        </DetailItem>
+        <DetailItem label={t.apiRefsLabel}>
+          {surface.apiReferences.length === 0 ? t.apiRefsNone : (
+            <span className="flex flex-col gap-1.5">
+              {surface.apiReferences.map((ref) => (
+                <span key={`${ref.kind}-${ref.method ?? ""}-${ref.url}`} className="evidence-text font-mono text-xs">
+                  <span className="font-semibold">{ref.kind.toUpperCase()}{ref.method ? ` ${ref.method}` : ""}</span>
+                  {" "}{ref.url}
+                  <span className="text-[var(--dim)]"> · {ref.source}</span>
+                </span>
+              ))}
+              <span className="text-xs text-[var(--dim)]">{t.apiRefsNote}</span>
+            </span>
+          )}
+        </DetailItem>
+      </div>
+    </>
+  );
+}
+
 // Permukaan subdomain dari CT log: nama hanya dari sertifikat publik
 // yang pernah terbit (crt.sh), pemeriksaan ringan maks 20 teratas.
 // CVE subdomain tidak diklaim di sini; scan penuh per subdomain yang
@@ -2818,6 +2887,11 @@ function SubdomainSection({
                   className="flex flex-wrap items-baseline gap-x-4 gap-y-1.5 border-t border-[var(--border)] py-3.5"
                 >
                   <span className="evidence-text min-w-0 font-mono text-sm font-semibold">{entry.name}</span>
+                  {entry.interesting && (
+                    <span className="rounded-full px-3 py-1 text-[11px] font-semibold text-[var(--warning)]" style={{ background: "var(--warning-bg)" }}>
+                      {t.interestingBadge}
+                    </span>
+                  )}
                   {entry.checked ? (
                     entry.status === null ? (
                       <span
@@ -2864,6 +2938,9 @@ function SubdomainSection({
                       <span className="evidence-text block pt-0.5 font-mono text-xs">
                         {[entry.server, ...entry.cdnWaf].filter(Boolean).join(" · ")}
                       </span>
+                    )}
+                    {entry.interestReasons && entry.interestReasons.length > 0 && (
+                      <span className="block pt-0.5 text-xs">{entry.interestReasons.join(" · ")}</span>
                     )}
                     {entry.note && <span className="block pt-0.5 text-xs">{entry.note}</span>}
                   </span>
