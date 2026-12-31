@@ -574,3 +574,62 @@ describe("guard render headless", () => {
     expect(partial.render?.runtimeAssets).toBe(2);
   });
 });
+
+import {
+  buildStackInventory, inventoryConfidenceText, inventoryStatusText,
+} from "../client/src/stackInventory";
+
+describe("inventaris stack (builder murni)", () => {
+  const source = {
+    components: [
+      { name: "Cloudflare", kind: "server", version: null, versionConfidence: "tidak diketahui", evidence: "header cf-ray", note: null, checkedCve: false },
+      { name: "nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang", evidence: "header Server: nginx/1.24.0", note: null, checkedCve: true },
+      { name: "WordPress", kind: "cms", version: "6.5.2", versionConfidence: "kuat", evidence: "meta generator", note: null, checkedCve: true },
+      { name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "kuat", evidence: "berkas jquery-1.12.4.min.js", note: null, checkedCve: true },
+      { name: "React", kind: "framework", version: null, versionConfidence: "tidak diketahui", evidence: "root React di DOM", note: null, checkedCve: false },
+    ],
+    findings: [
+      { component: "jQuery", confidence: "terkonfirmasi" as const, kev: true },
+      { component: "jQuery", confidence: "terkonfirmasi" as const, kev: false },
+      { component: "nginx", confidence: "kemungkinan" as const, kev: false },
+    ],
+    cdnWaf: [{ name: "Cloudflare", evidence: "header cf-ray" }],
+  };
+
+  test("lapisan urut edge→server→framework→cms→library, edge tidak dobel", () => {
+    const inv = buildStackInventory(source);
+    expect(inv.layers.map((l) => l.key)).toEqual(["edge", "server", "framework", "cms", "library"]);
+    expect(inv.total).toBe(5);
+    expect(inv.versioned).toBe(3);
+    expect(inv.unverified).toBe(2);
+    expect(inv.clean).toBe(1);
+    const server = inv.layers.find((l) => l.key === "server");
+    expect(server?.rows.map((r) => r.name)).toEqual(["nginx"]);
+  });
+
+  test("status per baris dari temuan: bahaya/kemungkinan/aman/belum", () => {
+    const inv = buildStackInventory(source);
+    const rows = new Map(inv.layers.flatMap((l) => l.rows).map((r) => [r.name, r]));
+    expect(rows.get("jQuery")?.status).toBe("bahaya");
+    expect(rows.get("jQuery")?.confirmedCount).toBe(2);
+    expect(rows.get("jQuery")?.kevCount).toBe(1);
+    expect(rows.get("nginx")?.status).toBe("kemungkinan");
+    expect(rows.get("WordPress")?.status).toBe("aman");
+    expect(rows.get("React")?.status).toBe("belum");
+    expect(rows.get("Cloudflare")?.status).toBe("belum");
+    expect(inventoryStatusText(rows.get("jQuery")!)).toContain("2 CVE terkonfirmasi");
+    expect(inventoryStatusText(rows.get("WordPress")!)).toContain("bersih");
+    expect(inventoryConfidenceText(rows.get("React")!)).toBe("versi tidak terekspos");
+  });
+
+  test("label EN dan hasil kosong jujur", () => {
+    const inv = buildStackInventory(source, "en");
+    expect(inv.layers.find((l) => l.key === "library")?.label).toBe("JS library");
+    const jquery = inv.layers.flatMap((l) => l.rows).find((r) => r.name === "jQuery")!;
+    expect(inventoryStatusText(jquery, "en")).toContain("2 confirmed CVEs");
+    expect(inventoryConfidenceText(jquery, "en")).toBe("strong version evidence");
+    const empty = buildStackInventory({ components: [], findings: [], cdnWaf: [] });
+    expect(empty.total).toBe(0);
+    expect(empty.layers).toEqual([]);
+  });
+});
