@@ -104,6 +104,13 @@ CREATE TABLE IF NOT EXISTS verified_domains (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS verified_domains_owner_domain_unique ON verified_domains (owner_token_hash, domain);
 CREATE INDEX IF NOT EXISTS verified_domains_domain_idx ON verified_domains (domain);
+CREATE TABLE IF NOT EXISTS ct_cache (
+  domain TEXT PRIMARY KEY,
+  names_json TEXT NOT NULL,
+  total_found INTEGER NOT NULL,
+  fetched_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ct_cache_fetched_at_idx ON ct_cache (fetched_at);
 `);
 
 const db = drizzle(sqlite, { schema });
@@ -121,11 +128,20 @@ function cleanupExpiredReports(): number {
 function cleanupExpiredChallenges(): void {
   sqlite.query("DELETE FROM owner_challenges WHERE expires_at < ?").run(Date.now());
 }
+// Cache CT log crt.sh hanya segar 24 jam; baris kedaluwarsa dibuang
+// fisik agar nama subdomain lama tidak menumpuk di SQLite.
+function cleanupExpiredCtCache(): void {
+  sqlite
+    .query("DELETE FROM ct_cache WHERE fetched_at < ?")
+    .run(Date.now() - 24 * 60 * 60 * 1000);
+}
 cleanupExpiredReports();
 cleanupExpiredChallenges();
+cleanupExpiredCtCache();
 setInterval(() => {
   cleanupExpiredReports();
   cleanupExpiredChallenges();
+  cleanupExpiredCtCache();
 }, 10 * 60 * 1000).unref?.();
 const actions = createActions({ db, resolveDns, tlsProbe });
 
@@ -366,7 +382,8 @@ async function dispatch(
   }
 }
 
-// Scan penuh satu endpoint untuk API publik: tiga tahap dijalankan server.
+// Scan penuh satu endpoint untuk API publik: empat tahap dijalankan
+// server. Tahap 4 (CT log) kegagalannya tidak menggagalkan laporan.
 async function fullScan(target: string, ip: string): Promise<ActionReply> {
   const start = await dispatch("scanStart", { target }, ip);
   if (start.status !== 200) return start;
@@ -383,9 +400,17 @@ async function fullScan(target: string, ip: string): Promise<ActionReply> {
   const finish = await dispatch("scanFinish", { scanId, ownerToken }, ip);
   const finishResult = (finish.body as { result: Record<string, unknown> }).result;
   if (!finishResult.ok) return { status: 422, body: { ok: false, error: finishResult.error } };
+  let result = finishResult.result;
+  try {
+    const subs = await dispatch("scanSubdomains", { scanId, ownerToken }, ip);
+    const subsResult = (subs.body as { result?: Record<string, unknown> }).result;
+    if (subs.status === 200 && subsResult?.ok && subsResult.result) {
+      result = subsResult.result;
+    }
+  } catch { /* laporan utama tetap dikembalikan apa adanya */ }
   return {
     status: 200,
-    body: { ok: true, result: finishResult.result, shareToken: finishResult.shareToken },
+    body: { ok: true, result, shareToken: finishResult.shareToken },
   };
 }
 
