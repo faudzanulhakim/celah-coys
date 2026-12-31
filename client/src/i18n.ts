@@ -305,17 +305,19 @@ const id = {
     "Versi berasal dari bukti sedang (nama file/path/header/banner), belum dikuatkan berkas nyata atau bisa tertambal backport — perlakukan sebagai kemungkinan, bukan vonis.",
   referencesLabel: "Referensi advisory",
 
-  stackHeading: "Stack terekspos",
-  sortAria: "Urutkan stack",
-  sortModes: { risiko: "risiko", nama: "nama", lapisan: "lapisan" },
+  stackHeading: "Inventaris stack",
   stackEmpty:
     "Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.",
-  colComponent: "Komponen",
-  colLayer: "Lapisan",
-  colVersion: "Versi",
-  colConfidence: "Keyakinan",
-  colStatus: "Status CVE",
-  evidenceWord: (confidence: string) => `bukti ${confidence}`,
+  inventoryAside: (total: number, versioned: number) =>
+    `${total} komponen · ${versioned} berversi terbukti`,
+  inventoryUnverified: (n: number) => ` · ${n} belum terverifikasi`,
+  inventoryIntro:
+    "Semua software yang terbaca dari permukaan publik, dikelompokkan per lapisan. Versi hanya ditulis bila buktinya terbaca; yang tidak terekspos dinyatakan apa adanya, bukan dikarang. Software di belakang login atau yang tidak dimuat halaman tidak terbaca dari luar.",
+  inventoryLayerAria: (label: string) => `Lapisan ${label}`,
+  versionNotExposed: "versi tidak terekspos",
+  summaryInventoryLine: (total: number, versioned: number, unverified: number) =>
+    `Inventaris stack: ${total} komponen, ${versioned} berversi terbukti, ${unverified} belum terverifikasi.`,
+  versionedCount: (n: number) => `${n} berversi`,
 
   surfaceHeading: "Permukaan publik",
   secHeadersAside: (present: number, total: number) =>
@@ -839,17 +841,19 @@ const en: Strings = {
     "The version comes from medium evidence (file name/path/header/banner), not yet corroborated by a real file, or it may be backport-patched — treat it as likely, not a verdict.",
   referencesLabel: "Advisory references",
 
-  stackHeading: "Exposed stack",
-  sortAria: "Sort stack",
-  sortModes: { risiko: "risk", nama: "name", lapisan: "layer" },
+  stackHeading: "Stack inventory",
   stackEmpty:
     "No technology could be identified from this page's public surface.",
-  colComponent: "Component",
-  colLayer: "Layer",
-  colVersion: "Version",
-  colConfidence: "Confidence",
-  colStatus: "CVE status",
-  evidenceWord: (confidence) => `${confidence} evidence`,
+  inventoryAside: (total, versioned) =>
+    `${total} component${total === 1 ? "" : "s"} · ${versioned} with proven version${versioned === 1 ? "" : "s"}`,
+  inventoryUnverified: (n) => ` · ${n} unverified`,
+  inventoryIntro:
+    "All software readable from the public surface, grouped by layer. A version is only written when its evidence is readable; what is not exposed is stated as such, never invented. Software behind a login or not loaded by the page cannot be read from outside.",
+  inventoryLayerAria: (label) => `${label} layer`,
+  versionNotExposed: "version not exposed",
+  summaryInventoryLine: (total, versioned, unverified) =>
+    `Stack inventory: ${total} component${total === 1 ? "" : "s"}, ${versioned} with proven version${versioned === 1 ? "" : "s"}, ${unverified} unverified.`,
+  versionedCount: (n) => `${n} versioned`,
 
   surfaceHeading: "Public surface",
   secHeadersAside: (present, total) => `Security headers ${present}/${total}`,

@@ -3,6 +3,9 @@
    iframe Muse, jadi PDF dibangun langsung sebagai berkas PDF. */
 
 import { localeFor, type Lang } from "./lang";
+import {
+  buildStackInventory, inventoryConfidenceText, inventoryStatusText,
+} from "./stackInventory";
 
 export interface ExportFinding {
   component: string;
@@ -161,10 +164,11 @@ const EXPORT_STRINGS = {
     fixText: (c: string, v: string | null) =>
       v ? `update ${c} ke ${v} atau lebih baru, lalu scan ulang` : `update ${c} ke versi terbaru yang tersedia, lalu scan ulang`,
     reference: "Referensi",
-    stack: "Stack terekspos",
+    stack: "Inventaris stack",
     stackEmpty: "Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.",
-    status: { bahaya: "Bahaya", kemungkinan: "Kemungkinan", aman: "Tidak terdampak", belum: "Belum terverifikasi" },
-    evidenceWord: (c: string) => `bukti ${c}`,
+    inventoryIntro: (total: number, versioned: number, unverified: number) =>
+      `${total} komponen terdeteksi · ${versioned} berversi terbukti · ${unverified} belum terverifikasi. Versi hanya ditulis bila buktinya terbaca; software yang tidak terekspos ke publik tidak terbaca dari luar.`,
+    versionNotExposed: "(versi tidak terekspos)",
     surface: "Permukaan publik",
     tls: "Sertifikat TLS",
     tlsNone: "tidak ada — halaman dilayani lewat HTTP",
@@ -245,10 +249,11 @@ const EXPORT_STRINGS = {
     fixText: (c: string, v: string | null) =>
       v ? `update ${c} to ${v} or newer, then rescan` : `update ${c} to the newest available version, then rescan`,
     reference: "Reference",
-    stack: "Exposed stack",
+    stack: "Stack inventory",
     stackEmpty: "No technology could be identified from this page's public surface.",
-    status: { bahaya: "Danger", kemungkinan: "Likely affected", aman: "Not affected", belum: "Unverified" },
-    evidenceWord: (c: string) => `${c} evidence`,
+    inventoryIntro: (total: number, versioned: number, unverified: number) =>
+      `${total} component${total === 1 ? "" : "s"} detected · ${versioned} with proven version${versioned === 1 ? "" : "s"} · ${unverified} unverified. A version is only written when its evidence is readable; software not exposed to the public cannot be read from outside.`,
+    versionNotExposed: "(version not exposed)",
     surface: "Public surface",
     tls: "TLS certificate",
     tlsNone: "none — the page is served over HTTP",
@@ -482,7 +487,7 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   kv(x.server, result.serverHeader ?? x.notAnnounced);
   kv(x.assets, result.assetCount ? x.assetsCount(result.assetCount) : x.notRecorded);
   kv(x.assetEvidence, result.assetChecksCount ? x.filesCount(result.assetChecksCount) : x.none);
-  kv(x.components, x.componentsCount(result.components.length));
+  kv(x.components, x.componentsCount(buildStackInventory(result, lang).total));
   if (shareUrl) kv(x.reportLink, shareUrl);
 
   push(x.findings(result.findings.length), 14, { bold: true, gapBefore: 20 });
@@ -511,26 +516,24 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     for (const r of f.references) detail(x.reference, `${r.type.toLowerCase()} · ${r.url}`);
   });
 
+  const inventory = buildStackInventory(result, lang);
   push(x.stack, 14, { bold: true, gapBefore: 20 });
-  if (result.components.length === 0) {
+  if (inventory.total === 0) {
     push(x.stackEmpty, 10.5, { color: DIM });
-  }
-  for (const c of result.components) {
-    const mine = result.findings.filter((f) => f.component === c.name);
-    const status = mine.some((f) => f.confidence === "terkonfirmasi")
-      ? x.status.bahaya
-      : mine.length > 0
-        ? x.status.kemungkinan
-        : c.checkedCve
-          ? x.status.aman
-          : x.status.belum;
-    push(
-      `${c.name}${c.version ? ` ${c.version}` : ""} — ${status} (${x.evidenceWord(c.versionConfidence)})`,
-      10.5, { bold: true, gapBefore: 8 },
-    );
-    push(c.evidence, 9.5, { color: DIM, indent: 14 });
-    if (c.note) push(c.note, 9.5, { color: DIM, indent: 14 });
-    if (c.eol) push(c.eol, 9.5, { color: VERDICT_RGB.kemungkinan, indent: 14 });
+  } else {
+    push(x.inventoryIntro(inventory.total, inventory.versioned, inventory.unverified), 9.5, { color: DIM });
+    for (const layer of inventory.layers) {
+      push(`${layer.label} (${layer.rows.length})`, 12, { bold: true, gapBefore: 14 });
+      for (const row of layer.rows) {
+        push(
+          `${row.name} ${row.version ?? x.versionNotExposed} — ${inventoryStatusText(row, lang)}${row.version ? ` (${inventoryConfidenceText(row, lang)})` : ""}`,
+          10.5, { bold: true, gapBefore: 8 },
+        );
+        push(row.evidence, 9.5, { color: DIM, indent: 14 });
+        if (row.note) push(row.note, 9.5, { color: DIM, indent: 14 });
+        if (row.eol) push(row.eol, 9.5, { color: VERDICT_RGB.kemungkinan, indent: 14 });
+      }
+    }
   }
 
   push(x.surface, 14, { bold: true, gapBefore: 20 });

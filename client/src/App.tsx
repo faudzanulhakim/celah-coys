@@ -3,6 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Actions, type ApiResponse } from "./api";
 import { badgeMarkdown, badgeStatusText, badgeSvg, buildReportPdf } from "./reportExport";
 import { localeFor, useLang, type Lang, type Strings } from "./i18n";
+import {
+  buildStackInventory, inventoryConfidenceText, inventoryStatusText, type InventoryRow,
+} from "./stackInventory";
 
 
 type ScanResult = NonNullable<ApiResponse<Actions, "scanFinish">["result"]>;
@@ -84,9 +87,6 @@ function saveOwnerSecret(token: string | null) {
 const CELAH_USER_AGENT = "CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)";
 
 const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
-const KIND_RANK: Record<Component["kind"], number> = {
-  framework: 0, cms: 1, plugin: 2, theme: 3, library: 4, build: 5, runtime: 6, server: 7, script: 8,
-};
 const HEADER_LABEL: Record<string, string> = {
   "strict-transport-security": "HSTS",
   "content-security-policy": "Content-Security-Policy",
@@ -167,7 +167,6 @@ function componentStatus(c: Component, findings: Finding[]): ComponentStatus {
 const STATUS_SHAPE: Record<ComponentStatus, string> = {
   bahaya: "▲", kemungkinan: "◆", belum: "○", aman: "✓",
 };
-const STATUS_RANK: Record<ComponentStatus, number> = { bahaya: 0, kemungkinan: 1, belum: 2, aman: 3 };
 const STATUS_COLOR: Record<ComponentStatus, string> = {
   bahaya: "var(--danger)", kemungkinan: "var(--warning)", belum: "var(--dim)", aman: "var(--safe)",
 };
@@ -930,6 +929,19 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
         (f) =>
           `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.aliases && f.aliases.length > 0 ? ` (${f.aliases.join(", ")})` : ""}${f.sources && f.sources.length > 0 ? ` · ${f.sources.join("/")}` : ""}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
       ),
+      ...(() => {
+        const inventory = buildStackInventory(result, lang);
+        if (inventory.total === 0) return [];
+        return [
+          t.summaryInventoryLine(inventory.total, inventory.versioned, inventory.unverified),
+          ...inventory.layers.map(
+            (layer) =>
+              `- ${layer.label}: ${layer.rows
+                .map((r) => `${r.name} ${r.version ?? `(${t.versionNotExposed})`} [${inventoryStatusText(r, lang)}]`)
+                .join(" · ")}`,
+          ),
+        ];
+      })(),
       ...(result.render?.rendered
         ? [t.summaryRenderLine(result.render.runtimeAssets)]
         : result.bundleAnalysis && result.bundleAnalysis.bundlesChecked > 0
@@ -1005,9 +1017,10 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       ? [[t.ownerMetaLabel, t.ownerMetaValue(t.ownerMethod[result.ownerVerified.method], formatDate(result.ownerVerified.expiresAt, lang))] as [string, string]]
       : []),
     [t.metaComponents, (() => {
+      const inventory = buildStackInventory(result, lang);
       const fw = result.components.filter((c) => c.kind === "framework").length;
       const lib = result.components.filter((c) => c.kind === "library").length;
-      const parts = [t.componentsCount(result.components.length)];
+      const parts = [t.componentsCount(inventory.total), t.versionedCount(inventory.versioned)];
       if (fw) parts.push(t.frameworksCount(fw));
       if (lib) parts.push(t.librariesCount(lib));
       return parts.join(" · ");
@@ -2199,7 +2212,7 @@ function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdoma
           </div>
         </section>
       )}
-      <StackTable result={result} />
+      <StackInventoryPanel result={result} />
       <SurfaceSection result={result} />
       <SubdomainSection result={result} onScanSubdomain={onScanSubdomain} />
       {result.notes.map((note) => (
@@ -2349,93 +2362,94 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
   );
 }
 
-type SortMode = "risiko" | "nama" | "lapisan";
-function StackTable({ result }: { result: ScanResult }) {
-  const { t } = useLang();
-  const [sort, setSort] = useState<SortMode>("risiko");
-  const rows = useMemo(() => {
-    const list = result.components.map((c) => ({ c, status: componentStatus(c, result.findings) }));
-    if (sort === "nama") list.sort((a, b) => a.c.name.localeCompare(b.c.name));
-    else if (sort === "lapisan") list.sort((a, b) => KIND_RANK[a.c.kind] - KIND_RANK[b.c.kind] || a.c.name.localeCompare(b.c.name));
-    else list.sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.c.name.localeCompare(b.c.name));
-    return list;
-  }, [result, sort]);
-
+/* Inventaris stack: jawaban sekali lihat untuk "domain ini pakai apa
+   saja" — semua software terdeteksi per lapisan, versi dan buktinya.
+   Data dari hasil scan yang sama; lapisan kosong tidak ditampilkan. */
+function StackInventoryPanel({ result }: { result: ScanResult }) {
+  const { lang, t } = useLang();
+  const inventory = useMemo(() => buildStackInventory(result, lang), [result, lang]);
   return (
     <>
       <SectionHeading
         aside={
-          <div className="flex rounded-full bg-[var(--surface-2)] p-1" role="group" aria-label={t.sortAria}>
-            {(["risiko", "nama", "lapisan"] as SortMode[]).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setSort(mode)}
-                aria-pressed={sort === mode}
-                className={`rounded-full px-4 py-1.5 text-[13px] font-semibold capitalize transition-all duration-300 ${
-                  sort === mode ? "bg-[var(--surface)] text-[var(--text)] shadow-[var(--shadow-soft)]" : "text-[var(--dim)] hover:text-[var(--text)]"
-                }`}
-              >
-                {t.sortModes[mode]}
-              </button>
-            ))}
-          </div>
+          inventory.total > 0 ? (
+            <span className="text-[13px] text-[var(--dim)]">
+              {t.inventoryAside(inventory.total, inventory.versioned)}
+              {inventory.unverified > 0 && (
+                <span className="font-semibold verdict-kemungkinan">
+                  {t.inventoryUnverified(inventory.unverified)}
+                </span>
+              )}
+            </span>
+          ) : undefined
         }
       >
         {t.stackHeading}
       </SectionHeading>
-      {rows.length === 0 ? (
+      {inventory.total === 0 ? (
         <p className="py-4 text-[var(--dim)]">
           {t.stackEmpty}
         </p>
       ) : (
-        <table className="w-full table-fixed border-collapse text-left sm:table-auto">
-          <colgroup>
-            <col className="w-[50%] sm:w-auto" />
-            <col className="hidden sm:table-column" />
-            <col className="w-[20%] sm:w-auto" />
-            <col className="hidden md:table-column" />
-            <col className="w-[30%] sm:w-auto" />
-          </colgroup>
-          <thead>
-            <tr className="border-b border-[var(--border)] text-[12px] text-[var(--dim)]">
-              <th scope="col" className="py-3.5 pr-3 font-medium">{t.colComponent}</th>
-              <th scope="col" className="hidden py-3.5 pr-3 font-medium sm:table-cell">{t.colLayer}</th>
-              <th scope="col" className="py-3.5 pr-3 font-medium">{t.colVersion}</th>
-              <th scope="col" className="hidden py-3.5 pr-3 font-medium md:table-cell">{t.colConfidence}</th>
-              <th scope="col" className="py-3.5 font-medium">{t.colStatus}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ c, status }) => (
-              <tr key={`${c.kind}-${c.name}`} className="border-b border-[var(--border)] align-top transition-colors hover:bg-[var(--inset)]">
-                <td className="py-3.5 pr-3">
-                  <span className="font-semibold">{c.name}</span>
-                  <span className="evidence-text block pt-0.5 font-mono text-xs leading-relaxed text-[var(--dim)]">{c.evidence}</span>
-                  {c.note && <span className="block pt-0.5 text-xs leading-relaxed text-[var(--dim)]">{c.note}</span>}
-                  {c.eol && <span className="block pt-0.5 text-xs font-medium leading-relaxed verdict-kemungkinan">{c.eol}</span>}
-                  <span className="block pt-0.5 text-xs text-[var(--dim)] sm:hidden">
-                    {t.kind[c.kind]} · {t.evidenceWord(c.versionConfidence)}
-                  </span>
-                </td>
-                <td className="hidden py-3.5 pr-3 text-sm text-[var(--dim)] sm:table-cell">{t.kind[c.kind]}</td>
-                <td className="py-3.5 pr-3 font-mono text-sm font-semibold">{c.version ?? "—"}</td>
-                <td className="hidden py-3.5 pr-3 text-sm capitalize text-[var(--dim)] md:table-cell">{c.versionConfidence}</td>
-                <td className="py-3.5">
-                  <span
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold verdict-${status}`}
-                    style={{ background: STATUS_BG[status] }}
-                  >
-                    <span aria-hidden>{STATUS_SHAPE[status]}</span>
-                    {t.statusWord[status]}
-                  </span>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <>
+          <p className="pt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+            {t.inventoryIntro}
+          </p>
+          {inventory.layers.map((layer) => (
+            <section key={layer.key} aria-label={t.inventoryLayerAria(layer.label)} className="pt-7">
+              <h3 className="flex items-baseline gap-2.5 text-[13px] font-bold">
+                {layer.label}
+                <span className="font-medium text-[var(--dim)]">{layer.rows.length}</span>
+              </h3>
+              <ul>
+                {layer.rows.map((row) => (
+                  <InventoryRowItem key={`${layer.key}-${row.name}`} row={row} />
+                ))}
+              </ul>
+            </section>
+          ))}
+        </>
       )}
     </>
+  );
+}
+
+function InventoryRowItem({ row }: { row: InventoryRow }) {
+  const { lang, t } = useLang();
+  return (
+    <li className="-mx-3 border-b border-[var(--border)] px-3 py-3.5 transition-colors duration-300 last:border-b-0 hover:bg-[var(--inset)] sm:-mx-4 sm:px-4">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1.5">
+        <span className="min-w-0 font-semibold">{row.name}</span>
+        {row.version ? (
+          <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 font-mono text-[12px] font-semibold">
+            {row.version}
+          </span>
+        ) : (
+          <span className="text-[12px] text-[var(--dim)]">{t.versionNotExposed}</span>
+        )}
+        <span
+          className={`ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold verdict-${row.status}`}
+          style={{ background: STATUS_BG[row.status] }}
+        >
+          <span aria-hidden>{STATUS_SHAPE[row.status]}</span>
+          {t.statusWord[row.status]}
+        </span>
+      </div>
+      <p className="evidence-text pt-1 font-mono text-xs leading-relaxed text-[var(--dim)]">{row.evidence}</p>
+      <p className="flex flex-wrap gap-x-2 pt-1 text-xs leading-relaxed text-[var(--dim)]">
+        {row.version && (
+          <>
+            <span>{inventoryConfidenceText(row, lang)}</span>
+            <span aria-hidden>·</span>
+          </>
+        )}
+        <span className={row.status === "bahaya" ? "font-semibold verdict-bahaya" : row.status === "kemungkinan" ? "font-semibold verdict-kemungkinan" : ""}>
+          {inventoryStatusText(row, lang)}
+        </span>
+      </p>
+      {row.eol && <p className="pt-0.5 text-xs font-medium leading-relaxed verdict-kemungkinan">{row.eol}</p>}
+      {row.note && <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">{row.note}</p>}
+    </li>
   );
 }
 
