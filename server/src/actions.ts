@@ -8,6 +8,7 @@ import * as schema from "./schema";
 import {
   CELAH_USER_AGENT,
   ScanError,
+  applyRenderProbe,
   checkOwnerProof,
   checkSubdomainSurface,
   fetchCtSubdomains,
@@ -23,9 +24,12 @@ import {
   stageFetchHomepage,
   stageMatchCves,
   validateWebhookUrl,
+  type DnsResolver,
   type Finding,
+  type NvdCache,
   type OwnerVerifiedInfo,
   type PartialScan,
+  type RenderProbe,
   type ScanResult,
   type SubdomainSurface,
   type TlsInfo,
@@ -37,6 +41,14 @@ export interface ServiceDeps {
   // address: IP publik hasil DoH untuk memin probe bila resolver lokal
   // hanya memberi placeholder proxy; divalidasi ulang di standalone/net.ts.
   tlsProbe: (hostname: string, address?: string | null) => Promise<TlsInfo | null>;
+  // Render headless opsional (standalone CELAH_RENDER=1). Bila tidak
+  // disuntikkan, scan memakai analisis bundle dan melabelinya apa adanya.
+  renderPage?: (
+    url: string,
+    resolve: DnsResolver,
+  ) => Promise<{ probe: RenderProbe; requests: number; blockedRequests: number }>;
+  // Cache respons NVD 24 jam (SQLite standalone).
+  nvdCache?: NvdCache;
 }
 type Deps = ServiceDeps;
 
@@ -71,6 +83,8 @@ const findingSchema = z.object({
   epssPercentile: z.number().nullable(),
   confidence: z.enum(["terkonfirmasi", "kemungkinan"]),
   evidence: z.string(),
+  sources: z.array(z.string()),
+  aliases: z.array(z.string()).optional(),
 });
 
 const ownerVerifiedSchema = z
@@ -181,6 +195,16 @@ const resultSchema = z.object({
       bundlesChecked: z.number(),
       inlineChecked: z.number(),
       sourceMapsChecked: z.number(),
+    })
+    .nullable(),
+  render: z
+    .object({
+      method: z.enum(["render-headless", "analisis-bundle"]),
+      rendered: z.boolean(),
+      requests: z.number(),
+      blockedRequests: z.number(),
+      runtimeAssets: z.number(),
+      note: z.string().nullable(),
     })
     .nullable(),
   subdomains: z
@@ -295,6 +319,7 @@ export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "tar
     cdnWaf: [],
     surfaceScore: null,
     bundleAnalysis: null,
+    render: null,
     subdomains: null,
     ...raw,
     tls: raw.tls ? { san: [], cipher: null, ...raw.tls } : null,
@@ -311,6 +336,8 @@ export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "tar
         references: partial.references ?? [],
         kevDateAdded: partial.kevDateAdded ?? null,
         epssPercentile: partial.epssPercentile ?? null,
+        sources: partial.sources ?? [],
+        aliases: partial.aliases ?? [],
       };
     }),
   };
@@ -471,7 +498,7 @@ async function performMonitorCheck(deps: Deps, row: MonitorRow, manual: boolean)
   const db = deps.db;
   const baseline = parseBaseline(row);
   const kev = await kevCached(deps);
-  const rematched = await rematchStoredStack(baseline.result, kev);
+  const rematched = await rematchStoredStack(baseline.result, kev, { nvdCache: deps.nvdCache });
   const incomplete =
     kev === null || rematched.notes.some((n) => n.includes("hasil bisa belum lengkap"));
   const knownIds = new Set(baseline.findingIds);
@@ -777,7 +804,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanAssets: defineAction({
-    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, analisis bundle JS dan source map publik (bukan render browser), readme plugin/theme/core WordPress, security.txt, halaman sitemap publik, dan satu cek CORS sopan.",
+    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, analisis bundle JS dan source map publik, render headless opsional (CELAH_RENDER=1) dengan intersep anti-SSRF, readme plugin/theme/core WordPress, security.txt, halaman sitemap publik, dan satu cek CORS sopan.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -791,6 +818,33 @@ export function createActions(deps: ServiceDeps) {
           throw new ScanError("Sesi scan tidak valid. Mulai scan baru.");
         }
         const updated = await stageCheckAssets(partial, deps.resolveDns);
+        // Render headless opsional sesudah analisis bundle: DOM hasil
+        // render menguatkan deteksi SPA. Target yang menolak halaman
+        // utama (laporan parsial) tidak di-render agar tidak membebani
+        // WAF-nya; kegagalan render jatuh ke analisis bundle apa adanya.
+        if (deps.renderPage && !updated.partialReport) {
+          try {
+            const outcome = await deps.renderPage(updated.finalUrl, deps.resolveDns);
+            updated.render = {
+              method: "render-headless",
+              rendered: true,
+              requests: outcome.requests,
+              blockedRequests: outcome.blockedRequests,
+              runtimeAssets: 0,
+              note: null,
+            };
+            applyRenderProbe(updated, outcome.probe);
+          } catch (e) {
+            updated.render = {
+              method: "analisis-bundle",
+              rendered: false,
+              requests: 0,
+              blockedRequests: 0,
+              runtimeAssets: 0,
+              note: `Render headless tidak berhasil (${e instanceof Error ? e.message : "kesalahan tak terduga"}); deteksi SPA memakai analisis bundle JS, bukan render.`,
+            };
+          }
+        }
         await db
           .update(schema.scans)
           .set({ stage: "cve", partialJson: JSON.stringify(updated) })
@@ -803,7 +857,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanFinish: defineAction({
-    description: "Tahap 3 scan CELAH: cocokkan komponen berversi ke CVE OSV dan advisory WPVulnerability (WordPress/PHP/nginx/Apache), perkaya KEV dan EPSS, simpan laporan.",
+    description: "Tahap 3 scan CELAH: cocokkan komponen berversi ke CVE OSV/GHSA, advisory WPVulnerability (WordPress/PHP/nginx/Apache), dan NVD via peta CPE terkurasi; dedupe lintas sumber; perkaya KEV dan EPSS; simpan laporan.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -822,7 +876,7 @@ export function createActions(deps: ServiceDeps) {
           throw new ScanError("Sesi scan tidak valid. Mulai scan baru.");
         }
         const kev = await kevCached(deps);
-        const result: ScanResult = await stageMatchCves(partial, kev);
+        const result: ScanResult = await stageMatchCves(partial, kev, { nvdCache: deps.nvdCache });
         await db
           .update(schema.scans)
           .set({

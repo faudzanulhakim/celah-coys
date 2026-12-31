@@ -89,3 +89,12 @@ export const ctCache = sqliteTable("ct_cache", {
   totalFound: integer("total_found").notNull(),
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// Cache respons NVD API 2.0 per CPE+versi (24 jam): NVD membatasi
+// 5 request/30 detik tanpa API key, jadi hasil yang sama tidak
+// diminta ulang tiap scan. Hanya respons sukses yang di-cache.
+export const nvdCache = sqliteTable("nvd_cache", {
+  cacheKey: text("cache_key").primaryKey(),
+  responseJson: text("response_json").notNull(),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+});

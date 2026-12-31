@@ -37,6 +37,12 @@ export interface Finding {
   epssPercentile: number | null;
   confidence: "terkonfirmasi" | "kemungkinan";
   evidence: string;
+  // Sumber advisory yang menyebut temuan ini (OSV, GHSA, WPVulnerability,
+  // NVD). Temuan yang sama dari beberapa sumber digabung, sumbernya
+  // digabungkan, tidak diduplikat.
+  sources: string[];
+  // Alias advisory eksplisit (mis. GHSA-xxxx dari OSV), bila ada.
+  aliases?: string[];
 }
 
 export interface SecurityHeader {
@@ -154,6 +160,36 @@ export interface BundleAnalysisInfo {
   sourceMapsChecked: number;
 }
 
+// Render headless sungguhan (standalone, opsional CELAH_RENDER=1):
+// Chromium sistem menjalankan JavaScript halaman utama dengan user
+// agent jujur yang sama, semua request diintersep dan divalidasi
+// anti-SSRF. Label "render-headless" hanya bila render benar-benar
+// terjadi; gagal/timeout jatuh ke analisis bundle apa adanya.
+export interface RenderProbe {
+  finalUrl: string;
+  title: string | null;
+  ngVersion: string | null;
+  reactVersion: string | null;
+  reactRoot: boolean;
+  vueVersion: string | null;
+  vueApp: boolean;
+  nextData: boolean;
+  nuxtApp: boolean;
+  svelteMarkers: boolean;
+  alpineVersion: string | null;
+  jqueryVersion: string | null;
+  angularGlobal: boolean;
+  assets: string[];
+}
+export interface RenderInfo {
+  method: "render-headless" | "analisis-bundle";
+  rendered: boolean;
+  requests: number;
+  blockedRequests: number;
+  runtimeAssets: number;
+  note: string | null;
+}
+
 // Permukaan subdomain dari Certificate Transparency log publik
 // (crt.sh): hanya nama yang pernah muncul di sertifikat terbit, tanpa
 // tebakan/enumerasi. Pemeriksaan ringan maks 20 teratas; CVE subdomain
@@ -208,6 +244,7 @@ export interface ScanResult {
   cdnWaf: CdnWafInfo[];
   surfaceScore: SurfaceScore | null;
   bundleAnalysis: BundleAnalysisInfo | null;
+  render: RenderInfo | null;
   subdomains: SubdomainSurface | null;
   verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
   findings: Finding[];
@@ -245,6 +282,7 @@ export interface PartialScan {
   mixedContent: MixedContentInfo | null;
   cdnWaf: CdnWafInfo[];
   bundleAnalysis: BundleAnalysisInfo | null;
+  render?: RenderInfo | null;
   components: Component[];
   assetChecks: AssetCheck[];
   wpEvidence: { version: string; source: string }[];
@@ -349,6 +387,27 @@ export function parseTarget(input: string): URL {
 }
 
 export type DnsResolver = (hostname: string) => Promise<string[]>;
+
+// Guard request render headless: validasi yang sama persis dengan
+// safeFetch (skema http/https, host non-publik ditolak, DNS harus
+// mengarah ke alamat publik). Dipakai intersep CDP per request.
+export async function assertPublicRenderUrl(url: URL, resolve: DnsResolver): Promise<void> {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new ScanError("Skema non-http ditolak.");
+  }
+  const host = url.hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") ||
+      host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".corp") || host.endsWith(".intranet")) {
+    throw new ScanError("Target non-publik ditolak.");
+  }
+  if ((ipv4Parts(host) !== null || host.includes(":")) && isPrivateIp(host, false)) {
+    throw new ScanError("Alamat non-publik ditolak.");
+  }
+  if (!host.includes(".") && ipv4Parts(host) === null && !host.includes(":")) {
+    throw new ScanError("Host bukan domain publik.");
+  }
+  await assertPublicHost(url, resolve);
+}
 
 async function assertPublicHost(url: URL, resolve: DnsResolver): Promise<void> {
   const host = url.hostname.toLowerCase();
@@ -943,6 +1002,64 @@ export function detectBundleComponents(body: string, sourceLabel = "bundle"): Co
   return partial.components;
 }
 
+// Gabungkan hasil probe DOM render headless ke komponen. Versi hanya
+// dari yang terbaca di DOM/global hasil render; marker tanpa versi
+// tetap belum terverifikasi. Aset runtime yang benar-benar dimuat
+// browser dibaca pola path-nya seperti fingerprint aset biasa.
+export function applyRenderProbe(partial: PartialScan, probe: RenderProbe): void {
+  const add = (
+    name: string, kind: Component["kind"], npm: string | null,
+    version: string | null, evidence: string,
+  ) => {
+    upsertComponent(partial.components, {
+      name, kind, version,
+      versionConfidence: version ? "kuat" : "tidak diketahui",
+      evidence: `Render headless: ${evidence}`,
+      npmPackage: npm,
+      note: version ? null : "Terdeteksi dari DOM hasil render; versi tidak terbaca, CVE tidak diklaim.",
+      checkedCve: false,
+    });
+  };
+  if (probe.ngVersion) add("Angular", "framework", "@angular/core", probe.ngVersion, `atribut ng-version="${probe.ngVersion}" di DOM hasil render`);
+  else if (probe.angularGlobal) add("Angular", "framework", "@angular/core", null, "global Angular terbaca di halaman hasil render");
+  if (probe.reactVersion || probe.reactRoot) {
+    add("React", "framework", "react", probe.reactVersion,
+      probe.reactVersion ? `global React versi ${probe.reactVersion} terbaca sesudah render` : "root React (data-reactroot/__reactContainer) di DOM hasil render");
+  }
+  if (probe.vueVersion || probe.vueApp) {
+    add("Vue", "framework", "vue", probe.vueVersion,
+      probe.vueVersion ? `global Vue versi ${probe.vueVersion} terbaca sesudah render` : "aplikasi Vue (data-v-app/__vue_app__) di DOM hasil render");
+  }
+  if (probe.nextData) add("Next.js", "framework", "next", null, "__NEXT_DATA__/__next_f hadir sesudah render");
+  if (probe.nuxtApp) add("Nuxt", "framework", "nuxt", null, "__NUXT__/__nuxt_app_ctx__ hadir sesudah render");
+  if (probe.svelteMarkers) add("Svelte", "framework", "svelte", null, "marker Svelte (data-svelte-h/__sveltekit) di DOM hasil render");
+  if (probe.alpineVersion) add("Alpine.js", "framework", "alpinejs", probe.alpineVersion, `global Alpine versi ${probe.alpineVersion} terbaca sesudah render`);
+  if (probe.jqueryVersion) add("jQuery", "library", "jquery", probe.jqueryVersion, `global jQuery versi ${probe.jqueryVersion} terbaca sesudah render`);
+  let runtimeAssets = 0;
+  for (const raw of probe.assets.slice(0, 200)) {
+    let url: URL;
+    try { url = new URL(raw); } catch { continue; }
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    runtimeAssets++;
+    const pathLower = url.pathname.toLowerCase();
+    for (const def of LIB_DEFS) {
+      const hit = libMatchesPath(def, pathLower);
+      if (!hit) continue;
+      const version = hit.version ?? versionFromQuery(url);
+      upsertComponent(partial.components, {
+        name: def.name, kind: def.kind, version,
+        versionConfidence: version ? "kuat" : "tidak diketahui",
+        evidence: `Render headless: aset runtime ${url.pathname} benar-benar dimuat browser${version ? `, versi ${version} dari path/query aset` : ""}`,
+        npmPackage: def.npm,
+        note: version ? null : NO_VERSION_NOTE,
+        checkedCve: false,
+      });
+      break;
+    }
+  }
+  if (partial.render) partial.render.runtimeAssets = runtimeAssets;
+}
+
 // Paket node_modules dari source map publik -> komponen. Hanya paket
 // yang pemetaannya jelas; sisanya diabaikan, bukan ditebak.
 const SOURCE_MAP_PACKAGES: { test: (pkg: string) => boolean; name: string; kind: Component["kind"]; npm: string }[] = [
@@ -1165,7 +1282,8 @@ if (server && !/^cloudflare$/i.test(server.trim())) {
   // (WPVulnerability), IIS/LiteSpeed/OpenResty belum ada sumbernya.
   const canonical: Record<string, string> = {
     nginx: "Nginx", apache: "Apache", "microsoft-iis": "Microsoft IIS",
-    litespeed: "LiteSpeed", openresty: "OpenResty",
+    litespeed: "LiteSpeed", openresty: "OpenResty", tomcat: "Apache Tomcat",
+    "apache-coyote": "Apache Tomcat", coyote: "Apache Tomcat",
     akamaighost: "Akamai", cloudfront: "AWS CloudFront", sucuri: "Sucuri",
   };
   const name = canonical[rawName] ?? prettySlug(rawName);
@@ -1183,6 +1301,31 @@ if (server && !/^cloudflare$/i.test(server.trim())) {
       : matchable
         ? "Versi dari banner server saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi."
         : `Sumber advisory CVE ${name} belum tersedia di CELAH; banner saja tidak cukup untuk vonis, belum terverifikasi.`,
+    checkedCve: false,
+  });
+}
+// Token OpenSSL/Node.js di banner (mis. Apache/2.4.57 (Unix)
+// OpenSSL/1.1.1t): versi banner saja, maksimal Kemungkinan, dicocokkan
+// ke NVD lewat peta CPE terkurasi.
+const opensslToken = `${server} ${page.headers.get("x-powered-by") ?? ""}`.match(/OpenSSL\/(\d+\.\d+\.\d+[a-z]?)/i);
+if (opensslToken?.[1]) {
+  upsertComponent(components, {
+    name: "OpenSSL", kind: "runtime", version: opensslToken[1],
+    versionConfidence: "sedang",
+    evidence: `Token OpenSSL/${opensslToken[1]} di header Server/X-Powered-By`,
+    npmPackage: null,
+    note: "Versi dari banner saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi.",
+    checkedCve: false,
+  });
+}
+const nodeToken = `${server} ${page.headers.get("x-powered-by") ?? ""}`.match(/\bNode(?:\.js)?\/(\d+\.\d+\.\d+)/i);
+if (nodeToken?.[1]) {
+  upsertComponent(components, {
+    name: "Node.js", kind: "runtime", version: nodeToken[1],
+    versionConfidence: "sedang",
+    evidence: `Token Node/${nodeToken[1]} di header Server/X-Powered-By`,
+    npmPackage: null,
+    note: "Versi dari banner saja; maksimal Kemungkinan, tidak pernah Terkonfirmasi dari banner.",
     checkedCve: false,
   });
 }
@@ -2898,6 +3041,7 @@ function wpvFindings(
       epssPercentile: null,
       confidence,
       evidence: comp.evidence,
+      sources: ["WPVulnerability"],
     });
   }
   return out;
@@ -3022,9 +3166,217 @@ async function matchSoftwareBanner(
   findings.push(...wpvFindings(comp, matching, "kemungkinan", kev));
 }
 
+
+// ---------- Pencocokan NVD (peta CPE terkurasi) ----------
+// Komponen non-ekosistem yang tidak ditutupi OSV/WPVulnerability
+// dicocokkan ke NVD API 2.0 lewat peta CPE yang dikurasi tangan:
+// hanya produk yang pemetaan vendor:product-nya pasti. Query memakai
+// virtualMatchString agar rentang versi konfigurasi NVD yang menilai,
+// lalu tiap cpeMatch divalidasi ulang di sini (vendor/product sama,
+// vulnerable, versi di dalam rentang). Banner tetap maksimal
+// Kemungkinan; WordPress core mengikuti keyakinan buktinya.
+export interface CpeMapping { vendor: string; product: string; bannerOnly: boolean }
+const CPE_MAP: Record<string, CpeMapping> = {
+  "Nginx": { vendor: "f5", product: "nginx", bannerOnly: true },
+  "Apache": { vendor: "apache", product: "http_server", bannerOnly: true },
+  "PHP": { vendor: "php", product: "php", bannerOnly: true },
+  "OpenSSL": { vendor: "openssl", product: "openssl", bannerOnly: true },
+  "Node.js": { vendor: "nodejs", product: "node.js", bannerOnly: true },
+  "Microsoft IIS": { vendor: "microsoft", product: "internet_information_services", bannerOnly: true },
+  "LiteSpeed": { vendor: "litespeedtech", product: "litespeed_web_server", bannerOnly: true },
+  "Apache Tomcat": { vendor: "apache", product: "tomcat", bannerOnly: true },
+  "WordPress": { vendor: "wordpress", product: "wordpress", bannerOnly: false },
+};
+export function cpeForComponent(comp: Component): (CpeMapping & { cpe: string }) | null {
+  const mapping = CPE_MAP[comp.name];
+  if (!mapping || !comp.version) return null;
+  if (comp.name === "WordPress" && comp.kind !== "cms") return null;
+  if (/-(alpha|beta|rc)/i.test(comp.version)) return null;
+  return { ...mapping, cpe: `cpe:2.3:a:${mapping.vendor}:${mapping.product}:${comp.version}` };
+}
+
+export interface NvdCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+}
+interface NvdCpeMatch {
+  vulnerable?: boolean;
+  criteria?: string;
+  versionStartIncluding?: string;
+  versionStartExcluding?: string;
+  versionEndIncluding?: string;
+  versionEndExcluding?: string;
+}
+interface NvdVuln {
+  cve?: {
+    id?: string;
+    descriptions?: { lang?: string; value?: string }[];
+    metrics?: Record<string, { cvssData?: { baseScore?: number; vectorString?: string; baseSeverity?: string } }[]>;
+    weaknesses?: unknown;
+    configurations?: { nodes?: { cpeMatch?: NvdCpeMatch[]; children?: { cpeMatch?: NvdCpeMatch[] }[] }[] }[];
+    references?: { url?: string; source?: string }[];
+  };
+}
+const nvdMemoryCache = new Map<string, { at: number; body: string }>();
+const nvdQueryTimes: number[] = [];
+async function queryNvd(cpe: string, cache?: NvdCache): Promise<NvdVuln[]> {
+  const key = `nvd:${cpe}`;
+  const mem = nvdMemoryCache.get(key);
+  if (mem && Date.now() - mem.at < 24 * 60 * 60 * 1000) {
+    return (JSON.parse(mem.body) as { vulnerabilities?: NvdVuln[] }).vulnerabilities ?? [];
+  }
+  if (cache) {
+    try {
+      const hit = await cache.get(key);
+      if (hit) {
+        nvdMemoryCache.set(key, { at: Date.now(), body: hit });
+        return (JSON.parse(hit) as { vulnerabilities?: NvdVuln[] }).vulnerabilities ?? [];
+      }
+    } catch { /* cache opsional */ }
+  }
+  // Rate limit sopan NVD: 5 request/30 detik tanpa key, 50/30 detik
+  // dengan key. Burst sampai batas jendela diizinkan; lewat itu tunggu
+  // request tertua keluar jendela. Query diserialkan pemanggil.
+  const apiKey = process.env.NVD_API_KEY?.trim() || null;
+  const windowLimit = apiKey ? 50 : 5;
+  const now = Date.now();
+  while (nvdQueryTimes.length > 0 && now - nvdQueryTimes[0]! >= 30_000) nvdQueryTimes.shift();
+  if (nvdQueryTimes.length >= windowLimit) {
+    const wait = nvdQueryTimes[0]! + 30_000 - now;
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  }
+  nvdQueryTimes.push(Date.now());
+  const params = new URLSearchParams({
+    virtualMatchString: `${cpe}:*:*:*:*:*:*:*`,
+    resultsPerPage: "2000",
+  });
+  const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?${params}`, {
+    headers: { "user-agent": UA, accept: "application/json", ...(apiKey ? { apiKey } : {}) },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`NVD membalas HTTP ${res.status}`);
+  const { body } = await readCapped(res, 8_000_000);
+  nvdMemoryCache.set(key, { at: Date.now(), body });
+  if (cache) {
+    try { await cache.set(key, body); } catch { /* cache opsional */ }
+  }
+  return (JSON.parse(body) as { vulnerabilities?: NvdVuln[] }).vulnerabilities ?? [];
+}
+
+function nvdMatchForVersion(
+  vuln: NvdVuln, mapping: CpeMapping, version: string,
+): { range: string | null; fixed: string | null } | null {
+  const nodes = (vuln.cve?.configurations ?? []).flatMap((c) => c.nodes ?? []);
+  const matches = nodes.flatMap((n) => [...(n.cpeMatch ?? []), ...(n.children ?? []).flatMap((ch) => ch.cpeMatch ?? [])]);
+  for (const m of matches) {
+    if (m.vulnerable === false || !m.criteria) continue;
+    const parts = m.criteria.split(":");
+    // cpe:2.3:a:vendor:product:version:...
+    if (parts[3] !== mapping.vendor || parts[4] !== mapping.product) continue;
+    const criteriaVersion = parts[5] ?? "*";
+    if (criteriaVersion !== "*" && criteriaVersion !== "-" && compareVersions(version, criteriaVersion) !== 0) continue;
+    if (m.versionStartIncluding && compareVersions(version, m.versionStartIncluding) < 0) continue;
+    if (m.versionStartExcluding && compareVersions(version, m.versionStartExcluding) <= 0) continue;
+    if (m.versionEndIncluding && compareVersions(version, m.versionEndIncluding) > 0) continue;
+    if (m.versionEndExcluding && compareVersions(version, m.versionEndExcluding) >= 0) continue;
+    const rangeParts: string[] = [];
+    if (m.versionStartIncluding) rangeParts.push(`>= ${m.versionStartIncluding}`);
+    if (m.versionStartExcluding) rangeParts.push(`> ${m.versionStartExcluding}`);
+    if (m.versionEndIncluding) rangeParts.push(`<= ${m.versionEndIncluding}`);
+    if (m.versionEndExcluding) rangeParts.push(`< ${m.versionEndExcluding}`);
+    return {
+      range: rangeParts.length ? rangeParts.join(", ") : `versi ${version} (konfigurasi CPE NVD)`,
+      fixed: m.versionEndExcluding ?? null,
+    };
+  }
+  return null;
+}
+
+export function nvdFindings(
+  comp: Component, vulns: NvdVuln[], kev: Map<string, string | null> | null,
+): Finding[] {
+  const mapping = cpeForComponent(comp);
+  if (!mapping || !comp.version) return [];
+  const out: Finding[] = [];
+  for (const vuln of vulns) {
+    const cveId = vuln.cve?.id;
+    if (!cveId?.startsWith("CVE-")) continue;
+    const hit = nvdMatchForVersion(vuln, mapping, comp.version);
+    if (!hit) continue;
+    const metric =
+      vuln.cve?.metrics?.cvssMetricV31?.[0] ?? vuln.cve?.metrics?.cvssMetricV30?.[0] ??
+      vuln.cve?.metrics?.cvssMetricV2?.[0];
+    const cvss = metric?.cvssData?.baseScore ?? null;
+    const summaryRaw = vuln.cve?.descriptions?.find((d) => d.lang === "en")?.value ??
+      "Detail dampak tidak disediakan sumber data.";
+    const summary = summaryRaw.replace(/\s+/g, " ").trim();
+    const seenRef = new Set<string>();
+    const references = (vuln.cve?.references ?? [])
+      .filter((r): r is { url: string; source?: string } => Boolean(r.url && /^https?:\/\//i.test(r.url)))
+      .filter((r) => (seenRef.has(r.url) ? false : (seenRef.add(r.url), true)))
+      .slice(0, 6)
+      .map((r) => ({ type: "NVD", url: r.url }));
+    out.push({
+      id: `${comp.name}|${cveId}`,
+      component: comp.name,
+      version: comp.version,
+      cveId,
+      severityLabel: severityWord(cvss, metric?.cvssData?.baseSeverity),
+      cvss,
+      cvssVector: metric?.cvssData?.vectorString ?? null,
+      summary: summary.length > 340 ? `${summary.slice(0, 337)}…` : summary,
+      fixedVersion: hit.fixed,
+      affectedRange: hit.range,
+      references,
+      kev: kev ? kev.has(cveId) : false,
+      kevDateAdded: kev?.get(cveId) ?? null,
+      epss: null,
+      epssPercentile: null,
+      // Banner server/runtime tidak pernah Terkonfirmasi (backport).
+      confidence: mapping.bannerOnly || comp.versionConfidence !== "kuat" ? "kemungkinan" : "terkonfirmasi",
+      evidence: comp.evidence,
+      sources: ["NVD"],
+    });
+  }
+  return out;
+}
+
+// Gabung temuan komponen+CVE yang sama dari OSV/GHSA/WPVulnerability/NVD:
+// sumber, alias, dan referensi digabungkan; keyakinan tertinggi yang
+// didukung bukti dipertahankan; field kosong dilengkapi dari sumber lain.
+export function dedupeFindings(findings: Finding[]): Finding[] {
+  const byKey = new Map<string, Finding>();
+  for (const f of findings) {
+    const key = f.cveId.startsWith("CVE-") || f.cveId.startsWith("GHSA-")
+      ? `${f.component}|${f.cveId}` : f.id;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { ...f, sources: [...(f.sources ?? [])], aliases: [...(f.aliases ?? [])] });
+      continue;
+    }
+    existing.sources = [...new Set([...(existing.sources ?? []), ...(f.sources ?? [])])];
+    existing.aliases = [...new Set([...(existing.aliases ?? []), ...(f.aliases ?? [])])];
+    if (f.confidence === "terkonfirmasi") existing.confidence = "terkonfirmasi";
+    existing.cvss = existing.cvss ?? f.cvss;
+    existing.cvssVector = existing.cvssVector ?? f.cvssVector;
+    existing.severityLabel = existing.severityLabel ?? f.severityLabel;
+    existing.fixedVersion = existing.fixedVersion ?? f.fixedVersion;
+    existing.affectedRange = existing.affectedRange ?? f.affectedRange;
+    if ((f.summary?.length ?? 0) > (existing.summary?.length ?? 0)) existing.summary = f.summary;
+    const seen = new Set(existing.references.map((r) => r.url));
+    for (const r of f.references) {
+      if (!seen.has(r.url) && existing.references.length < 8) existing.references.push(r);
+    }
+    existing.kev = existing.kev || f.kev;
+    existing.kevDateAdded = existing.kevDateAdded ?? f.kevDateAdded;
+  }
+  return [...byKey.values()];
+}
+
 export async function stageMatchCves(
   partial: PartialScan,
   kev: Map<string, string | null> | null,
+  opts?: { nvdCache?: NvdCache },
 ): Promise<ScanResult> {
   const matchStarted = Date.now();
   const findings: Finding[] = [];
@@ -3051,6 +3403,9 @@ export async function stageMatchCves(
         comp.checkedCve = true;
         for (const vuln of vulns) {
           const cveId = vuln.aliases?.find((a) => a.startsWith("CVE-")) ?? vuln.id;
+          // OSV mengagregasi GitHub Advisory Database: alias GHSA
+          // ditampilkan eksplisit dan sumber dilabeli apa adanya.
+          const ghsaAliases = [...new Set([vuln.id, ...(vuln.aliases ?? [])].filter((a) => a.startsWith("GHSA-")))];
           const vector = vuln.severity?.find((s) => s.type.startsWith("CVSS_V3"))?.score;
           const cvss = vector ? cvss3BaseScore(vector) : null;
           let fixed: string | null = null;
@@ -3098,6 +3453,8 @@ export async function stageMatchCves(
             epssPercentile: null,
             confidence: comp.versionConfidence === "kuat" ? "terkonfirmasi" : "kemungkinan",
             evidence: comp.evidence,
+            sources: ghsaAliases.length > 0 ? ["OSV", "GHSA"] : ["OSV"],
+            aliases: ghsaAliases,
           });
         }
       } catch {
@@ -3131,8 +3488,29 @@ export async function stageMatchCves(
     notes.push("Sebagian pencocokan advisory WordPress/PHP/server ke WPVulnerability gagal; hasil bisa belum lengkap. Coba scan ulang.");
   }
 
-  // Dedupe per komponen+CVE (alias bisa dobel dari beberapa advisory)
-  const deduped = [...new Map(findings.map((f) => [f.id, f])).values()];
+  // NVD untuk komponen non-ekosistem berpeta CPE (serial, rate limit
+  // sopan, cache 24 jam). Kegagalan NVD tidak menghapus hasil sumber lain.
+  let nvdFailed = false;
+  const nvdComponents = partial.components.filter((c) => cpeForComponent(c)).slice(0, 6);
+  for (const comp of nvdComponents) {
+    const mapping = cpeForComponent(comp)!;
+    try {
+      const vulns = await queryNvd(mapping.cpe, opts?.nvdCache);
+      findings.push(...nvdFindings(comp, vulns, kev));
+      comp.checkedCve = true;
+      if (mapping.bannerOnly && comp.note?.includes("belum tersedia")) {
+        comp.note = "Versi dari banner saja; dicocokkan ke NVD, maksimal Kemungkinan karena patch backport distro bisa membuat CVE tidak berlaku.";
+      }
+    } catch {
+      nvdFailed = true;
+    }
+  }
+  if (nvdFailed) {
+    notes.push("Sebagian pencocokan CVE ke NVD gagal (rate limit/jaringan); hasil bisa belum lengkap. Coba scan ulang.");
+  }
+
+  // Dedupe per komponen+CVE lintas sumber (OSV/GHSA/WPVulnerability/NVD)
+  const deduped = dedupeFindings(findings);
 
   let epssChecked = false;
   try {
@@ -3189,9 +3567,18 @@ export async function stageMatchCves(
       `Scan dalam mode pemilik terverifikasi (${partial.ownerVerified.domain}, bukti ${partial.ownerVerified.method}): inventaris aset lebih besar dan sampai 20 halaman sitemap diperiksa atas izin pemilik domain. User agent tetap jujur "${UA}", tanpa menyamar, tanpa bypass WAF, tanpa brute force, dan versi plugin/theme hanya dari slug yang sudah terdeteksi di HTML.`,
     );
   }
+  if (partial.render?.rendered) {
+    notes.push(
+      `Halaman utama dirender sungguhan dengan Chromium headless (user agent jujur "${UA}", ${partial.render.requests} request diintersep dan divalidasi anti-SSRF, ${partial.render.blockedRequests} diblokir, ${partial.render.runtimeAssets} aset runtime terbaca). Marker framework dan versi hanya diklaim dari DOM/global hasil render yang terbaca.`,
+    );
+  } else if (partial.render?.note) {
+    notes.push(partial.render.note);
+  }
   if (partial.bundleAnalysis && (partial.bundleAnalysis.bundlesChecked > 0 || partial.bundleAnalysis.inlineChecked > 0)) {
     notes.push(
-      `Framework/library SPA dideteksi lewat analisis bundle JS (${partial.bundleAnalysis.bundlesChecked} bundle, ${partial.bundleAnalysis.inlineChecked} script inline, ${partial.bundleAnalysis.sourceMapsChecked} source map publik), bukan render browser: CELAH tidak menjalankan JavaScript target. Versi hanya diklaim bila terbaca dari pola khas di bundle; library di bundle tanpa versi terbaca tetap belum terverifikasi.`,
+      partial.render?.rendered
+        ? `Analisis bundle JS melengkapi render (${partial.bundleAnalysis.bundlesChecked} bundle, ${partial.bundleAnalysis.inlineChecked} script inline, ${partial.bundleAnalysis.sourceMapsChecked} source map publik). Versi hanya diklaim bila terbaca dari pola khas di bundle atau DOM hasil render.`
+        : `Framework/library SPA dideteksi lewat analisis bundle JS (${partial.bundleAnalysis.bundlesChecked} bundle, ${partial.bundleAnalysis.inlineChecked} script inline, ${partial.bundleAnalysis.sourceMapsChecked} source map publik), bukan render browser: JavaScript target tidak dijalankan pada scan ini. Versi hanya diklaim bila terbaca dari pola khas di bundle; library di bundle tanpa versi terbaca tetap belum terverifikasi.`,
     );
   }
   return {
@@ -3222,6 +3609,7 @@ export async function stageMatchCves(
     cdnWaf: partial.cdnWaf ?? [],
     surfaceScore: computeSurfaceScore(partial),
     bundleAnalysis: partial.bundleAnalysis ?? null,
+    render: partial.render ?? null,
     subdomains: null,
     verdict,
     findings: deduped,
@@ -3240,6 +3628,7 @@ export async function stageMatchCves(
 export async function rematchStoredStack(
   baseline: ScanResult,
   kev: Map<string, string | null> | null,
+  opts?: { nvdCache?: NvdCache },
 ): Promise<ScanResult> {
   const partial: PartialScan = {
     target: baseline.target,
@@ -3269,6 +3658,7 @@ export async function rematchStoredStack(
     mixedContent: baseline.mixedContent ?? null,
     cdnWaf: baseline.cdnWaf ?? [],
     bundleAnalysis: baseline.bundleAnalysis ?? null,
+    render: baseline.render ?? null,
     components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
     assetChecks: [],
     wpEvidence: [],
@@ -3277,7 +3667,7 @@ export async function rematchStoredStack(
       `Pemeriksaan pantauan ${new Date().toISOString().slice(0, 10)}: CVE dicocokkan ulang untuk stack tersimpan dari scan terakhir, tanpa scan ulang ke target. Perubahan stack di situs perlu scan manual.`,
     ],
   };
-  const result = await stageMatchCves(partial, kev);
+  const result = await stageMatchCves(partial, kev, opts);
   result.subdomains = baseline.subdomains ?? null;
   return result;
 }
