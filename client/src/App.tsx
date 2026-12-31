@@ -13,6 +13,7 @@ type Verdict = ScanResult["verdict"];
    Server tidak menyediakan daftar laporan; membuka/menghapus laporan
    selalu wajib token acaknya. */
 interface HistoryEntry {
+  ownerVerified?: boolean;
   token: string;
   ownerToken: string;
   target: string;
@@ -58,6 +59,29 @@ function saveMonitorOwner(token: string | null) {
     else window.localStorage.removeItem(MONITOR_OWNER_KEY);
   } catch { /* abaikan */ }
 }
+
+/* Mode pemilik terverifikasi: token pemilik rahasia terpisah dari token
+   pantauan, hidup di browser ini. Server hanya menyimpan hash-nya. */
+type VerifiedDomain = ApiResponse<Actions, "listVerifiedDomains">["domains"][number];
+const OWNER_SECRET_KEY = "celah-owner-secret-v1";
+function loadOwnerSecret(): string | null {
+  try {
+    const raw = window.localStorage.getItem(OWNER_SECRET_KEY);
+    return raw && raw.length >= 32 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+function saveOwnerSecret(token: string | null) {
+  try {
+    if (token) window.localStorage.setItem(OWNER_SECRET_KEY, token);
+    else window.localStorage.removeItem(OWNER_SECRET_KEY);
+  } catch { /* abaikan */ }
+}
+/* User agent persis yang dikirim scanner mandiri (konstanta UA di
+   server/src/scanner.ts), ditampilkan apa adanya di panduan whitelist
+   WAF. Bila UA scanner berubah, ubah juga di sini. */
+const CELAH_USER_AGENT = "CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)";
 
 const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
 const KIND_RANK: Record<Component["kind"], number> = {
@@ -284,6 +308,19 @@ export function App() {
     enabled: Boolean(monitorOwner),
   });
   const monitors = monitorsQuery.data ?? [];
+  const [ownerSecret, setOwnerSecretState] = useState<string | null>(loadOwnerSecret);
+  const [scanningDeep, setScanningDeep] = useState(false);
+  function setOwnerSecret(token: string | null) {
+    setOwnerSecretState(token);
+    saveOwnerSecret(token);
+  }
+  const verifiedQuery = useQuery({
+    queryKey: ["verified-domains", ownerSecret],
+    queryFn: async () =>
+      ownerSecret ? (await api.listVerifiedDomains({ ownerToken: ownerSecret })).domains : [],
+    enabled: Boolean(ownerSecret),
+  });
+  const verifiedDomains = verifiedQuery.data ?? [];
 
   function showReport(data: ScanResult, token: string | null) {
     setResult(data);
@@ -319,9 +356,14 @@ export function App() {
   }, []);
 
   const scan = useMutation({
-    mutationFn: async (value: string): Promise<{ result: ScanResult; shareToken: string | null; ownerToken: string | null }> => {
+    mutationFn: async (args: { value: string; deep: boolean }): Promise<{ result: ScanResult; shareToken: string | null; ownerToken: string | null }> => {
       setStage(1);
-      const start = await api.scanStart({ target: value });
+      setScanningDeep(args.deep);
+      const start = await api.scanStart({
+        target: args.value,
+        verifiedOwnerToken: args.deep ? ownerSecret : null,
+        requireOwnerVerified: args.deep,
+      });
       if (!start.ok || start.scanId === null || !start.ownerToken) throw new Error(start.error ?? t.scanStartFailed);
       setStage(2);
       const assets = await api.scanAssets({ scanId: start.scanId, ownerToken: start.ownerToken });
@@ -335,6 +377,7 @@ export function App() {
       showReport(data.result, data.shareToken);
       if (data.shareToken && data.ownerToken) {
         const entry: HistoryEntry = {
+          ownerVerified: data.result.deepScan,
           token: data.shareToken,
           ownerToken: data.ownerToken,
           target: data.result.target,
@@ -353,7 +396,7 @@ export function App() {
       }
     },
     onError: (error) => setInputError(error instanceof Error ? error.message : t.scanFailed),
-    onSettled: () => setStage(0),
+    onSettled: () => { setStage(0); setScanningDeep(false); },
   });
 
   const openHistory = useMutation({
@@ -383,15 +426,22 @@ export function App() {
     onError: () => setInputError(t.historyDeleteFailed),
   });
 
-  function runScan(value: string) {
+  function runScan(value: string, deep = false) {
     const v = value.trim();
     if (!v) {
       setInputError(t.fillDomain);
       return;
     }
+    // Domain yang sudah terverifikasi milik browser ini otomatis
+    // mendapat scan dalam; domain lain tetap scan publik biasa.
+    let host = "";
+    try {
+      host = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`).hostname.toLowerCase();
+    } catch { host = ""; }
+    const isVerified = verifiedDomains.some((d) => d.domain === host && !d.expired);
     setInputError("");
     setScanTarget(v);
-    scan.mutate(v);
+    scan.mutate({ value: v, deep: deep || isVerified });
   }
   function onSubmit(event: FormEvent) {
     event.preventDefault();
@@ -461,8 +511,9 @@ export function App() {
             target={target}
             setTarget={setTarget}
             onSubmit={onSubmit}
-            runScan={runScan}
+            runScan={(v) => runScan(v)}
             inputError={inputError}
+            scanningDeep={scanningDeep}
           />
           <aside className="min-w-0">
             {result && !scanning && (
@@ -474,6 +525,18 @@ export function App() {
                 monitors={monitors}
               />
             )}
+            <OwnerPanel
+              ownerSecret={ownerSecret}
+              setOwnerSecret={setOwnerSecret}
+              domains={verifiedDomains}
+              loading={verifiedQuery.isLoading}
+              scanning={scanning}
+              onDeepScan={(domain) => {
+                setTarget(domain);
+                window.scrollTo({ top: 0, behavior: "smooth" });
+                runScan(domain, true);
+              }}
+            />
             <MonitorPanel
               ownerToken={monitorOwner}
               setOwnerToken={setMonitorOwner}
@@ -505,6 +568,7 @@ function GlassPane(props: {
   onSubmit: (e: FormEvent) => void;
   runScan: (v: string) => void;
   inputError: string;
+  scanningDeep: boolean;
 }) {
   const { result, scanning, stage } = props;
   const { lang, t } = useLang();
@@ -628,7 +692,9 @@ function GlassPane(props: {
       <div className="absolute left-6 top-6 z-20 max-w-[78%] sm:left-10 sm:top-10">
         {scanning ? (
           <>
-            <p className="text-[13px] font-medium text-[var(--pane-dim)]">{t.targetLocked}</p>
+            <p className="text-[13px] font-medium text-[var(--pane-dim)]">
+              {props.scanningDeep ? t.deepScanLocked : t.targetLocked}
+            </p>
             <p className="evidence-text pt-1 font-mono text-lg font-semibold sm:text-xl">{props.scanTarget}</p>
             <p className="font-display pt-4 text-[44px] font-bold leading-none sm:text-[60px]">{t.scanningWord}<span className="text-[#f5a623]">…</span></p>
           </>
@@ -652,6 +718,11 @@ function GlassPane(props: {
               {result.partialReport && (
                 <span className="block pt-1 font-medium text-[#f5b95f]">
                   {t.partialBadge(result.httpStatus)}
+                </span>
+              )}
+              {result.ownerVerified && (
+                <span className="mt-2 inline-flex items-center gap-1.5 rounded-full bg-[#2fbf8f]/15 px-3 py-1 text-[11px] font-bold text-[#2fbf8f] ring-1 ring-[#2fbf8f]/40">
+                  {t.ownerBadge}
                 </span>
               )}
             </p>
@@ -836,7 +907,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
 
   async function copySummary() {
     const lines = [
-      `CELAH — ${result.target}: ${verdictWord(result.verdict, t)}`,
+      `CELAH — ${result.target}: ${verdictWord(result.verdict, t)}${result.ownerVerified ? t.ownerSummarySuffix : ""}`,
       summary,
       ...result.findings.map(
         (f) =>
@@ -895,6 +966,9 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       ? [["CDN/WAF", result.cdnWaf.map((c) => c.name).join(" · ")] as [string, string]]
       : []),
     ...(result.partialReport ? [[t.metaReportType, t.metaPartialValue] as [string, string]] : []),
+    ...(result.ownerVerified
+      ? [[t.ownerMetaLabel, t.ownerMetaValue(t.ownerMethod[result.ownerVerified.method], formatDate(result.ownerVerified.expiresAt, lang))] as [string, string]]
+      : []),
     [t.metaComponents, (() => {
       const fw = result.components.filter((c) => c.kind === "framework").length;
       const lib = result.components.filter((c) => c.kind === "library").length;
@@ -910,6 +984,11 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       <RailHeading aside={<span className="text-[12px] text-[var(--dim)]">{t.incidentReport}</span>}>
         {t.verdictHeading}
       </RailHeading>
+      {result.ownerVerified && (
+        <p className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-[var(--safe-bg)] px-3.5 py-1.5 text-[12px] font-bold text-[var(--safe)]">
+          {t.ownerBadgeLong}
+        </p>
+      )}
       <p className="pt-3 text-[15px] leading-relaxed">{summary}</p>
       {kevCount > 0 && (
         <p role="alert" className="mt-4 rounded-2xl bg-[var(--danger-bg)] px-4.5 py-3.5 text-[14px] leading-relaxed ring-1 ring-[var(--danger)]/25">
@@ -1123,6 +1202,470 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
         </button>
       </div>
     </section>
+  );
+}
+
+type OwnerChallenge = ApiResponse<Actions, "createOwnerChallenge">;
+type OwnerCheck = ApiResponse<Actions, "checkOwnerVerification">["checks"][number];
+
+function CopyBlock({ label, value, ariaLabel }: { label: string; value: string; ariaLabel: string }) {
+  const { t } = useLang();
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="rounded-2xl bg-[var(--surface)] px-4 py-3 shadow-[var(--shadow-soft)]">
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-[11px] font-semibold text-[var(--dim)]">{label}</p>
+        <button
+          type="button"
+          aria-label={ariaLabel}
+          onClick={() => {
+            void copyText(value).then((ok) => {
+              if (ok) {
+                setCopied(true);
+                window.setTimeout(() => setCopied(false), 2000);
+              }
+            });
+          }}
+          className="shrink-0 rounded-full bg-[var(--surface-2)] px-3 py-1 text-[11px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+        >
+          {copied ? t.copied : t.copyWord}
+        </button>
+      </div>
+      <p className="evidence-text pt-1.5 font-mono text-[11px] leading-relaxed">{value}</p>
+    </div>
+  );
+}
+
+function OwnerPanel(props: {
+  ownerSecret: string | null;
+  setOwnerSecret: (token: string | null) => void;
+  domains: VerifiedDomain[];
+  loading: boolean;
+  scanning: boolean;
+  onDeepScan: (domain: string) => void;
+}) {
+  const { lang, t } = useLang();
+  const queryClient = useQueryClient();
+  const [domainInput, setDomainInput] = useState("");
+  const [inputError, setInputError] = useState("");
+  const [challenge, setChallenge] = useState<OwnerChallenge | null>(null);
+  const [checks, setChecks] = useState<OwnerCheck[]>([]);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const [restoreToken, setRestoreToken] = useState("");
+  const [showRestore, setShowRestore] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
+  const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["verified-domains"] });
+
+  const createChallenge = useMutation({
+    mutationFn: async () => {
+      const domain = domainInput.trim();
+      if (!domain) throw new Error(t.ownerFillDomain);
+      const data = await api.createOwnerChallenge({ domain, ownerToken: props.ownerSecret });
+      if (!data.ok || !data.challengeToken || !data.ownerToken) {
+        throw new Error(data.error ?? t.ownerCreateFailed);
+      }
+      return data;
+    },
+    onSuccess: (data) => {
+      if (data.ownerToken) props.setOwnerSecret(data.ownerToken);
+      setChallenge(data);
+      setChecks([]);
+      setError("");
+      setMsg("");
+    },
+    onError: (e) => {
+      setMsg("");
+      setError(e instanceof Error ? e.message : t.ownerCreateFailed);
+    },
+  });
+
+  const checkVerification = useMutation({
+    mutationFn: async () => {
+      if (!challenge?.challengeToken || !props.ownerSecret) {
+        throw new Error(t.ownerCheckFirst);
+      }
+      const data = await api.checkOwnerVerification({
+        ownerToken: props.ownerSecret,
+        challengeToken: challenge.challengeToken,
+      });
+      if (!data.ok) throw new Error(data.error ?? t.ownerCheckFailed);
+      return data;
+    },
+    onSuccess: (data) => {
+      setChecks(data.checks);
+      setError("");
+      if (data.verified && data.domain) {
+        setMsg(
+          t.ownerVerifiedMsg(
+            data.domain,
+            data.method ? t.ownerMethod[data.method] : t.ownerProofWord,
+            data.expiresAt ? formatDate(data.expiresAt, lang) : t.ownerVerifiedFallbackDate,
+          ),
+        );
+        setChallenge(null);
+        invalidate();
+      } else {
+        setMsg("");
+      }
+    },
+    onError: (e) => {
+      setMsg("");
+      setError(e instanceof Error ? e.message : t.ownerCheckFailed);
+    },
+  });
+
+  function applyRestore() {
+    const token = restoreToken.trim();
+    if (token.length < 32) {
+      setError(t.ownerRestoreInvalid);
+      return;
+    }
+    props.setOwnerSecret(token);
+    setRestoreToken("");
+    setShowRestore(false);
+    setChallenge(null);
+    setChecks([]);
+    setError("");
+    setMsg(t.ownerRestoreApplied);
+  }
+
+  return (
+    <section className="soft-surface mt-5 px-6 py-6" aria-label={t.ownerPanelAria}>
+      <RailHeading
+        aside={
+          props.domains.length > 0 ? (
+            <span className="text-[12px] text-[var(--dim)]">
+              {t.ownerDomainsAside(props.domains.filter((d) => !d.expired).length)}
+            </span>
+          ) : undefined
+        }
+      >
+        {t.ownerPanelHeading}
+      </RailHeading>
+      <p className="pt-3 text-[13px] leading-relaxed text-[var(--dim)]">
+        {t.ownerPanelDesc}
+      </p>
+
+      {props.ownerSecret && props.loading && (
+        <p className="py-4 text-sm text-[var(--dim)]">{t.ownerLoading}</p>
+      )}
+      {props.domains.length > 0 && (
+        <ul className="pt-2">
+          {props.domains.map((d) => (
+            <VerifiedDomainItem
+              key={d.id}
+              domain={d}
+              ownerSecret={props.ownerSecret ?? ""}
+              scanning={props.scanning}
+              onDeepScan={props.onDeepScan}
+              onReverify={(domain) => {
+                setDomainInput(domain);
+                setChallenge(null);
+                setChecks([]);
+                setMsg("");
+                setError("");
+              }}
+            />
+          ))}
+        </ul>
+      )}
+
+      <div className="pt-4">
+        <label htmlFor="celah-owner-domain" className="text-[12px] font-medium text-[var(--dim)]">
+          {t.ownerDomainLabel}
+        </label>
+        <div className="mt-2 flex gap-2.5">
+          <input
+            name="domain" maxLength={300} required
+            id="celah-owner-domain"
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            placeholder="example.com"
+            value={domainInput}
+            onChange={(e) => setDomainInput(e.target.value)}
+            className="min-w-0 flex-1 rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[13px] outline-none placeholder:text-[var(--dim)]"
+          />
+          <button
+            type="button"
+            disabled={createChallenge.isPending}
+            onClick={() => {
+              if (!domainInput.trim()) {
+                setInputError(t.ownerFillDomain);
+                return;
+              }
+              setInputError("");
+              createChallenge.mutate();
+            }}
+            aria-label={t.ownerCreateAria}
+            className="shrink-0 rounded-2xl bg-[var(--text)] px-4 py-3 text-[13px] font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+          >
+            {createChallenge.isPending ? t.ownerCreating : t.ownerCreateToken}
+          </button>
+        </div>
+        {inputError && <p role="alert" className="pt-2 text-[12px] font-medium verdict-kemungkinan">{inputError}</p>}
+        <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+          {t.ownerHostNoteBefore}
+          <span className="font-mono">www.example.com</span>
+          {t.ownerHostNoteAfter}
+        </p>
+      </div>
+
+      {challenge?.challengeToken && challenge.domain && (
+        <div className="rise-in mt-4 rounded-3xl bg-[var(--inset)] px-4.5 py-4">
+          <p className="text-[13px] font-semibold">
+            {t.ownerChallengeTitle(challenge.domain)}
+          </p>
+          <p className="pt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+            {t.ownerChallengeNote(
+              challenge.expiresAt ? formatDate(challenge.expiresAt, lang) : t.ownerChallengeFallbackDate,
+            )}
+          </p>
+          <div className="space-y-2.5 pt-3.5">
+            <div>
+              <p className="pb-1.5 text-[12px] font-semibold">{t.ownerStepDns}</p>
+              <div className="space-y-2">
+                <CopyBlock label={t.ownerDnsNameLabel} value={challenge.dnsName ?? ""} ariaLabel={t.ownerDnsNameAria} />
+                <CopyBlock label={t.ownerDnsValueLabel} value={challenge.dnsValue ?? ""} ariaLabel={t.ownerDnsValueAria} />
+              </div>
+            </div>
+            <div>
+              <p className="pb-1.5 text-[12px] font-semibold">{t.ownerStepFile}</p>
+              <div className="space-y-2">
+                <CopyBlock label={t.ownerFileUrlLabel} value={challenge.fileUrl ?? ""} ariaLabel={t.ownerFileUrlAria} />
+                <CopyBlock label={t.ownerFileBodyLabel} value={challenge.challengeToken} ariaLabel={t.ownerFileBodyAria} />
+              </div>
+            </div>
+            <div>
+              <p className="pb-1.5 text-[12px] font-semibold">{t.ownerStepMeta}</p>
+              <CopyBlock label={t.ownerMetaTagLabel} value={challenge.metaTag ?? ""} ariaLabel={t.ownerMetaAria} />
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={checkVerification.isPending}
+            onClick={() => checkVerification.mutate()}
+            aria-label={t.ownerCheckAria(challenge.domain)}
+            className="mt-4 w-full rounded-2xl bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-white shadow-[0_14px_28px_-12px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+          >
+            {checkVerification.isPending ? t.ownerChecking : t.ownerCheckBtn}
+          </button>
+          <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+            {t.ownerCheckNote}
+          </p>
+        </div>
+      )}
+
+      {checks.length > 0 && (
+        <ul className="space-y-2 pt-4" aria-label={t.ownerChecksAria}>
+          {checks.map((c) => (
+            <li
+              key={c.method}
+              className="rounded-2xl px-4 py-3 text-[12px] leading-relaxed"
+              style={{ background: c.found ? "var(--safe-bg)" : "var(--warning-bg)" }}
+            >
+              <span className="font-bold">{c.found ? "✓" : "○"} {t.ownerMethod[c.method]}</span>
+              <span className="block pt-0.5">{c.detail}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {msg && <p role="status" className="rise-in mt-4 rounded-2xl bg-[var(--safe-bg)] px-4 py-3 text-[13px] leading-relaxed">{msg}</p>}
+      {error && <p role="alert" className="rise-in mt-4 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[13px] leading-relaxed">{error}</p>}
+
+      <details className="group mt-5 rounded-3xl bg-[var(--inset)] px-4.5 py-4">
+        <summary className="cursor-pointer list-none text-[13px] font-semibold [&::-webkit-details-marker]:hidden">
+          {t.ownerWafHeading} <span className="text-[var(--dim)] group-open:hidden">+</span>
+          <span className="hidden text-[var(--dim)] group-open:inline">−</span>
+        </summary>
+        <div className="detail-body space-y-3 pt-3 text-[12px] leading-relaxed text-[var(--dim)]">
+          <p>{t.ownerWafIntro}</p>
+          <CopyBlock label={t.ownerUaLabel} value={challenge?.userAgent ?? CELAH_USER_AGENT} ariaLabel={t.ownerUaAria} />
+          <ol className="list-decimal space-y-1.5 pl-5">
+            {t.ownerWafSteps.map((step) => (
+              <li key={step}>{step}</li>
+            ))}
+          </ol>
+        </div>
+      </details>
+
+      {props.ownerSecret && (
+        <div className="mt-4 rounded-2xl bg-[var(--inset)] px-4.5 py-4">
+          <p className="text-[12px] font-semibold">{t.ownerSecretTitle}</p>
+          <p className="evidence-text pt-1.5 font-mono text-[11px] text-[var(--dim)]">
+            {props.ownerSecret.slice(0, 8)}…{props.ownerSecret.slice(-4)}
+          </p>
+          <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+            {t.ownerSecretDesc}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              if (!props.ownerSecret) return;
+              void copyText(props.ownerSecret).then((ok) => {
+                if (ok) {
+                  setCopiedSecret(true);
+                  window.setTimeout(() => setCopiedSecret(false), 2000);
+                }
+              });
+            }}
+            className="mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-2.5 text-[13px] font-semibold shadow-[var(--shadow-soft)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+          >
+            {copiedSecret ? t.tokenCopied : t.ownerCopyToken}
+          </button>
+        </div>
+      )}
+      <div className="pt-4">
+        {!showRestore ? (
+          <button
+            type="button"
+            onClick={() => setShowRestore(true)}
+            className="text-[13px] font-semibold text-[var(--link)]"
+          >
+            {props.ownerSecret ? t.ownerUseOtherToken : t.ownerHaveToken}
+          </button>
+        ) : (
+          <div>
+            <label htmlFor="celah-owner-restore" className="text-[12px] font-medium text-[var(--dim)]">
+              {t.ownerSecretTitle}
+            </label>
+            <input
+              name="ownerToken" minLength={32} maxLength={128} required
+              id="celah-owner-restore"
+              type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder={t.pasteOwnerToken}
+              value={restoreToken}
+              onChange={(e) => setRestoreToken(e.target.value)}
+              className="mt-2 w-full rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[11px] outline-none placeholder:text-[var(--dim)]"
+            />
+            <div className="flex gap-2.5 pt-2.5">
+              <button
+                type="button"
+                onClick={applyRestore}
+                className="flex-1 rounded-2xl bg-[var(--text)] px-4 py-2.5 text-[13px] font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+              >
+                {t.useThisToken}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRestore(false)}
+                className="rounded-2xl bg-[var(--surface-2)] px-4 py-2.5 text-[13px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+              >
+                {t.cancel}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function VerifiedDomainItem(props: {
+  domain: VerifiedDomain;
+  ownerSecret: string;
+  scanning: boolean;
+  onDeepScan: (domain: string) => void;
+  onReverify: (domain: string) => void;
+}) {
+  const { lang, t } = useLang();
+  const queryClient = useQueryClient();
+  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [error, setError] = useState("");
+  const d = props.domain;
+  const revoke = useMutation({
+    mutationFn: async () => {
+      const data = await api.revokeVerifiedDomain({ ownerToken: props.ownerSecret, domainId: d.id });
+      if (!data.ok) throw new Error(data.error ?? t.ownerRevokeFailed);
+      return data;
+    },
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["verified-domains"] }),
+    onError: (e) => setError(e instanceof Error ? e.message : t.ownerRevokeFailed),
+  });
+  return (
+    <li className="-mx-3 rounded-3xl px-3 py-4 transition-colors duration-300 hover:bg-[var(--inset)]">
+      <div className="flex items-start gap-3">
+        <span
+          aria-hidden
+          className="mt-1 h-9 w-1 shrink-0 rounded-full"
+          style={{ background: d.expired ? "var(--warning)" : "var(--safe)" }}
+        />
+        <div className="min-w-0 flex-1">
+          <p className="evidence-text font-mono text-[13px] font-semibold">{d.domain}</p>
+          <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+            {d.expired ? (
+              <span className="font-semibold verdict-kemungkinan">
+                {t.ownerExpiredLine(formatDate(d.expiresAt, lang))}
+              </span>
+            ) : (
+              <>
+                <span className="font-semibold verdict-aman">{t.ownerVerifiedWord}</span>
+                {" · "}{t.ownerViaLine(t.ownerMethod[d.method], formatDate(d.verifiedAt, lang), formatDate(d.expiresAt, lang))}
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+      {error && <p role="alert" className="rise-in mt-3 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[12px] leading-relaxed">{error}</p>}
+      <div className="flex flex-wrap gap-2 pt-3.5">
+        {!d.expired && (
+          <button
+            type="button"
+            disabled={props.scanning}
+            onClick={() => props.onDeepScan(d.domain)}
+            aria-label={t.ownerDeepScanAria(d.domain)}
+            className="rounded-full bg-[var(--accent)] px-4 py-2 text-[12px] font-semibold text-white shadow-[0_10px_20px_-10px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+          >
+            {props.scanning ? t.scanningBtn : t.ownerDeepScan}
+          </button>
+        )}
+        {d.expired && (
+          <button
+            type="button"
+            onClick={() => props.onReverify(d.domain)}
+            aria-label={t.ownerReverifyAria(d.domain)}
+            className="rounded-full bg-[var(--text)] px-4 py-2 text-[12px] font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+          >
+            {t.ownerReverify}
+          </button>
+        )}
+        {!confirmRevoke ? (
+          <button
+            type="button"
+            onClick={() => setConfirmRevoke(true)}
+            aria-label={t.ownerRevokeAria(d.domain)}
+            className="rounded-full px-4 py-2 text-[12px] font-semibold text-[var(--dim)] transition-colors duration-300 hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+          >
+            {t.ownerRevoke}
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={revoke.isPending}
+              onClick={() => revoke.mutate()}
+              aria-label={t.ownerRevokeConfirmAria(d.domain)}
+              className="rounded-full bg-[var(--danger)] px-4 py-2 text-[12px] font-bold text-white transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50"
+            >
+              {revoke.isPending ? t.ownerRevoking : t.ownerYesRevoke}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmRevoke(false)}
+              className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-[12px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {t.ownerKeepVerified}
+            </button>
+          </>
+        )}
+      </div>
+    </li>
   );
 }
 
@@ -1542,6 +2085,7 @@ function HistoryItem({ row, onOpen, onDelete }: { row: HistoryEntry; onOpen: () 
   const parts = [
     row.dangerCount + row.possibleCount === 0 ? t.noCveMatch : t.cveCount(row.dangerCount + row.possibleCount),
     row.kevCount > 0 ? `${row.kevCount} KEV` : null,
+    row.ownerVerified ? t.historyOwnerVerified : null,
     formatTime(row.createdAt, lang),
   ].filter(Boolean);
   return (

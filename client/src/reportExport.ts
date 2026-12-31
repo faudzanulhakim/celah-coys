@@ -36,6 +36,13 @@ export interface ExportComponent {
 
 export interface ExportResult {
   target: string;
+  ownerVerified?: {
+    domain: string;
+    method: "dns-txt" | "well-known" | "meta-tag";
+    verifiedAt: string;
+    expiresAt: string;
+  } | null;
+  deepScan?: boolean;
   finalUrl: string;
   httpStatus: number;
   scannedAt: string;
@@ -103,6 +110,8 @@ const VERDICT_WORD: Record<Lang, Record<ExportResult["verdict"], string>> = {
 const EXPORT_STRINGS = {
   id: {
     tagline: "Temukan celah CVE di domain publikmu, lengkap dengan buktinya.",
+    ownerVerifiedLine: (method: string, expires: string) =>
+      `Pemilik terverifikasi — scan dalam atas izin pemilik domain (bukti ${method}, berlaku s.d. ${expires}).`,
     summaryUnverified:
       "Tidak ada CVE cocok dari yang berhasil diperiksa, tetapi ada komponen yang belum bisa dicocokkan ke data CVE, jadi belum bisa dinyatakan aman.",
     summaryNone: "Tidak ada CVE yang cocok dengan komponen berversi yang berhasil diperiksa.",
@@ -172,6 +181,8 @@ const EXPORT_STRINGS = {
   },
   en: {
     tagline: "Find the CVE cracks in your public domain, evidence included.",
+    ownerVerifiedLine: (method: string, expires: string) =>
+      `Verified owner — deep scan with the domain owner's permission (proof: ${method}, valid until ${expires}).`,
     summaryUnverified:
       "No matching CVE among what could be checked, but some components could not be matched against CVE data, so this cannot be called safe yet.",
     summaryNone: "No CVE matches the versioned components that could be checked.",
@@ -404,6 +415,12 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     bold: true, color: VERDICT_RGB[result.verdict], gapBefore: 18,
   });
   if (result.pageTitle) push(result.pageTitle, 11, { color: DIM, gapBefore: 2 });
+  if (result.ownerVerified) {
+    push(
+      x.ownerVerifiedLine(result.ownerVerified.method, result.ownerVerified.expiresAt.slice(0, 10)),
+      11, { bold: true, gapBefore: 4 },
+    );
+  }
   const summary = result.partialReport
     ? (result.partialReason ?? x.partialFallback(result.httpStatus))
     : result.verdict === "belum"

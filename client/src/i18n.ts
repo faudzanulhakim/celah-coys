@@ -409,6 +409,103 @@ const id = {
 
   tooManyScans: "Terlalu banyak scan dari alamat ini. Tunggu sebentar, lalu coba lagi.",
   serverNoAnswer: "Server CELAH tidak menjawab. Coba lagi.",
+
+  // Mode pemilik terverifikasi (panel + badge + scan dalam).
+  deepScanLocked: "Scan dalam · pemilik terverifikasi",
+  ownerBadge: "✓ Pemilik terverifikasi · scan dalam",
+  ownerBadgeLong: "✓ Pemilik terverifikasi · scan dalam atas izin pemilik",
+  ownerSummarySuffix: " (pemilik terverifikasi, scan dalam)",
+  ownerMetaLabel: "Mode pemilik",
+  ownerMetaValue: (method: string, date: string) =>
+    `terverifikasi via ${method} · berlaku s.d. ${date}`,
+  ownerMethod: {
+    "dns-txt": "DNS TXT",
+    "well-known": "file well-known",
+    "meta-tag": "meta tag",
+  } as Record<"dns-txt" | "well-known" | "meta-tag", string>,
+  historyOwnerVerified: "pemilik terverifikasi",
+  ownerPanelAria: "Panel Mode pemilik",
+  ownerPanelHeading: "Mode pemilik",
+  ownerDomainsAside: (n: number) => `${n} domain terverifikasi`,
+  ownerPanelDesc:
+    "Domainmu sendiri kena 403 WAF? Buktikan kepemilikan, putihkan user agent CELAH di WAF-mu sendiri, lalu scan dalam: sampai 20 halaman sitemap, inventaris aset lebih besar, versi plugin/theme yang sudah terdeteksi. Tanpa login, tanpa menyamar, tanpa bypass — izinnya darimu sebagai pemilik. Verifikasi berlaku 30 hari.",
+  ownerLoading: "Memuat domain terverifikasi…",
+  ownerDomainLabel: "Domain milikmu",
+  ownerFillDomain: "Isi domain milikmu dulu, misalnya example.com.",
+  ownerCreateFailed: "Tantangan verifikasi gagal dibuat.",
+  ownerCreating: "Membuat…",
+  ownerCreateToken: "Buat token bukti",
+  ownerCreateAria: "Buat token verifikasi kepemilikan",
+  ownerHostNoteBefore: "Verifikasi persis host yang akan di-scan dalam (mis. ",
+  ownerHostNoteAfter: " bila itu host utamamu), bukan domain lain.",
+  ownerChallengeTitle: (domain: string) =>
+    `Buktikan ${domain} milikmu — pilih salah satu cara`,
+  ownerChallengeNote: (date: string) =>
+    `Token bukti sekali pakai, berlaku sampai ${date}. Membuat token baru menghanguskan token sebelumnya.`,
+  ownerChallengeFallbackDate: "7 hari lagi",
+  ownerStepDns: "1 · DNS TXT (paling kuat, tidak perlu ubah situs)",
+  ownerDnsNameLabel: "Nama record TXT",
+  ownerDnsNameAria: "Salin nama record DNS TXT",
+  ownerDnsValueLabel: "Isi record TXT",
+  ownerDnsValueAria: "Salin isi record DNS TXT",
+  ownerStepFile: "2 · File well-known",
+  ownerFileUrlLabel: "URL file",
+  ownerFileUrlAria: "Salin URL file verifikasi",
+  ownerFileBodyLabel: "Isi file (token saja)",
+  ownerFileBodyAria: "Salin token untuk file verifikasi",
+  ownerStepMeta: "3 · Meta tag di halaman utama",
+  ownerMetaTagLabel: "Tempel di <head> halaman utama",
+  ownerMetaAria: "Salin meta tag verifikasi",
+  copyWord: "Salin",
+  ownerCheckBtn: "Periksa verifikasi",
+  ownerChecking: "Memeriksa bukti…",
+  ownerCheckAria: (domain: string) => `Periksa verifikasi ${domain}`,
+  ownerCheckNote:
+    "Pemeriksaan dibatasi jeda 15 detik agar tidak membebani DNS dan servermu. Bukti yang sudah cocok boleh dihapus setelah terverifikasi.",
+  ownerChecksAria: "Hasil pemeriksaan bukti",
+  ownerVerifiedMsg: (domain: string, method: string, date: string) =>
+    `${domain} terverifikasi milikmu via ${method}, berlaku sampai ${date}. Token bukti tadi sudah hangus sekali pakai. Sekarang kamu bisa scan dalam domain itu.`,
+  ownerProofWord: "bukti kepemilikan",
+  ownerVerifiedFallbackDate: "30 hari lagi",
+  ownerCheckFirst: "Buat tantangan verifikasi dulu dari browser ini.",
+  ownerCheckFailed: "Pemeriksaan verifikasi gagal.",
+  ownerWafHeading: "Panduan whitelist WAF",
+  ownerWafIntro:
+    "CELAH selalu memperkenalkan diri jujur, termasuk saat scan dalam. Agar WAF-mu tidak membalas 403, buat aturan izin (allow/skip) di WAF milikmu sendiri untuk user agent persis ini:",
+  ownerUaLabel: "User agent persis CELAH",
+  ownerUaAria: "Salin user agent CELAH",
+  ownerWafSteps: [
+    "Cloudflare: Security → WAF → Custom rules → field User-Agent equals user agent di atas → action Skip (Managed rules / Bot Fight sesuai kebutuhanmu), khusus hostname domain terverifikasimu.",
+    "Akamai / Imperva / Sucuri / WAF lain: buat allowlist rule dengan syarat header User-Agent sama persis, batasi ke hostname itu saja.",
+    "User agent bisa dipalsukan siapa pun, jadi jangan jadikan aturan ini satu-satunya perlindungan: tetap batasi laju (rate limit) dan jangan buka path admin hanya karena UA ini. Aturan ini izinmu untuk scanner yang jujur, bukan kunci rahasia.",
+    "Setelah aturan aktif, tekan Scan dalam pada domain terverifikasimu. Bila masih 403, laporannya tetap parsial dan jujur — CELAH tidak akan menyamar jadi browser.",
+  ],
+  ownerSecretTitle: "Token pemilik (mode pemilik)",
+  ownerSecretDesc:
+    "Token terpisah dari token pantauan. Siapa pun yang memegangnya bisa scan dalam dan mencabut verifikasi domainmu — simpan untuk memindah ke browser lain, jangan bagikan ke publik. Server hanya menyimpan hash-nya.",
+  ownerCopyToken: "Salin token pemilik",
+  ownerUseOtherToken: "Pakai token pemilik lain",
+  ownerHaveToken: "Sudah punya token pemilik? Pakai di browser ini",
+  ownerRestoreInvalid:
+    "Token pemilik tidak terbaca. Tempel token lengkap dari browser tempat verifikasi dibuat.",
+  ownerRestoreApplied:
+    "Token dipakai. Domain terverifikasi milik token itu tampil di bawah; bila kosong, tokennya salah atau belum ada domain terverifikasi.",
+  ownerExpiredLine: (date: string) =>
+    `Verifikasi kedaluwarsa ${date} — buktikan ulang untuk scan dalam lagi.`,
+  ownerVerifiedWord: "✓ Pemilik terverifikasi",
+  ownerViaLine: (method: string, since: string, until: string) =>
+    `via ${method} · sejak ${since} · berlaku s.d. ${until}`,
+  ownerDeepScan: "Scan dalam",
+  ownerDeepScanAria: (domain: string) => `Scan dalam ${domain}`,
+  ownerReverify: "Verifikasi ulang",
+  ownerReverifyAria: (domain: string) => `Verifikasi ulang ${domain}`,
+  ownerRevoke: "Cabut verifikasi",
+  ownerRevokeAria: (domain: string) => `Cabut verifikasi ${domain}`,
+  ownerRevokeConfirmAria: (domain: string) => `Konfirmasi cabut verifikasi ${domain}`,
+  ownerRevoking: "Mencabut…",
+  ownerYesRevoke: "Ya, cabut",
+  ownerKeepVerified: "Tetap terverifikasi",
+  ownerRevokeFailed: "Verifikasi gagal dicabut.",
 };
 
 export type Strings = typeof id;
@@ -792,6 +889,103 @@ const en: Strings = {
 
   tooManyScans: "Too many scans from this address. Wait a moment, then try again.",
   serverNoAnswer: "The CELAH server did not answer. Try again.",
+
+  // Verified owner mode (panel + badge + deep scan).
+  deepScanLocked: "Deep scan · verified owner",
+  ownerBadge: "✓ Verified owner · deep scan",
+  ownerBadgeLong: "✓ Verified owner · deep scan with the owner's permission",
+  ownerSummarySuffix: " (verified owner, deep scan)",
+  ownerMetaLabel: "Owner mode",
+  ownerMetaValue: (method, date) =>
+    `verified via ${method} · valid until ${date}`,
+  ownerMethod: {
+    "dns-txt": "DNS TXT",
+    "well-known": "well-known file",
+    "meta-tag": "meta tag",
+  },
+  historyOwnerVerified: "verified owner",
+  ownerPanelAria: "Owner mode panel",
+  ownerPanelHeading: "Owner mode",
+  ownerDomainsAside: (n) => `${n} verified domain${n === 1 ? "" : "s"}`,
+  ownerPanelDesc:
+    "Your own domain blocked by a WAF 403? Prove ownership, allowlist CELAH's user agent in your own WAF, then run a deep scan: up to 20 sitemap pages, a larger asset inventory, and versions of already-detected plugins/themes. No login, no impersonation, no bypass — the permission comes from you as the owner. Verification lasts 30 days.",
+  ownerLoading: "Loading verified domains…",
+  ownerDomainLabel: "Your domain",
+  ownerFillDomain: "Enter your domain first, for example example.com.",
+  ownerCreateFailed: "The verification challenge could not be created.",
+  ownerCreating: "Creating…",
+  ownerCreateToken: "Create proof token",
+  ownerCreateAria: "Create an ownership verification token",
+  ownerHostNoteBefore: "Verify the exact host you will deep-scan (e.g. ",
+  ownerHostNoteAfter: " if that is your main host), not a different domain.",
+  ownerChallengeTitle: (domain) =>
+    `Prove ${domain} is yours — pick one method`,
+  ownerChallengeNote: (date) =>
+    `Single-use proof token, valid until ${date}. Creating a new token voids the previous one.`,
+  ownerChallengeFallbackDate: "7 days from now",
+  ownerStepDns: "1 · DNS TXT (strongest, no site changes needed)",
+  ownerDnsNameLabel: "TXT record name",
+  ownerDnsNameAria: "Copy the DNS TXT record name",
+  ownerDnsValueLabel: "TXT record value",
+  ownerDnsValueAria: "Copy the DNS TXT record value",
+  ownerStepFile: "2 · Well-known file",
+  ownerFileUrlLabel: "File URL",
+  ownerFileUrlAria: "Copy the verification file URL",
+  ownerFileBodyLabel: "File contents (token only)",
+  ownerFileBodyAria: "Copy the token for the verification file",
+  ownerStepMeta: "3 · Meta tag on the homepage",
+  ownerMetaTagLabel: "Paste into the homepage <head>",
+  ownerMetaAria: "Copy the verification meta tag",
+  copyWord: "Copy",
+  ownerCheckBtn: "Check verification",
+  ownerChecking: "Checking proof…",
+  ownerCheckAria: (domain) => `Check verification for ${domain}`,
+  ownerCheckNote:
+    "Checks are limited to one every 15 seconds so they do not burden your DNS and server. Matched proof can be removed after verification.",
+  ownerChecksAria: "Proof check results",
+  ownerVerifiedMsg: (domain, method, date) =>
+    `${domain} is verified as yours via ${method}, valid until ${date}. That proof token is now spent. You can deep-scan the domain.`,
+  ownerProofWord: "ownership proof",
+  ownerVerifiedFallbackDate: "30 days from now",
+  ownerCheckFirst: "Create a verification challenge from this browser first.",
+  ownerCheckFailed: "The verification check failed.",
+  ownerWafHeading: "WAF allowlist guide",
+  ownerWafIntro:
+    "CELAH always identifies itself honestly, including during a deep scan. So your WAF does not answer 403, create an allow/skip rule in your own WAF for exactly this user agent:",
+  ownerUaLabel: "CELAH's exact user agent",
+  ownerUaAria: "Copy the CELAH user agent",
+  ownerWafSteps: [
+    "Cloudflare: Security → WAF → Custom rules → field User-Agent equals the user agent above → action Skip (Managed rules / Bot Fight as you need), scoped to your verified hostname only.",
+    "Akamai / Imperva / Sucuri / other WAFs: create an allowlist rule matching the User-Agent header exactly, scoped to that hostname only.",
+    "Anyone can spoof a user agent, so never make this rule your only protection: keep rate limiting on and do not open admin paths just because of this UA. This rule is your permission for an honest scanner, not a secret key.",
+    "Once the rule is active, press Deep scan on your verified domain. If it still returns 403, the report stays partial and honest — CELAH will not impersonate a browser.",
+  ],
+  ownerSecretTitle: "Owner token (owner mode)",
+  ownerSecretDesc:
+    "Separate from the monitoring token. Anyone holding it can deep-scan and revoke verification for your domains — keep it to move to another browser, do not share it publicly. The server stores only its hash.",
+  ownerCopyToken: "Copy owner token",
+  ownerUseOtherToken: "Use a different owner token",
+  ownerHaveToken: "Already have an owner token? Use it in this browser",
+  ownerRestoreInvalid:
+    "That owner token could not be read. Paste the full token from the browser where verification was created.",
+  ownerRestoreApplied:
+    "Token applied. Verified domains for that token appear below; if empty, the token is wrong or no domain is verified yet.",
+  ownerExpiredLine: (date) =>
+    `Verification expired ${date} — prove ownership again to deep-scan.`,
+  ownerVerifiedWord: "✓ Verified owner",
+  ownerViaLine: (method, since, until) =>
+    `via ${method} · since ${since} · valid until ${until}`,
+  ownerDeepScan: "Deep scan",
+  ownerDeepScanAria: (domain) => `Deep scan ${domain}`,
+  ownerReverify: "Verify again",
+  ownerReverifyAria: (domain) => `Verify ${domain} again`,
+  ownerRevoke: "Revoke verification",
+  ownerRevokeAria: (domain) => `Revoke verification for ${domain}`,
+  ownerRevokeConfirmAria: (domain) => `Confirm revoking verification for ${domain}`,
+  ownerRevoking: "Revoking…",
+  ownerYesRevoke: "Yes, revoke",
+  ownerKeepVerified: "Keep verified",
+  ownerRevokeFailed: "Verification could not be revoked.",
 };
 
 export const STRINGS: Record<Lang, Strings> = { id, en };
