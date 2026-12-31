@@ -12,6 +12,7 @@ import * as schema from "../server/src/schema";
 import { parseTarget, type ScanResult } from "../server/src/scanner";
 import { badgeSvg } from "../client/src/reportExport";
 import { resolveDns, tlsProbe } from "./net";
+import { renderEnabled, renderPage } from "./render";
 import { SlidingWindowLimiter } from "./abuse";
 
 const envInt = (name: string, fallback: number) => {
@@ -111,6 +112,12 @@ CREATE TABLE IF NOT EXISTS ct_cache (
   fetched_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ct_cache_fetched_at_idx ON ct_cache (fetched_at);
+CREATE TABLE IF NOT EXISTS nvd_cache (
+  cache_key TEXT PRIMARY KEY,
+  response_json TEXT NOT NULL,
+  fetched_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nvd_cache_fetched_at_idx ON nvd_cache (fetched_at);
 `);
 
 const db = drizzle(sqlite, { schema });
@@ -135,15 +142,47 @@ function cleanupExpiredCtCache(): void {
     .query("DELETE FROM ct_cache WHERE fetched_at < ?")
     .run(Date.now() - 24 * 60 * 60 * 1000);
 }
+function cleanupExpiredNvdCache(): void {
+  sqlite
+    .query("DELETE FROM nvd_cache WHERE fetched_at < ?")
+    .run(Date.now() - 24 * 60 * 60 * 1000);
+}
 cleanupExpiredReports();
 cleanupExpiredChallenges();
 cleanupExpiredCtCache();
+cleanupExpiredNvdCache();
 setInterval(() => {
   cleanupExpiredReports();
   cleanupExpiredChallenges();
   cleanupExpiredCtCache();
+  cleanupExpiredNvdCache();
 }, 10 * 60 * 1000).unref?.();
-const actions = createActions({ db, resolveDns, tlsProbe });
+// Cache NVD SQLite 24 jam; render headless hanya bila operator
+// menyalakan CELAH_RENDER=1 (butuh Chromium sistem di image/host).
+const nvdCache = {
+  async get(key: string): Promise<string | null> {
+    const row = sqlite
+      .query("SELECT response_json, fetched_at FROM nvd_cache WHERE cache_key = ?")
+      .get(key) as { response_json: string; fetched_at: number } | null;
+    if (!row || Date.now() - row.fetched_at >= 24 * 60 * 60 * 1000) return null;
+    return row.response_json;
+  },
+  async set(key: string, value: string): Promise<void> {
+    sqlite
+      .query(
+        "INSERT INTO nvd_cache (cache_key, response_json, fetched_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(cache_key) DO UPDATE SET response_json = excluded.response_json, fetched_at = excluded.fetched_at",
+      )
+      .run(key, value, Date.now());
+  },
+};
+const actions = createActions({
+  db,
+  resolveDns,
+  tlsProbe,
+  nvdCache,
+  ...(renderEnabled() ? { renderPage } : {}),
+});
 
 // ---------- Perlindungan abuse publik ----------
 
@@ -522,7 +561,7 @@ const server = Bun.serve({
     const ip = clientIp(req, server);
     try {
       if (url.pathname === "/healthz") {
-        return json({ ok: true, service: "celah", activeScans, reportRetentionHours: REPORT_RETENTION_HOURS });
+        return json({ ok: true, service: "celah", activeScans, reportRetentionHours: REPORT_RETENTION_HOURS, render: renderEnabled() });
       }
       if (url.pathname === "/actions" && req.method === "POST") {
         const text = await req.text();
