@@ -39,6 +39,17 @@ Your choice is stored in your browser's localStorage.
 - **No-login domain monitoring** — save the stack as a baseline with a
   secret owner token; CELAH periodically re-checks advisory sources
   and sends a webhook only when a new CVE matches.
+- **Verified owner mode** — prove you own a domain (DNS TXT
+  `_celah-verify.<domain>`, `/.well-known/celah-verify.txt`, or a
+  `celah-verify` meta tag; single-use token, verification valid 30
+  days, secret owner token stays in your browser and only its hash is
+  stored server-side), allowlist CELAH's exact user agent
+  `CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)` in your
+  own WAF, then run a deep scan of your own domain: up to 20 sitemap
+  pages, a larger asset inventory, and versions of already-detected
+  plugins/themes only. No impersonation, no WAF bypass — the
+  permission comes from the owner, and verification can be revoked
+  any time.
 - **Dynamic badge** — an SVG status badge from the latest scan per
   domain or per report token, ready for a README/website.
 - **Public API** — a full scan in one endpoint for CI/CD and

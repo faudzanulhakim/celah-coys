@@ -38,6 +38,16 @@ tersimpan di localStorage browser.
 - **Pantauan domain tanpa login** — simpan stack sebagai baseline dengan
   token pemilik rahasia; CELAH memeriksa ulang ke sumber advisory secara
   berkala dan mengirim webhook hanya bila ada CVE baru yang cocok.
+- **Mode pemilik terverifikasi** — buktikan domain milikmu (DNS TXT
+  `_celah-verify.<domain>`, `/.well-known/celah-verify.txt`, atau meta
+  tag `celah-verify`; token sekali pakai, verifikasi berlaku 30 hari,
+  token pemilik rahasia tinggal di browser dan server hanya menyimpan
+  hash-nya), putihkan user agent persis CELAH
+  `CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)` di WAF-mu
+  sendiri, lalu scan dalam domainmu: sampai 20 halaman sitemap,
+  inventaris aset lebih besar, dan versi plugin/theme yang sudah
+  terdeteksi saja. Tanpa menyamar, tanpa bypass WAF — izinnya dari
+  pemilik, dan verifikasi bisa dicabut kapan pun.
 - **Badge dinamis** — SVG status dari scan terakhir per domain atau per
   token laporan, siap dipasang di README/website.
 - **API publik** — scan penuh satu endpoint untuk CI/CD dan integrasi,
