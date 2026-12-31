@@ -6,7 +6,7 @@ export const scans = sqliteTable("scans", {
   finalUrl: text("final_url"),
   status: text("status", { enum: ["running", "done", "error"] }).notNull(),
   stage: text("stage").notNull(),
-  verdict: text("verdict", { enum: ["bahaya", "kemungkinan", "aman", "belum"] }),
+  verdict: text("verdict", { enum: ["danger", "possible", "safe", "unverified"] }),
   dangerCount: integer("danger_count").notNull().default(0),
   possibleCount: integer("possible_count").notNull().default(0),
   error: text("error"),
@@ -20,17 +20,17 @@ export const scans = sqliteTable("scans", {
   finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
 });
 
-// Pantauan domain tanpa login: satu token pemilik rahasia per browser
-// menguasai daftar pantauannya. Baseline = hasil scan + ID temuan saat
-// pantauan dibuat; pemeriksaan berkala hanya mencocokkan ulang stack
-// tersimpan ke sumber advisory, tanpa scan ulang ke target.
+// No-login domain monitoring: one secret owner token per browser owns
+// its monitor list. Baseline = scan result + finding IDs when the
+// monitor was created; periodic checks only re-match the stored stack
+// against advisory sources, without rescanning the target.
 export const monitors = sqliteTable("monitors", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   target: text("target").notNull(),
   ownerToken: text("owner_token").notNull(),
   webhookUrl: text("webhook_url"),
   baselineJson: text("baseline_json").notNull(),
-  lastVerdict: text("last_verdict", { enum: ["bahaya", "kemungkinan", "aman", "belum"] }),
+  lastVerdict: text("last_verdict", { enum: ["danger", "possible", "safe", "unverified"] }),
   totalNewCount: integer("total_new_count").notNull().default(0),
   lastAlertJson: text("last_alert_json"),
   lastCheckedAt: integer("last_checked_at", { mode: "timestamp_ms" }),
@@ -43,10 +43,11 @@ export const monitors = sqliteTable("monitors", {
     .$defaultFn(() => new Date()),
 });
 
-// Mode pemilik terverifikasi tanpa login: tantangan verifikasi sekali
-// pakai terikat hash token pemilik rahasia browser + hash token bukti.
-// Token mentah tidak pernah disimpan di server. Bukti cocok -> baris
-// verified_domains berlaku 30 hari, bisa dicabut pemilik tokennya.
+// No-login verified-owner mode: a single-use verification challenge
+// bound to the hash of the browser's secret owner token + the hash of
+// the proof token. Raw tokens are never stored on the server. A matching
+// proof -> a verified_domains row valid for 30 days, revocable by the
+// token owner.
 export const ownerChallenges = sqliteTable("owner_challenges", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   domain: text("domain").notNull(),
@@ -80,9 +81,9 @@ export const kevCache = sqliteTable("kev_cache", {
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
 });
 
-// Cache hasil CT log crt.sh per domain registrable (24 jam): crt.sh
-// lambat dan mudah terbebani, jadi nama subdomain yang sudah terbaca
-// tidak diminta ulang tiap scan. Hanya hasil sukses yang di-cache.
+// Cache of crt.sh CT-log results per registrable domain (24 hours):
+// crt.sh is slow and easily overloaded, so subdomain names already read
+// are not requested again on every scan. Only successes are cached.
 export const ctCache = sqliteTable("ct_cache", {
   domain: text("domain").primaryKey(),
   namesJson: text("names_json").notNull(),
@@ -90,9 +91,9 @@ export const ctCache = sqliteTable("ct_cache", {
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
 });
 
-// Cache respons NVD API 2.0 per CPE+versi (24 jam): NVD membatasi
-// 5 request/30 detik tanpa API key, jadi hasil yang sama tidak
-// diminta ulang tiap scan. Hanya respons sukses yang di-cache.
+// Cache of NVD API 2.0 responses per CPE+version (24 hours): NVD allows
+// 5 requests/30 seconds without an API key, so the same result is not
+// requested again on every scan. Only successful responses are cached.
 export const nvdCache = sqliteTable("nvd_cache", {
   cacheKey: text("cache_key").primaryKey(),
   responseJson: text("response_json").notNull(),
