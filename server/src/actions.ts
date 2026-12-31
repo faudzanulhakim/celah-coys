@@ -197,6 +197,31 @@ const resultSchema = z.object({
       sourceMapsChecked: z.number(),
     })
     .nullable(),
+  publicSurface: z
+    .object({
+      robots: z.object({
+        present: z.boolean(), url: z.string().nullable(),
+        sitemaps: z.array(z.string()), disallowCount: z.number(),
+        allowCount: z.number(), crawlDelay: z.string().nullable(),
+      }).nullable(),
+      manifest: z.object({
+        present: z.boolean(), url: z.string().nullable(),
+        name: z.string().nullable(), shortName: z.string().nullable(),
+        display: z.string().nullable(), iconCount: z.number(),
+        themeColor: z.string().nullable(),
+      }).nullable(),
+      serviceWorker: z.object({ present: z.boolean(), url: z.string().nullable() }).nullable(),
+      faviconHash: z.object({
+        algorithm: z.literal("sha256"), hash: z.string(),
+        bytes: z.number(), contentType: z.string(),
+      }).nullable(),
+      sourceMaps: z.object({ count: z.number(), examples: z.array(z.string()) }),
+      apiReferences: z.array(z.object({
+        kind: z.enum(["rest", "graphql", "websocket"]),
+        method: z.string().nullable(), url: z.string(), source: z.string(),
+      })),
+    })
+    .nullable(),
   render: z
     .object({
       method: z.enum(["render-headless", "analisis-bundle"]),
@@ -225,6 +250,8 @@ const resultSchema = z.object({
           cdnWaf: z.array(z.string()),
           stack: z.array(z.string()),
           note: z.string().nullable(),
+          interesting: z.boolean().optional(),
+          interestReasons: z.array(z.string()).optional(),
         }),
       ),
       error: z.string().nullable(),
@@ -319,6 +346,7 @@ export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "tar
     cdnWaf: [],
     surfaceScore: null,
     bundleAnalysis: null,
+    publicSurface: null,
     render: null,
     subdomains: null,
     ...raw,
@@ -900,7 +928,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanSubdomains: defineAction({
-    description: "Tahap 4 scan CELAH: baca subdomain publik domain target dari CT log crt.sh (cache 24 jam), periksa permukaan ringan maks 20 teratas, gabungkan ke laporan. Kegagalan crt.sh tidak menggagalkan laporan utama.",
+    description: "Tahap 4 scan CELAH: baca subdomain publik domain target dari CT log crt.sh (cache 24 jam), periksa permukaan ringan maks 40 teratas, gabungkan ke laporan. Kegagalan crt.sh tidak menggagalkan laporan utama.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -978,10 +1006,13 @@ export function createActions(deps: ServiceDeps) {
             };
           } else {
             const shown = names.filter((n) => n !== host).slice(0, 50);
-            const checked = await checkSubdomainSurface(shown.slice(0, 20), deps.resolveDns);
-            const unchecked = shown.slice(20).map((name) => ({
+            const checked = await checkSubdomainSurface(shown.slice(0, 40), deps.resolveDns);
+            const unchecked = shown.slice(40).map((name) => ({
               name, checked: false, status: null, title: null, server: null,
               cdnWaf: [] as string[], stack: [] as string[],
+              interesting: /^(admin|login|auth|portal|dashboard|api|dev|staging|test|beta)\./i.test(name),
+              interestReasons: /^(admin|login|auth|portal|dashboard|api|dev|staging|test|beta)\./i.test(name)
+                ? ["nama subdomain sensitif tercatat di CT log"] : [] as string[],
               note: "Tercatat di CT log; permukaan ringannya belum dicek. Scan penuh untuk detailnya.",
             }));
             surface = {

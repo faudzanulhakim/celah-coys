@@ -203,6 +203,45 @@ export interface SubdomainEntry {
   cdnWaf: string[];
   stack: string[];
   note: string | null;
+  // Ditandai menarik dari fakta publik saja: hidup, stack berversi,
+  // atau judul publik admin/login. Bukan klaim kerentanan.
+  interesting?: boolean;
+  interestReasons?: string[];
+}
+
+// Permukaan file publik standar + referensi API yang dirujuk situs
+// sendiri. Referensi API hanya dicatat keberadaan/metodenya dari
+// HTML/bundle; endpoint-nya tidak dipanggil, tanpa payload, tanpa
+// introspeksi GraphQL.
+export interface ApiReference {
+  kind: "rest" | "graphql" | "websocket";
+  method: string | null;
+  url: string;
+  source: string;
+}
+
+export interface PublicSurface {
+  robots: {
+    present: boolean;
+    url: string | null;
+    sitemaps: string[];
+    disallowCount: number;
+    allowCount: number;
+    crawlDelay: string | null;
+  } | null;
+  manifest: {
+    present: boolean;
+    url: string | null;
+    name: string | null;
+    shortName: string | null;
+    display: string | null;
+    iconCount: number;
+    themeColor: string | null;
+  } | null;
+  serviceWorker: { present: boolean; url: string | null } | null;
+  faviconHash: { algorithm: "sha256"; hash: string; bytes: number; contentType: string } | null;
+  sourceMaps: { count: number; examples: string[] };
+  apiReferences: ApiReference[];
 }
 
 export interface SubdomainSurface {
@@ -244,6 +283,7 @@ export interface ScanResult {
   cdnWaf: CdnWafInfo[];
   surfaceScore: SurfaceScore | null;
   bundleAnalysis: BundleAnalysisInfo | null;
+  publicSurface: PublicSurface | null;
   render: RenderInfo | null;
   subdomains: SubdomainSurface | null;
   verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
@@ -282,6 +322,10 @@ export interface PartialScan {
   mixedContent: MixedContentInfo | null;
   cdnWaf: CdnWafInfo[];
   bundleAnalysis: BundleAnalysisInfo | null;
+  publicSurface?: PublicSurface | null;
+  // URL manifest/service worker yang dirujuk halaman (internal tahap 2).
+  manifestUrl?: string | null;
+  serviceWorkerUrl?: string | null;
   render?: RenderInfo | null;
   components: Component[];
   assetChecks: AssetCheck[];
@@ -541,6 +585,137 @@ export async function safeFetch(
   throw new ScanError("Terlalu banyak redirect dari target.");
 }
 
+// ---------- Permukaan file publik + referensi API ----------
+// Parser murni (tanpa jaringan): robots.txt, manifest, referensi API
+// yang dirujuk HTML/bundle sendiri. Referensi API hanya dicatat;
+// endpoint tidak dipanggil, tanpa payload/introspeksi.
+
+export function parseRobots(body: string, baseUrl: string): NonNullable<PublicSurface["robots"]> {
+  const sitemaps: string[] = [];
+  let disallowCount = 0;
+  let allowCount = 0;
+  let crawlDelay: string | null = null;
+  for (const line of body.split(/\r?\n/)) {
+    const m = line.match(/^\s*(sitemap|disallow|allow|crawl-delay)\s*:\s*(\S.*)?$/i);
+    if (!m) continue;
+    const key = m[1]!.toLowerCase();
+    const value = (m[2] ?? "").trim();
+    if (key === "sitemap" && value) {
+      try { sitemaps.push(new URL(value, baseUrl).toString()); } catch { /* abaikan */ }
+    } else if (key === "disallow" && value) disallowCount += 1;
+    else if (key === "allow" && value) allowCount += 1;
+    else if (key === "crawl-delay" && value) crawlDelay = value.slice(0, 20);
+  }
+  return {
+    present: true,
+    url: new URL("/robots.txt", baseUrl).toString(),
+    sitemaps: [...new Set(sitemaps)].slice(0, 10),
+    disallowCount, allowCount, crawlDelay,
+  };
+}
+
+export function parseManifest(body: string, url: string): NonNullable<PublicSurface["manifest"]> | null {
+  try {
+    const data = JSON.parse(body) as Record<string, unknown>;
+    if (!data || typeof data !== "object") return null;
+    const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 120) : null);
+    const icons = Array.isArray(data.icons) ? data.icons.length : 0;
+    if (!str(data.name) && !str(data.short_name) && icons === 0) return null;
+    return {
+      present: true, url,
+      name: str(data.name), shortName: str(data.short_name),
+      display: str(data.display), iconCount: icons,
+      themeColor: str(data.theme_color),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function cleanApiUrl(raw: string, base: URL): string | null {
+  try {
+    const u = new URL(raw, base);
+    if (u.protocol !== "http:" && u.protocol !== "https:" && u.protocol !== "ws:" && u.protocol !== "wss:") return null;
+    // Query dibuang: bisa memuat token; yang dicatat hanya host+path.
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+// Referensi API dari teks yang dirujuk situs sendiri (HTML/bundle).
+// Metode hanya dari pola panggilan yang terbaca (fetch/axios/XHR);
+// sisanya null. GraphQL dicatat keberadaannya, tidak diintrospeksi.
+export function extractApiReferences(text: string, baseUrl: string, source: string): ApiReference[] {
+  const base = new URL(baseUrl);
+  const out = new Map<string, ApiReference>();
+  const add = (kind: ApiReference["kind"], method: string | null, raw: string) => {
+    const url = cleanApiUrl(raw, base);
+    if (!url) return;
+    const key = `${kind}|${method ?? ""}|${url}`;
+    if (!out.has(key) && out.size < 30) out.set(key, { kind, method, url, source });
+  };
+  const classify = (raw: string): ApiReference["kind"] =>
+    /^wss?:/i.test(raw) ? "websocket" : /graphql/i.test(raw) ? "graphql" : "rest";
+  // fetch("...") / fetch('...', { method: "POST" })
+  for (const m of text.matchAll(/\bfetch\(\s*["'`]([^"'`\s]{2,300})["'`]([^)]{0,200})\)/g)) {
+    const raw = m[1]!;
+    if (!/(wss?:\/\/|graphql|\/api\/|\/rest\/|\/wp-json|^https?:\/\/api\.)/i.test(raw)) continue;
+    const method = m[2]?.match(/method\s*:\s*["']([A-Za-z]+)["']/)?.[1]?.toUpperCase() ?? "GET";
+    add(classify(raw), method, raw);
+  }
+  // axios.get/post/...("...") dan $.ajax({url:..., type:...})
+  for (const m of text.matchAll(/\baxios\.(get|post|put|patch|delete|head|options)\(\s*["'`]([^"'`\s]{2,300})["'`]/gi)) {
+    if (!/(graphql|\/api\/|\/rest\/|\/wp-json|^https?:\/\/api\.)/i.test(m[2]!)) continue;
+    add(classify(m[2]!), m[1]!.toUpperCase(), m[2]!);
+  }
+  for (const m of text.matchAll(/\$\.ajax\(\{[^}]{0,300}?url\s*:\s*["'`]([^"'`\s]{2,300})["'`]([^}]{0,200})\}/g)) {
+    const method = m[2]?.match(/(?:type|method)\s*:\s*["']([A-Za-z]+)["']/)?.[1]?.toUpperCase() ?? "GET";
+    add(classify(m[1]!), method, m[1]!);
+  }
+  // new WebSocket("wss://...")
+  for (const m of text.matchAll(/new\s+WebSocket\(\s*["'`](wss?:\/\/[^"'`\s]{2,300})["'`]/g)) {
+    add("websocket", null, m[1]!);
+  }
+  // Atribut/konfigurasi yang menunjuk endpoint API/GraphQL situs sendiri.
+  for (const m of text.matchAll(/["'`](\/(?:api|rest|graphql|wp-json)(?:\/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)?)["'`]/g)) {
+    add(classify(m[1]!), null, m[1]!);
+  }
+  for (const m of text.matchAll(/["'`](https?:\/\/[^"'`\s]{2,300}?\/(?:api|rest|graphql)(?:\/[^"'`\s]*)?)["'`]/g)) {
+    add(classify(m[1]!), null, m[1]!);
+  }
+  return [...out.values()];
+}
+
+export function mergeApiReferences(partial: PartialScan, refs: ApiReference[]): void {
+  partial.publicSurface ??= {
+    robots: null, manifest: null, serviceWorker: null,
+    faviconHash: null, sourceMaps: { count: 0, examples: [] }, apiReferences: [],
+  };
+  const seen = new Set(partial.publicSurface.apiReferences.map((r) => `${r.kind}|${r.method ?? ""}|${r.url}`));
+  for (const ref of refs) {
+    const key = `${ref.kind}|${ref.method ?? ""}|${ref.url}`;
+    if (!seen.has(key) && partial.publicSurface.apiReferences.length < 30) {
+      partial.publicSurface.apiReferences.push(ref);
+      seen.add(key);
+    }
+  }
+}
+
+// Peringkat subdomain menarik dari fakta publik saja.
+export function rankSubdomainInterest(entry: SubdomainEntry): { interesting: boolean; reasons: string[] } {
+  const reasons: string[] = [];
+  if (entry.checked && entry.status !== null && entry.status < 400) reasons.push(`hidup (HTTP ${entry.status})`);
+  if (entry.stack.some((x) => /\d+\.\d+/.test(x))) reasons.push("stack berversi terbaca");
+  if (entry.title && /\b(admin|login|sign in|dashboard|portal|wp-admin)\b/i.test(entry.title)) {
+    reasons.push("judul publik admin/login");
+  }
+  if (/^(admin|login|auth|portal|dashboard|api|dev|staging|test|beta)\./i.test(entry.name)) {
+    reasons.push("nama subdomain sensitif tercatat di CT log");
+  }
+  return { interesting: reasons.length > 0, reasons };
+}
+
 // ---------- Fingerprint tahap 1: halaman utama ----------
 
 // Katalog deteksi framework/library dari nama file & path aset.
@@ -605,6 +780,39 @@ const LIB_DEFS: LibDef[] = [
   { name: "Socket.IO", npm: "socket.io-client", kind: "library", tokens: ["socket.io-client", "socket.io"], bannerRx: /Socket\.IO (\d+\.\d+\.\d+)/ },
   { name: "Tailwind CSS", npm: "tailwindcss", kind: "library", tokens: ["tailwindcss", "tailwind"], bannerRx: /tailwindcss v(\d+\.\d+\.\d+)/, strictFile: true, cssOk: true },
   { name: "Font Awesome", npm: "@fortawesome/fontawesome-free", kind: "library", tokens: ["@fortawesome/fontawesome-free", "fontawesome", "font-awesome"], bannerRx: /Font Awesome Free (\d+\.\d+\.\d+)/, cssOk: true },
+  // Library modern + UI kit (token khas, bukan substring vendor polos)
+  { name: "TanStack Query", npm: "@tanstack/react-query", kind: "library", tokens: ["@tanstack/react-query", "@tanstack/vue-query", "react-query"] },
+  { name: "Zustand", npm: "zustand", kind: "library", tokens: ["zustand"], strictFile: true },
+  { name: "MobX", npm: "mobx", kind: "library", tokens: ["mobx"], strictFile: true },
+  { name: "RxJS", npm: "rxjs", kind: "library", tokens: ["rxjs"], strictFile: true },
+  { name: "Day.js", npm: "dayjs", kind: "library", tokens: ["dayjs"], bannerRx: /dayjs v?(\d+\.\d+\.\d+)/i },
+  { name: "date-fns", npm: "date-fns", kind: "library", tokens: ["date-fns"] },
+  { name: "Zod", npm: "zod", kind: "library", tokens: ["zod"], strictFile: true },
+  { name: "Framer Motion", npm: "framer-motion", kind: "library", tokens: ["framer-motion", "motion-dom"] },
+  { name: "AOS", npm: "aos", kind: "library", tokens: ["aos"], bannerRx: /AOS (\d+\.\d+\.\d+)/, strictFile: true, cssOk: true },
+  { name: "Splide", npm: "@splidejs/splide", kind: "library", tokens: ["@splidejs/splide", "splide"], cssOk: true },
+  { name: "Glide.js", npm: "@glidejs/glide", kind: "library", tokens: ["@glidejs/glide", "glide"], strictFile: true, cssOk: true },
+  { name: "Tippy.js", npm: "tippy.js", kind: "library", tokens: ["tippy.js", "tippyjs"], cssOk: true },
+  { name: "Flatpickr", npm: "flatpickr", kind: "library", tokens: ["flatpickr"], bannerRx: /flatpickr v(\d+\.\d+\.\d+)/i, cssOk: true },
+  { name: "Select2", npm: "select2", kind: "library", tokens: ["select2"], bannerRx: /Select2 (\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "DataTables", npm: "datatables.net", kind: "library", tokens: ["datatables.net", "jquery.dataTables", "datatables"], cssOk: true },
+  { name: "FullCalendar", npm: "@fullcalendar/core", kind: "library", tokens: ["@fullcalendar/core", "fullcalendar"], cssOk: true },
+  { name: "ECharts", npm: "echarts", kind: "library", tokens: ["echarts"], bannerRx: /ECharts (\d+\.\d+\.\d+)/ },
+  { name: "ApexCharts", npm: "apexcharts", kind: "library", tokens: ["apexcharts"], bannerRx: /ApexCharts v(\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "Highcharts", npm: "highcharts", kind: "library", tokens: ["highcharts"], bannerRx: /Highcharts (\d+\.\d+\.\d+)/ },
+  { name: "MapLibre GL", npm: "maplibre-gl", kind: "library", tokens: ["maplibre-gl"], cssOk: true },
+  { name: "OpenLayers", npm: "ol", kind: "library", tokens: ["openlayers", "ol"], strictFile: true, cssOk: true },
+  { name: "Monaco Editor", npm: "monaco-editor", kind: "library", tokens: ["monaco-editor", "vs/editor/editor.main"] },
+  { name: "CodeMirror", npm: "codemirror", kind: "library", tokens: ["codemirror"], bannerRx: /CodeMirror (\d+\.\d+\.\d+)/, cssOk: true },
+  { name: "Quill", npm: "quill", kind: "library", tokens: ["quill"], bannerRx: /Quill Editor v(\d+\.\d+\.\d+)/, strictFile: true, cssOk: true },
+  { name: "Plyr", npm: "plyr", kind: "library", tokens: ["plyr"], bannerRx: /Plyr (\d+\.\d+\.\d+)/, strictFile: true, cssOk: true },
+  { name: "Hls.js", npm: "hls.js", kind: "library", tokens: ["hls.js", "hlsjs"] },
+  { name: "PDF.js", npm: "pdfjs-dist", kind: "library", tokens: ["pdfjs-dist", "pdf.js", "pdf.worker"], cssOk: true },
+  { name: "SweetAlert2", npm: "sweetalert2", kind: "library", tokens: ["sweetalert2", "sweetalert"], cssOk: true },
+  { name: "Toastr", npm: "toastr", kind: "library", tokens: ["toastr"], strictFile: true, cssOk: true },
+  { name: "Parsley", npm: "parsleyjs", kind: "library", tokens: ["parsleyjs", "parsley"] },
+  { name: "Reveal.js", npm: "reveal.js", kind: "library", tokens: ["reveal.js", "revealjs"], cssOk: true },
+  { name: "Mermaid", npm: "mermaid", kind: "library", tokens: ["mermaid"], bannerRx: /mermaid (\d+\.\d+\.\d+)/i, strictFile: true },
 ];
 
 function escapeRx(s: string): string {
@@ -726,8 +934,103 @@ const HTML_MARKERS: {
   { rx: /class=["'][^"']*\bsf-toolbar\b|\/_wdt\//, name: "Symfony", kind: "framework", npm: null, evidence: "Toolbar profiler sf-toolbar/_wdt khas Symfony" },
   { rx: /YII_CSRF_TOKEN|\/yii\.js(\?|["'])/, name: "Yii", kind: "framework", npm: null, evidence: "Token YII_CSRF_TOKEN/aset yii.js khas Yii" },
   { rx: /id=["']__docusaurus["']/, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core", evidence: "Elemen #__docusaurus khas Docusaurus" },
+  { rx: /data-wf-page=|data-wf-site=/, name: "Webflow", kind: "cms", npm: null, evidence: "Atribut data-wf-page/data-wf-site khas Webflow" },
+  { rx: /static\.parastorage\.com|_wixCssStates|wix-warmup-data/, name: "Wix", kind: "cms", npm: null, evidence: "Aset static.parastorage.com/global Wix khas Wix" },
+  { rx: /static1\.squarespace\.com|Static\.SQUARESPACE_CONTEXT/, name: "Squarespace", kind: "cms", npm: null, evidence: "Aset static1.squarespace.com/SQUARESPACE_CONTEXT khas Squarespace" },
+  { rx: /framerusercontent\.com|data-framer-name=/, name: "Framer", kind: "cms", npm: null, evidence: "Aset framerusercontent.com/data-framer-name khas Framer" },
+  { rx: /wire:id=|livewire\.js|wire:snapshot/, name: "Laravel Livewire", kind: "framework", npm: null, evidence: "Atribut wire:id/wire:snapshot khas Laravel Livewire" },
+  { rx: /data-page=["']\{&quot;component&quot;/, name: "Inertia.js", kind: "framework", npm: "@inertiajs/core", evidence: "Atribut data-page JSON component khas Inertia.js" },
+  { rx: /data-phx-main|phx-click=/, name: "Phoenix LiveView", kind: "framework", npm: null, evidence: "Atribut data-phx-main/phx-click khas Phoenix LiveView" },
+  { rx: /_blazor\/|blazor\.webassembly\.js|blazor\.server\.js/, name: "Blazor", kind: "framework", npm: null, evidence: "Aset _blazor/blazor.*.js khas Blazor" },
+  { rx: /VAADIN\/|vaadin-[a-z-]+/, name: "Vaadin", kind: "framework", npm: null, evidence: "Aset VAADIN/komponen vaadin-* khas Vaadin" },
+  { rx: /\/typo3conf\/|typo3temp\//, name: "TYPO3", kind: "cms", npm: null, evidence: "Path typo3conf/typo3temp khas TYPO3" },
+  { rx: /\/umbraco\/|umbraco\.cms/i, name: "Umbraco", kind: "cms", npm: null, evidence: "Path /umbraco/ khas Umbraco" },
+  { rx: /\/etc\.clientlibs\/|cq\.designer/i, name: "Adobe Experience Manager", kind: "cms", npm: null, evidence: "Path /etc.clientlibs/ khas Adobe Experience Manager" },
+  { rx: /__NEXT_DATA__[^<]*"preview":true|contentful\.com\/spaces\//, name: "Contentful", kind: "cms", npm: null, evidence: "Referensi Contentful spaces API khas Contentful" },
+  { rx: /cdn\.sanity\.io\/(images|files)\//, name: "Sanity", kind: "cms", npm: null, evidence: "Aset cdn.sanity.io khas Sanity" },
+  { rx: /id=["']app["'][^>]*data-server-rendered|__INITIAL_STATE__/, name: "Vue SSR", kind: "framework", npm: "vue", evidence: "data-server-rendered/__INITIAL_STATE__ khas Vue SSR" },
+  { rx: /data-turbo-track|Turbo\.session/, name: "Hotwire Turbo", kind: "framework", npm: "@hotwired/turbo", evidence: "Atribut data-turbo-track khas Hotwire Turbo" },
+  { rx: /data-controller=["'][a-z-]+["'][^>]*data-action=/, name: "Stimulus", kind: "framework", npm: "@hotwired/stimulus", evidence: "Pasangan data-controller+data-action khas Stimulus" },
 ];
 
+
+// Layanan pihak ketiga terekspos: analytics, payment, chat, font,
+// captcha, peta, video, search, auth, realtime. Pola wajib khas
+// (host+path loader atau global unik), bukan nama vendor polos.
+// Versi tidak diklaim untuk layanan; statusnya belum terverifikasi.
+export interface ServiceDef { name: string; category: string; rx: RegExp; evidence: string }
+export const SERVICE_DEFS: ServiceDef[] = [
+  { name: "Google Tag Manager", category: "analytics", rx: /googletagmanager\.com\/gtm\.js\?id=GTM-/i, evidence: "Loader googletagmanager.com/gtm.js?id=GTM-*" },
+  { name: "Google Analytics", category: "analytics", rx: /googletagmanager\.com\/gtag\/js\?id=G-|google-analytics\.com\/(analytics|ga)\.js/i, evidence: "Loader gtag/js?id=G-* atau google-analytics.com/analytics.js" },
+  { name: "Meta Pixel", category: "analytics", rx: /connect\.facebook\.net\/[a-z_]+\/fbevents\.js|fbq\(\s*['"]init['"]/i, evidence: "Loader connect.facebook.net/fbevents.js / fbq('init')" },
+  { name: "TikTok Pixel", category: "analytics", rx: /analytics\.tiktok\.com\/i18n\/pixel|ttq\.load\(/i, evidence: "Loader analytics.tiktok.com/i18n/pixel" },
+  { name: "Hotjar", category: "analytics", rx: /static\.hotjar\.com\/c\/hotjar-|hjBootstrap/i, evidence: "Loader static.hotjar.com/c/hotjar-*" },
+  { name: "Microsoft Clarity", category: "analytics", rx: /clarity\.ms\/tag\//i, evidence: "Loader clarity.ms/tag/*" },
+  { name: "Mixpanel", category: "analytics", rx: /cdn\.mxpnl\.com\/libs\/mixpanel|mixpanel\.init\(/i, evidence: "Loader cdn.mxpnl.com/libs/mixpanel" },
+  { name: "Segment", category: "analytics", rx: /cdn\.segment\.com\/analytics\.js|analytics\.load\(["'][A-Za-z0-9]{10,}["']\)/i, evidence: "Loader cdn.segment.com/analytics.js" },
+  { name: "Amplitude", category: "analytics", rx: /cdn\.amplitude\.com\/(libs|script)\/|amplitude\.getInstance\(/i, evidence: "Loader cdn.amplitude.com" },
+  { name: "Plausible Analytics", category: "analytics", rx: /plausible\.io\/js\/(script|plausible)/i, evidence: "Loader plausible.io/js/script" },
+  { name: "Matomo", category: "analytics", rx: /matomo\.js|_paq\.push\(\[["']trackPageView/i, evidence: "Loader matomo.js/_paq trackPageView" },
+  { name: "Sentry", category: "monitoring", rx: /browser\.sentry-cdn\.com\/|Sentry\.init\(\{[^}]*dsn/i, evidence: "Loader browser.sentry-cdn.com / Sentry.init dsn" },
+  { name: "Bugsnag", category: "monitoring", rx: /d2wy8f7a9ursnm\.cloudfront\.net\/|Bugsnag\.start\(/i, evidence: "Loader Bugsnag cloudfront / Bugsnag.start" },
+  { name: "LogRocket", category: "monitoring", rx: /cdn\.logrocket\.io\/LogRocket|LogRocket\.init\(/i, evidence: "Loader cdn.logrocket.io/LogRocket" },
+  { name: "FullStory", category: "analytics", rx: /edge\.fullstory\.com\/s\/fs\.js|_fs_host/i, evidence: "Loader edge.fullstory.com/s/fs.js" },
+  { name: "Intercom", category: "chat", rx: /widget\.intercom\.io\/widget\/|Intercom\(\s*['"]boot['"]/i, evidence: "Loader widget.intercom.io/widget/*" },
+  { name: "Crisp", category: "chat", rx: /client\.crisp\.chat\/l\.js|\$crisp\.push/i, evidence: "Loader client.crisp.chat/l.js" },
+  { name: "Drift", category: "chat", rx: /js\.driftt\.com\/include\//i, evidence: "Loader js.driftt.com/include/*" },
+  { name: "Zendesk Chat", category: "chat", rx: /static\.zdassets\.com\/ekr\/snippet|zE\(\s*['"]webWidget['"]/i, evidence: "Loader static.zdassets.com/ekr/snippet" },
+  { name: "Tawk.to", category: "chat", rx: /embed\.tawk\.to\//i, evidence: "Loader embed.tawk.to/*" },
+  { name: "HubSpot", category: "marketing", rx: /js\.hs-scripts\.com\/|js\.hsforms\.net\//i, evidence: "Loader js.hs-scripts.com/js.hsforms.net" },
+  { name: "Stripe", category: "payment", rx: /js\.stripe\.com\/v3|Stripe\(\s*['"]pk_(live|test)_/i, evidence: "Loader js.stripe.com/v3" },
+  { name: "PayPal Checkout", category: "payment", rx: /paypal\.com\/sdk\/js\?client-id=/i, evidence: "Loader paypal.com/sdk/js?client-id=*" },
+  { name: "Midtrans Snap", category: "payment", rx: /app\.(sandbox\.)?midtrans\.com\/snap\/snap\.js|snap\.pay\(/i, evidence: "Loader app.midtrans.com/snap/snap.js" },
+  { name: "Xendit", category: "payment", rx: /js\.xendit\.co\/|checkout\.xendit\.co\//i, evidence: "Loader js.xendit.co/checkout.xendit.co" },
+  { name: "DOKU Checkout", category: "payment", rx: /jokul\.doku\.com\/jokul-checkout-js|checkout\.doku\.com\//i, evidence: "Loader jokul.doku.com/checkout.doku.com" },
+  { name: "reCAPTCHA", category: "captcha", rx: /google\.com\/recaptcha\/api\.js|grecaptcha\.render\(/i, evidence: "Loader google.com/recaptcha/api.js" },
+  { name: "hCaptcha", category: "captcha", rx: /js\.hcaptcha\.com\/1\/api\.js|hcaptcha\.render\(/i, evidence: "Loader js.hcaptcha.com/1/api.js" },
+  { name: "Cloudflare Turnstile", category: "captcha", rx: /challenges\.cloudflare\.com\/turnstile\/v0\/api\.js|cf-turnstile/i, evidence: "Loader challenges.cloudflare.com/turnstile" },
+  { name: "Google Fonts", category: "font", rx: /fonts\.googleapis\.com\/css2?\?family=/i, evidence: "Stylesheet fonts.googleapis.com/css?family=*" },
+  { name: "Adobe Fonts", category: "font", rx: /use\.typekit\.net\/[a-z0-9]+\.css/i, evidence: "Stylesheet use.typekit.net/*.css" },
+  { name: "Fontshare", category: "font", rx: /api\.fontshare\.com\/v2\/css\?f=/i, evidence: "Stylesheet api.fontshare.com/v2/css" },
+  { name: "jsDelivr CDN", category: "cdn-aset", rx: /cdn\.jsdelivr\.net\/(npm|gh)\//i, evidence: "Aset dari cdn.jsdelivr.net/npm|gh" },
+  { name: "unpkg CDN", category: "cdn-aset", rx: /unpkg\.com\/[a-z@][^\s"']*@\d/i, evidence: "Aset berversi dari unpkg.com" },
+  { name: "cdnjs", category: "cdn-aset", rx: /cdnjs\.cloudflare\.com\/ajax\/libs\//i, evidence: "Aset dari cdnjs.cloudflare.com/ajax/libs" },
+  { name: "Google Maps", category: "peta", rx: /maps\.googleapis\.com\/maps\/api\/js|maps\.google\.com\/maps\?/i, evidence: "Loader maps.googleapis.com/maps/api/js" },
+  { name: "Mapbox", category: "peta", rx: /api\.mapbox\.com\/mapbox-gl-js\/|mapboxgl\.accessToken/i, evidence: "Loader api.mapbox.com/mapbox-gl-js" },
+  { name: "YouTube Embed", category: "video", rx: /youtube(-nocookie)?\.com\/embed\//i, evidence: "Iframe youtube.com/embed/*" },
+  { name: "Vimeo Embed", category: "video", rx: /player\.vimeo\.com\/video\//i, evidence: "Iframe player.vimeo.com/video/*" },
+  { name: "Disqus", category: "komentar", rx: /[a-z0-9-]+\.disqus\.com\/embed\.js|disqus_config/i, evidence: "Loader *.disqus.com/embed.js" },
+  { name: "Algolia", category: "search", rx: /algolianet\.com|algoliasearch\(/i, evidence: "Endpoint algolianet.com/algoliasearch()" },
+  { name: "Firebase", category: "backend", rx: /firebasejs\/|firebaseapp\.com|initializeApp\(\{[^}]*apiKey/i, evidence: "SDK firebasejs/firebaseapp.com" },
+  { name: "Supabase", category: "backend", rx: /[a-z0-9]+\.supabase\.co\/(rest|auth|storage)\/v1\//i, evidence: "Endpoint *.supabase.co/rest|auth|storage/v1" },
+  { name: "Auth0", category: "auth", rx: /cdn\.auth0\.com\/js\/auth0|auth0\.WebAuth\(/i, evidence: "Loader cdn.auth0.com/js/auth0" },
+  { name: "Clerk", category: "auth", rx: /clerk\.[a-z0-9.-]+\/npm\/@clerk|data-clerk-/i, evidence: "Loader Clerk/data-clerk-*" },
+  { name: "OneSignal", category: "push", rx: /cdn\.onesignal\.com\/sdks\/|OneSignal\.init\(/i, evidence: "Loader cdn.onesignal.com/sdks" },
+  { name: "Pusher", category: "realtime", rx: /js\.pusher\.com\/\d+\.\d+\/pusher|new Pusher\(/i, evidence: "Loader js.pusher.com/*/pusher" },
+  { name: "Ably", category: "realtime", rx: /cdn\.ably\.com\/lib\/ably|new Ably\.Realtime\(/i, evidence: "Loader cdn.ably.com/lib/ably" },
+  { name: "Cloudinary", category: "media", rx: /res\.cloudinary\.com\/[a-z0-9_-]+\/(image|video)\/upload\//i, evidence: "Aset res.cloudinary.com/*/image/upload" },
+  { name: "imgix", category: "media", rx: /[a-z0-9-]+\.imgix\.net\/[^\s"']+\?[^\s"']*(auto=|w=|fit=)/i, evidence: "Aset *.imgix.net dengan parameter transformasi" },
+];
+
+// Deteksi murni layanan pihak ketiga dari HTML + URL aset (tanpa jaringan).
+export function detectServices(html: string, assetUrls: string[] = []): Component[] {
+  const haystack = `${html}\n${assetUrls.join("\n")}`;
+  const out: Component[] = [];
+  for (const def of SERVICE_DEFS) {
+    if (!def.rx.test(haystack)) continue;
+    out.push({
+      name: def.name,
+      kind: "script",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: `${def.evidence} (kategori ${def.category})`,
+      npmPackage: null,
+      note: "Layanan pihak ketiga terekspos; versi layanan tidak diumumkan, CVE tidak diklaim.",
+      checkedCve: false,
+    });
+  }
+  return out;
+}
 
 // Versi dari query string aset: ?ver= / ?version= pola x.y(.z(.w)) dan
 // ?v= hanya x.y.z penuh (v pendek terlalu sering cache-buster biasa).
@@ -1199,6 +1502,20 @@ const CDN_WAF_SIGNALS: { name: string; test: (h: Headers, server: string) => str
           ? "Banner/Via CloudFront terdeteksi"
           : null,
   },
+  { name: "Vercel", test: (h) => (h.get("x-vercel-id") || h.get("x-vercel-cache") ? "Header X-Vercel-* khas Vercel hadir" : null) },
+  { name: "Netlify", test: (h) => (h.get("x-nf-request-id") ? "Header X-Nf-Request-Id khas Netlify hadir" : null) },
+  { name: "GitHub Pages", test: (h, server) => (h.get("x-github-request-id") && /github\.com/i.test(server) ? "Header X-GitHub-Request-Id + Server: GitHub.com" : null) },
+  { name: "Firebase Hosting", test: (h) => (h.get("x-firebase-appcheck") || /firebase/i.test(h.get("x-served-by") ?? "") ? "Header khas Firebase Hosting hadir" : null) },
+  { name: "Azure CDN", test: (h) => (h.get("x-azure-ref") || h.get("x-azure-requestchain") ? "Header X-Azure-* khas Azure CDN hadir" : null) },
+  { name: "Google Cloud CDN", test: (h) => (/google/i.test(h.get("via") ?? "") && h.get("x-goog-generation") ? "Via Google + X-Goog-Generation khas Google Cloud CDN" : null) },
+  { name: "BunnyCDN", test: (h, server) => (h.get("cdn-pullzone") || /bunnycdn/i.test(server) ? "Header CDN-Pullzone/Server BunnyCDN hadir" : null) },
+  { name: "KeyCDN", test: (h, server) => (h.get("x-edge-location") && /keycdn/i.test(server) ? "Header X-Edge-Location + Server KeyCDN" : null) },
+  { name: "StackPath", test: (h) => (h.get("x-sp-url") || h.get("x-sp-waf") ? "Header X-SP-* khas StackPath hadir" : null) },
+  { name: "Edgio", test: (h) => (h.get("x-edgio-cache") || h.get("x-ec-debug") ? "Header X-Edgio-*/X-EC-Debug khas Edgio hadir" : null) },
+  { name: "Gcore CDN", test: (h, server) => (h.get("x-gcore-cache") || /gcore/i.test(server) ? "Header X-Gcore-Cache/Server Gcore hadir" : null) },
+  { name: "CDN77", test: (h, server) => (h.get("x-cdn77-cache") || /cdn77/i.test(server) ? "Header X-CDN77-Cache khas CDN77 hadir" : null) },
+  { name: "Alibaba Cloud CDN", test: (h) => (h.get("x-swift-cachetime") || h.get("ali-swift-global-savetime") ? "Header X-Swift-*/Ali-Swift-* khas Alibaba Cloud CDN hadir" : null) },
+  { name: "Tencent Cloud CDN", test: (h) => (h.get("x-nws-log-uuid") || h.get("x-cache-lookup") && h.get("x-cdn-forward") ? "Header X-NWS-Log-UUID khas Tencent Cloud CDN hadir" : null) },
 ];
 
 const CDN_CNAME_PATTERNS: { name: string; rx: RegExp }[] = [
@@ -1208,6 +1525,19 @@ const CDN_CNAME_PATTERNS: { name: string; rx: RegExp }[] = [
   { name: "Imperva", rx: /\.incapdns\.net\.?$/i },
   { name: "Sucuri", rx: /\.sucuri\.net\.?$/i },
   { name: "Cloudflare", rx: /\.cloudflare\.net\.?$/i },
+  { name: "Vercel", rx: /\.(vercel-dns\.com|vercel\.app)\.?$/i },
+  { name: "Netlify", rx: /\.netlify\.(app|global)\.?$/i },
+  { name: "GitHub Pages", rx: /\.github\.io\.?$/i },
+  { name: "Firebase Hosting", rx: /\.(firebaseapp\.com|web\.app)\.?$/i },
+  { name: "Azure CDN", rx: /\.(azureedge\.net|azurefd\.net)\.?$/i },
+  { name: "BunnyCDN", rx: /\.b-cdn\.net\.?$/i },
+  { name: "KeyCDN", rx: /\.kxcdn\.com\.?$/i },
+  { name: "StackPath", rx: /\.stackpathdns\.com\.?$/i },
+  { name: "Edgio", rx: /\.(edgecastcdn\.net|edgio\.net)\.?$/i },
+  { name: "Gcore CDN", rx: /\.gcdn\.co\.?$/i },
+  { name: "CDN77", rx: /\.cdn77\.org\.?$/i },
+  { name: "Alibaba Cloud CDN", rx: /\.(cdngslb\.com|kunlunaq\.com)\.?$/i },
+  { name: "Tencent Cloud CDN", rx: /\.(cdn\.dnsv1\.com|tencent-cloud\.net)\.?$/i },
 ];
 
 function upsertCdnWaf(partial: PartialScan, name: string, evidence: string): void {
@@ -1434,6 +1764,16 @@ const cookieSignals: { rx: RegExp; name: string; kind: Component["kind"]; eviden
   { rx: /ASP\.NET_SessionId/i, name: "ASP.NET", kind: "framework", evidence: "Cookie ASP.NET_SessionId" },
   { rx: /(?:^|[,;]\s*)_shopify_[ys]=/i, name: "Shopify", kind: "cms", evidence: "Cookie _shopify_y/_shopify_s" },
   { rx: /mage-cache-sessid/i, name: "Magento", kind: "cms", evidence: "Cookie mage-cache-sessid" },
+  { rx: /(?:^|[,;]\s*)PHPSESSID=/i, name: "PHP", kind: "runtime", evidence: "Cookie PHPSESSID khas sesi PHP" },
+  { rx: /(?:^|[,;]\s*)JSESSIONID=/i, name: "Java Servlet", kind: "runtime", evidence: "Cookie JSESSIONID khas Java Servlet" },
+  { rx: /(?:^|[,;]\s*)connect\.sid=/i, name: "Express", kind: "framework", evidence: "Cookie connect.sid khas Express/Node.js" },
+  { rx: /(?:^|[,;]\s*)_rails_session=/i, name: "Ruby on Rails", kind: "framework", evidence: "Cookie _rails_session" },
+  { rx: /(?:^|[,;]\s*)sessionid=/i, name: "Django", kind: "framework", evidence: "Cookie sessionid khas Django" },
+  { rx: /wordpress_logged_in_/i, name: "WordPress", kind: "cms", evidence: "Cookie wordpress_logged_in_*" },
+  { rx: /(?:^|[,;]\s*)PrestaShop-/i, name: "PrestaShop", kind: "cms", evidence: "Cookie PrestaShop-*" },
+  { rx: /(?:^|[,;]\s*)OCSESSID=/i, name: "OpenCart", kind: "cms", evidence: "Cookie OCSESSID khas OpenCart" },
+  { rx: /(?:^|[,;]\s*)MoodleSession=/i, name: "Moodle", kind: "cms", evidence: "Cookie MoodleSession" },
+  { rx: /(?:^|[,;]\s*)DokuWiki=/i, name: "DokuWiki", kind: "cms", evidence: "Cookie DokuWiki" },
 ];
 for (const sig of cookieSignals) {
   if (sig.rx.test(setCookie)) {
@@ -1538,6 +1878,10 @@ export async function stageFetchHomepage(
       mixedContent: null,
       cdnWaf: headerFp.cdnWaf,
       bundleAnalysis: null,
+      publicSurface: {
+        robots: null, manifest: null, serviceWorker: null,
+        faviconHash: null, sourceMaps: { count: 0, examples: [] }, apiReferences: [],
+      },
       components: headerFp.components,
       assetChecks: [],
       wpEvidence: [],
@@ -1559,6 +1903,7 @@ export async function stageFetchHomepage(
   // Favicon diambil server lewat jalur fetch tervalidasi dan disajikan dari
   // blob sendiri; browser penampil tidak pernah menghubungi host target.
   let faviconData: PartialScan["faviconData"] = null;
+  let faviconHash: PublicSurface["faviconHash"] = null;
   const iconTag = html.match(/<link\b[^>]*\brel=["'][^"']*icon[^"']*["'][^>]*>/i)?.[0];
   const iconHref = iconTag?.match(/\bhref=["']([^"']+)["']/i)?.[1];
   if (iconHref) {
@@ -1573,6 +1918,13 @@ export async function stageFetchHomepage(
             binary += String.fromCharCode(...icon.bytes.subarray(i, i + 8192));
           }
           faviconData = { base64: btoa(binary), contentType };
+          const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(icon.bytes));
+          faviconHash = {
+            algorithm: "sha256",
+            hash: Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""),
+            bytes: icon.bytes.byteLength,
+            contentType,
+          };
         }
       }
     } catch { faviconData = null; }
@@ -1604,6 +1956,20 @@ export async function stageFetchHomepage(
       { rx: /^VitePress\b/i, name: "VitePress", kind: "framework", npm: "vitepress" },
       { rx: /^Next\.js\b/i, name: "Next.js", kind: "framework", npm: "next" },
       { rx: /^Nuxt\b/i, name: "Nuxt", kind: "framework", npm: "nuxt" },
+      { rx: /^Webflow\b/i, name: "Webflow", kind: "cms", npm: null },
+      { rx: /^Eleventy\b/i, name: "Eleventy", kind: "framework", npm: "@11ty/eleventy" },
+      { rx: /^Hexo\b/i, name: "Hexo", kind: "framework", npm: "hexo" },
+      { rx: /^Pelican\b/i, name: "Pelican", kind: "framework", npm: null },
+      { rx: /^MkDocs\b/i, name: "MkDocs", kind: "framework", npm: null },
+      { rx: /^Sphinx\b/i, name: "Sphinx", kind: "framework", npm: null },
+      { rx: /^TYPO3\b/i, name: "TYPO3", kind: "cms", npm: null },
+      { rx: /^Craft CMS\b/i, name: "Craft CMS", kind: "cms", npm: null },
+      { rx: /^Statamic\b/i, name: "Statamic", kind: "cms", npm: null },
+      { rx: /^Grav\b/i, name: "Grav", kind: "cms", npm: null },
+      { rx: /^October CMS\b/i, name: "October CMS", kind: "cms", npm: null },
+      { rx: /^Concrete CMS\b/i, name: "Concrete CMS", kind: "cms", npm: null },
+      { rx: /^MediaWiki\b/i, name: "MediaWiki", kind: "cms", npm: null },
+      { rx: /^Moodle\b/i, name: "Moodle", kind: "cms", npm: null },
     ];
     const known = knownGen.find((k) => k.rx.test(generator.trim()));
     const genVersion = generator.match(/\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/)?.[0] ?? null;
@@ -1641,7 +2007,7 @@ export async function stageFetchHomepage(
   const assetUrls: { url: URL; tag: string; integrity: boolean; rel: string; module: boolean }[] = [];
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
-  while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < (deep ? 900 : 300)) {
+  while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < (deep ? 1200 : 500)) {
     const tag = tagMatch[0];
     const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
     if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
@@ -1712,6 +2078,14 @@ export async function stageFetchHomepage(
       { test: /\/static\/version\d+\//.test(path), name: "Magento", kind: "cms", npm: null, evidence: `Aset khas Magento: ${path}` },
       { test: path.includes("/content/themes/"), name: "Ghost", kind: "cms", npm: null, evidence: `Aset theme Ghost: ${path}` },
       { test: asset.url.hostname === "cdn.shopify.com", name: "Shopify", kind: "cms", npm: null, evidence: `Aset dari cdn.shopify.com: ${path}` },
+      { test: path.includes("/typo3conf/") || path.includes("/typo3temp/"), name: "TYPO3", kind: "cms", npm: null, evidence: `Aset khas TYPO3: ${path}` },
+      { test: path.includes("/etc.clientlibs/"), name: "Adobe Experience Manager", kind: "cms", npm: null, evidence: `Aset khas Adobe Experience Manager: ${path}` },
+      { test: path.includes("/_framer/") || asset.url.hostname === "framerusercontent.com", name: "Framer", kind: "cms", npm: null, evidence: `Aset khas Framer: ${path}` },
+      { test: asset.url.hostname === "static.parastorage.com", name: "Wix", kind: "cms", npm: null, evidence: `Aset dari static.parastorage.com: ${path}` },
+      { test: asset.url.hostname === "static1.squarespace.com", name: "Squarespace", kind: "cms", npm: null, evidence: `Aset dari static1.squarespace.com: ${path}` },
+      { test: path.includes("/livewire/") || path.includes("/vendor/livewire/"), name: "Laravel Livewire", kind: "framework", npm: null, evidence: `Aset khas Laravel Livewire: ${path}` },
+      { test: path.includes("/_blazor/"), name: "Blazor", kind: "framework", npm: null, evidence: `Aset khas Blazor: ${path}` },
+      { test: path.includes("/VAADIN/"), name: "Vaadin", kind: "framework", npm: null, evidence: `Aset khas Vaadin: ${path}` },
     ];
     const marker = pathMarkers.find((m) => m.test);
     if (marker) {
@@ -1743,7 +2117,7 @@ export async function stageFetchHomepage(
     }
 
     const isCss = asset.tag === "link" && (asset.rel.includes("stylesheet") || /\.css($|\?)/i.test(path));
-    if (isCss && cssCandidates.length < (deep ? 14 : 6) && !cssCandidates.includes(asset.url.toString())) {
+    if (isCss && cssCandidates.length < (deep ? 20 : 10) && !cssCandidates.includes(asset.url.toString())) {
       cssCandidates.push(asset.url.toString());
     }
 
@@ -1771,7 +2145,7 @@ export async function stageFetchHomepage(
         });
         // Banner file menguatkan versi (dan bisa memberi versi yang belum ada).
         const queued = assetChecks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
-        if (!queued && lib.bannerRx && assetChecks.filter((a) => a.type === "js-banner").length < (deep ? 32 : 14)) {
+        if (!queued && lib.bannerRx && assetChecks.filter((a) => a.type === "js-banner").length < (deep ? 48 : 24)) {
           assetChecks.push({ type: "js-banner", url: asset.url.toString(), componentName: lib.name });
         }
         break;
@@ -1820,7 +2194,7 @@ export async function stageFetchHomepage(
   }
   // Banner di CSS terkompilasi (Tailwind/Bootstrap/Font Awesome) diperiksa
   // tahap 2; maksimal 3 berkas CSS pertama yang dirujuk.
-  for (const url of cssCandidates.slice(0, deep ? 8 : 3)) {
+  for (const url of cssCandidates.slice(0, deep ? 12 : 6)) {
     assetChecks.push({ type: "css-banner", url, componentName: "" });
   }
 
@@ -1844,7 +2218,7 @@ export async function stageFetchHomepage(
   }
   for (const [url] of [...bundleCandidates.entries()]
     .sort((a, b) => b[1] - a[1])
-    .slice(0, deep ? 12 : 6)) {
+    .slice(0, deep ? 16 : 10)) {
     assetChecks.push({ type: "js-bundle", url, componentName: "" });
   }
 
@@ -1860,7 +2234,7 @@ export async function stageFetchHomepage(
     .map((m) => m[1] ?? "")
     .filter((body) => body.length > 2000)
     .sort((a, b) => b.length - a.length)
-    .slice(0, 3);
+    .slice(0, 5);
   for (const body of inlineScripts) {
     analyzeBundleBody({ components }, body.slice(0, 524_288), "script inline halaman utama");
     bundleAnalysis.inlineChecked += 1;
@@ -1889,7 +2263,7 @@ export async function stageFetchHomepage(
     }
   }
 
-  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 40 : 12)) {
+  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 40 : 20)) {
     upsertComponent(components, {
       name: `Plugin ${prettySlug(slug)}`,
       kind: "plugin",
@@ -1909,7 +2283,7 @@ export async function stageFetchHomepage(
       componentName: `Plugin ${prettySlug(slug)}`,
     });
   }
-  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 12 : 4)) {
+  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 12 : 8)) {
     upsertComponent(components, {
       name: `Theme ${prettySlug(slug)}`,
       kind: "theme",
@@ -1930,7 +2304,7 @@ export async function stageFetchHomepage(
     });
   }
 
-  for (const [host, info] of [...thirdParty.entries()].slice(0, deep ? 25 : 10)) {
+  for (const [host, info] of [...thirdParty.entries()].slice(0, deep ? 40 : 20)) {
     upsertComponent(components, {
       name: host,
       kind: "script",
@@ -1952,7 +2326,7 @@ export async function stageFetchHomepage(
   // readme/header WordPress; total dibatasi agar scan tetap cepat.
   const checkRank = (a: AssetCheck) =>
     a.type === "js-banner" ? 0 : a.type === "js-bundle" ? 1 : a.type === "css-banner" ? 2 : a.type === "wp-json" || a.type === "wp-feed" ? 4 : 3;
-  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, deep ? 76 : 30);
+  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, deep ? 110 : 48);
   // Mixed content: subresource http:// di halaman https (script, style,
   // gambar, iframe, media). Tautan <a> bukan mixed content, tidak dihitung.
   let mixedContent: MixedContentInfo | null = null;
@@ -1973,6 +2347,36 @@ export async function stageFetchHomepage(
     }
     mixedContent = { count: mixed.size, examples: [...mixed].slice(0, 5) };
   }
+  // Layanan pihak ketiga + referensi API dari HTML/aset yang dirujuk
+  // situs sendiri. Manifest/service worker hanya yang dirujuk halaman.
+  for (const svc of detectServices(html, assetUrls.map((a) => a.url.toString()))) {
+    upsertComponent(components, svc);
+  }
+  const manifestTag = html.match(/<link\b[^>]*\brel=["']manifest["'][^>]*>/i)?.[0];
+  const manifestHref = manifestTag?.match(/\bhref=["']([^"']+)["']/i)?.[1] ?? null;
+  let manifestUrl: string | null = null;
+  if (manifestHref) {
+    try {
+      const u = new URL(manifestHref, finalUrl);
+      if (u.protocol === "http:" || u.protocol === "https:") manifestUrl = u.toString();
+    } catch { manifestUrl = null; }
+  }
+  const swRef = html.match(/navigator\.serviceWorker\.register\(\s*["'`]([^"'`]+)["'`]/)?.[1] ?? null;
+  let serviceWorkerUrl: string | null = null;
+  if (swRef) {
+    try {
+      const u = new URL(swRef, finalUrl);
+      if (u.protocol === "http:" || u.protocol === "https:") serviceWorkerUrl = u.toString();
+    } catch { serviceWorkerUrl = null; }
+  }
+  const publicSurface: PublicSurface = {
+    robots: null,
+    manifest: null,
+    serviceWorker: serviceWorkerUrl ? { present: false, url: serviceWorkerUrl } : null,
+    faviconHash,
+    sourceMaps: { count: 0, examples: [] },
+    apiReferences: extractApiReferences(html, page.url, "halaman utama"),
+  };
   return {
     target: target.hostname,
     ownerVerified: opts?.ownerVerified ?? null,
@@ -2003,6 +2407,9 @@ export async function stageFetchHomepage(
     mixedContent,
     cdnWaf: headerFp.cdnWaf,
     bundleAnalysis,
+    publicSurface,
+    manifestUrl,
+    serviceWorkerUrl,
     components,
     assetChecks: trimmedChecks,
     wpEvidence,
@@ -2032,14 +2439,27 @@ async function runAssetChecks(partial: PartialScan, checks: AssetCheck[], resolv
           partial.bundleAnalysis ??= { method: "analisis-bundle", bundlesChecked: 0, inlineChecked: 0, sourceMapsChecked: 0 };
           partial.bundleAnalysis.bundlesChecked += 1;
           analyzeBundleBody(partial, res.body, url.pathname);
+          mergeApiReferences(partial, extractApiReferences(res.body, url.toString(), `bundle ${url.pathname}`));
+          for (const svc of detectServices(res.body.slice(0, 262_144))) {
+            upsertComponent(partial.components, svc);
+          }
           const mapRef = [...res.body.matchAll(/sourceMappingURL=([^\s"']+)/g)].pop()?.[1];
-          if (mapRef && !mapRef.startsWith("data:") && partial.bundleAnalysis.sourceMapsChecked < 3) {
+          if (mapRef && !mapRef.startsWith("data:") && partial.bundleAnalysis.sourceMapsChecked < 6) {
             try {
               const mapUrl = new URL(mapRef, url);
               if (mapUrl.hostname === url.hostname && (mapUrl.protocol === "http:" || mapUrl.protocol === "https:")) {
                 partial.bundleAnalysis.sourceMapsChecked += 1;
                 const mapRes = await safeFetch(mapUrl, resolve, { maxBytes: 1_600_000, timeoutMs: 10_000, maxRedirects: 3 });
-                if (mapRes.status < 400) analyzeSourceMapBody(partial, mapRes.body, mapUrl.pathname);
+                if (mapRes.status < 400) {
+                  analyzeSourceMapBody(partial, mapRes.body, mapUrl.pathname);
+                  mergeApiReferences(partial, []);
+                  if (partial.publicSurface) {
+                    partial.publicSurface.sourceMaps.count += 1;
+                    if (partial.publicSurface.sourceMaps.examples.length < 6) {
+                      partial.publicSurface.sourceMaps.examples.push(mapUrl.pathname);
+                    }
+                  }
+                }
               }
             } catch { /* source map gagal diambil: hasil bundle tetap dipakai */ }
           }
@@ -2153,7 +2573,7 @@ function fingerprintExtraPage(
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
   let seen = 0;
-  while ((tagMatch = tagRx.exec(html)) !== null && seen < (deep ? 900 : 300)) {
+  while ((tagMatch = tagRx.exec(html)) !== null && seen < (deep ? 1200 : 500)) {
     const tag = tagMatch[0];
     const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
     if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
@@ -2202,7 +2622,7 @@ function fingerprintExtraPage(
         checkedCve: false,
       });
       const queued = checks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
-      if (!queued && lib.bannerRx && checks.filter((a) => a.type === "js-banner").length < (deep ? 14 : 6)) {
+      if (!queued && lib.bannerRx && checks.filter((a) => a.type === "js-banner").length < (deep ? 24 : 12)) {
         checks.push({ type: "js-banner", url: asset.toString(), componentName: lib.name });
       }
       break;
@@ -2221,7 +2641,7 @@ function fingerprintExtraPage(
       checkedCve: false,
     });
   }
-  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 24 : 8)) {
+  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 24 : 12)) {
     const name = `Plugin ${prettySlug(slug)}`;
     const isNew = !partial.components.some((c) => c.name === name && c.kind === "plugin");
     upsertComponent(partial.components, {
@@ -2236,7 +2656,7 @@ function fingerprintExtraPage(
       checks.push({ type: "wp-readme", url: new URL(`/wp-content/plugins/${slug}/readme.txt`, pageUrl).toString(), componentName: name });
     }
   }
-  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 8 : 3)) {
+  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 8 : 6)) {
     const name = `Theme ${prettySlug(slug)}`;
     const isNew = !partial.components.some((c) => c.name === name && c.kind === "theme");
     upsertComponent(partial.components, {
@@ -2314,7 +2734,7 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
         const children = pageLocs
           .map((u) => { try { return new URL(u); } catch { return null; } })
           .filter((u): u is URL => u !== null && u.hostname === finalUrl.hostname)
-          .slice(0, deep ? 6 : 2);
+          .slice(0, deep ? 10 : 4);
         pageLocs = [];
         extraFetches += children.length;
         await Promise.all(children.map(async (child) => {
@@ -2366,7 +2786,7 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
     }
     // Maksimal 4 halaman publik (20 scan dalam pemilik), tersebar dari
     // daftar agar tidak hanya satu rubrik.
-    const maxPages = deep ? 20 : 4;
+    const maxPages = deep ? 30 : 8;
     const picks: URL[] = [];
     if (candidates.length > 0) {
       const step = Math.max(1, Math.floor(candidates.length / maxPages));
@@ -2385,14 +2805,82 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
         const checks = fingerprintExtraPage(partial, res.body, new URL(res.url));
         if (checks.length > 0) {
           extraFetches += checks.length;
-          await runAssetChecks(partial, checks.slice(0, deep ? 24 : 10), resolve);
+          await runAssetChecks(partial, checks.slice(0, deep ? 32 : 16), resolve);
         }
       } catch { /* halaman sitemap gagal: lewati */ }
       }));
     }
   }
   })();
-  await Promise.all([securityTask, sitemapTask]);
+  const publicFilesTask = (async () => {
+    if (partial.httpStatus === 429) return;
+    partial.publicSurface ??= {
+      robots: null, manifest: null, serviceWorker: null,
+      faviconHash: null, sourceMaps: { count: 0, examples: [] }, apiReferences: [],
+    };
+    const surface = partial.publicSurface;
+    // robots.txt standar: dibaca apa adanya (sitemap yang diumumkan,
+    // hitungan aturan), bukan dipakai menebak path terlarang.
+    try {
+      extraFetches += 1;
+      const robots = await safeFetch(new URL("/robots.txt", finalUrl), resolve, {
+        maxBytes: 131_072, timeoutMs: 8_000, maxRedirects: 3,
+      });
+      if (robots.status < 400 && !/<html[\s>]/i.test(robots.body.slice(0, 512))) {
+        surface.robots = parseRobots(robots.body, finalUrl.toString());
+      } else {
+        surface.robots = {
+          present: false, url: null, sitemaps: [],
+          disallowCount: 0, allowCount: 0, crawlDelay: null,
+        };
+      }
+    } catch {
+      surface.robots = {
+        present: false, url: null, sitemaps: [],
+        disallowCount: 0, allowCount: 0, crawlDelay: null,
+      };
+    }
+    // Manifest: yang dirujuk halaman, atau lokasi standar
+    // /manifest.webmanifest bila halaman tidak merujuknya.
+    const manifestCandidates = partial.manifestUrl
+      ? [partial.manifestUrl]
+      : [new URL("/manifest.webmanifest", finalUrl).toString()];
+    for (const candidate of manifestCandidates) {
+      try {
+        extraFetches += 1;
+        const res = await safeFetch(new URL(candidate), resolve, {
+          maxBytes: 131_072, timeoutMs: 8_000, maxRedirects: 3,
+        });
+        if (res.status < 400) {
+          const parsed = parseManifest(res.body, res.url);
+          if (parsed) { surface.manifest = parsed; break; }
+        }
+      } catch { /* manifest tidak terbaca: jujur kosong di bawah */ }
+    }
+    surface.manifest ??= {
+      present: false, url: partial.manifestUrl ?? null, name: null,
+      shortName: null, display: null, iconCount: 0, themeColor: null,
+    };
+    // Service worker hanya yang dirujuk halaman sendiri.
+    if (partial.serviceWorkerUrl) {
+      try {
+        extraFetches += 1;
+        const res = await safeFetch(new URL(partial.serviceWorkerUrl), resolve, {
+          maxBytes: 262_144, timeoutMs: 8_000, maxRedirects: 3,
+        });
+        surface.serviceWorker = {
+          present: res.status < 400 && !/<html[\s>]/i.test(res.body.slice(0, 512)),
+          url: partial.serviceWorkerUrl,
+        };
+        if (surface.serviceWorker.present) {
+          mergeApiReferences(partial, extractApiReferences(res.body, res.url, "service worker yang dirujuk"));
+        }
+      } catch {
+        surface.serviceWorker = { present: false, url: partial.serviceWorkerUrl };
+      }
+    }
+  })();
+  await Promise.all([securityTask, sitemapTask, publicFilesTask]);
   partial.assetChecksCount = (partial.assetChecksCount ?? 0) + extraFetches;
 }
 
@@ -3564,7 +4052,7 @@ export async function stageMatchCves(
 
   if (partial.deepScan && partial.ownerVerified) {
     notes.push(
-      `Scan dalam mode pemilik terverifikasi (${partial.ownerVerified.domain}, bukti ${partial.ownerVerified.method}): inventaris aset lebih besar dan sampai 20 halaman sitemap diperiksa atas izin pemilik domain. User agent tetap jujur "${UA}", tanpa menyamar, tanpa bypass WAF, tanpa brute force, dan versi plugin/theme hanya dari slug yang sudah terdeteksi di HTML.`,
+      `Scan dalam mode pemilik terverifikasi (${partial.ownerVerified.domain}, bukti ${partial.ownerVerified.method}): inventaris aset lebih besar dan sampai 30 halaman sitemap diperiksa atas izin pemilik domain. User agent tetap jujur "${UA}", tanpa menyamar, tanpa bypass WAF, tanpa brute force, dan versi plugin/theme hanya dari slug yang sudah terdeteksi di HTML.`,
     );
   }
   if (partial.render?.rendered) {
@@ -3609,6 +4097,7 @@ export async function stageMatchCves(
     cdnWaf: partial.cdnWaf ?? [],
     surfaceScore: computeSurfaceScore(partial),
     bundleAnalysis: partial.bundleAnalysis ?? null,
+    publicSurface: partial.publicSurface ?? null,
     render: partial.render ?? null,
     subdomains: null,
     verdict,
@@ -3658,6 +4147,7 @@ export async function rematchStoredStack(
     mixedContent: baseline.mixedContent ?? null,
     cdnWaf: baseline.cdnWaf ?? [],
     bundleAnalysis: baseline.bundleAnalysis ?? null,
+    publicSurface: baseline.publicSurface ?? null,
     render: baseline.render ?? null,
     components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
     assetChecks: [],
@@ -3852,7 +4342,7 @@ async function checkOneSubdomain(name: string, resolve: DnsResolver): Promise<Su
     entry.cdnWaf = headerFp.cdnWaf.map((c) => c.name);
     const stack: string[] = [];
     const pushStack = (label: string) => {
-      if (label && !stack.includes(label) && stack.length < 6) stack.push(label);
+      if (label && !stack.includes(label) && stack.length < 8) stack.push(label);
     };
     for (const c of headerFp.components) {
       if (c.kind !== "script") pushStack(c.version ? `${c.name} ${c.version}` : c.name);
@@ -3881,7 +4371,7 @@ async function checkOneSubdomain(name: string, resolve: DnsResolver): Promise<Su
     const refRx = /<(?:script|link)\b[^>]*\b(?:src|href)=["']([^"']+)["']/gi;
     let refMatch: RegExpExecArray | null;
     let seen = 0;
-    while ((refMatch = refRx.exec(html)) !== null && seen < 120 && stack.length < 6) {
+    while ((refMatch = refRx.exec(html)) !== null && seen < 120 && stack.length < 8) {
       seen += 1;
       let path = "";
       try { path = new URL(refMatch[1]!, page.url).pathname.toLowerCase(); } catch { continue; }
@@ -3911,9 +4401,15 @@ export async function checkSubdomainSurface(
   resolve: DnsResolver,
 ): Promise<SubdomainEntry[]> {
   const entries: SubdomainEntry[] = [];
-  // Per batch 5 agar sopan ke infrastruktur pemilik domain.
-  for (let start = 0; start < names.length; start += 5) {
-    entries.push(...(await Promise.all(names.slice(start, start + 5).map((n) => checkOneSubdomain(n, resolve)))));
+  // Per batch 8 agar sopan ke infrastruktur pemilik domain.
+  for (let start = 0; start < names.length; start += 8) {
+    entries.push(...(await Promise.all(names.slice(start, start + 8).map((n) => checkOneSubdomain(n, resolve)))));
   }
-  return entries;
+  for (const entry of entries) {
+    const interest = rankSubdomainInterest(entry);
+    entry.interesting = interest.interesting;
+    entry.interestReasons = interest.reasons;
+  }
+  // Yang menarik tampil dulu, urutan CT dipertahankan di dalam kelompok.
+  return entries.sort((a, b) => Number(b.interesting ?? false) - Number(a.interesting ?? false));
 }
