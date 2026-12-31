@@ -1,14 +1,19 @@
 // Test CELAH tanpa jaringan: fixture HTML lokal + mock fetch advisory.
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  CELAH_USER_AGENT,
   computeSurfaceScore,
   detectCdnWaf,
+  fileProofMatches,
+  metaProofMatches,
   parseCookies,
   parseEmailAuth,
+  parseOwnerDomain,
   parseTarget,
   safeFetch,
   stageFetchHomepage,
   stageMatchCves,
+  txtProofMatches,
   versionFromQuery,
   type PartialScan,
 } from "../server/src/scanner";
@@ -324,5 +329,47 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
     const score = computeSurfaceScore(partial);
     expect(score.score).toBeGreaterThanOrEqual(0);
     expect(score.items.length).toBeGreaterThan(0);
+  });
+});
+
+describe("bukti kepemilikan mode pemilik (tanpa jaringan)", () => {
+  const token = "a".repeat(64);
+
+  test("DNS TXT: hanya celah-verify=<token persis> yang cocok", () => {
+    expect(txtProofMatches([`celah-verify=${token}`], token)).toBe(true);
+    expect(txtProofMatches([`  celah-verify=${token.toUpperCase()}  `], token)).toBe(true);
+    expect(txtProofMatches(["v=spf1 -all", `celah-verify=${"b".repeat(64)}`], token)).toBe(false);
+    expect(txtProofMatches([`celah-verify=${token} ekstra`], token)).toBe(false);
+    expect(txtProofMatches([], token)).toBe(false);
+  });
+
+  test("file well-known: token saja atau celah-verify=<token> per baris", () => {
+    expect(fileProofMatches(`${token}\n`, token)).toBe(true);
+    expect(fileProofMatches(`celah-verify=${token}`, token)).toBe(true);
+    expect(fileProofMatches(`baris lain\n${token}\n`, token)).toBe(true);
+    expect(fileProofMatches(`token saya ${token}`, token)).toBe(false);
+    expect(fileProofMatches("b".repeat(64), token)).toBe(false);
+    expect(fileProofMatches("", token)).toBe(false);
+  });
+
+  test("meta tag: name celah-verify + content token persis", () => {
+    expect(metaProofMatches(`<meta name="celah-verify" content="${token}">`, token)).toBe(true);
+    expect(metaProofMatches(`<meta content='${token}' name='celah-verify'>`, token)).toBe(true);
+    expect(metaProofMatches(`<meta name="celah-verify" content="${"b".repeat(64)}">`, token)).toBe(false);
+    expect(metaProofMatches(`<meta name="description" content="${token}">`, token)).toBe(false);
+    expect(metaProofMatches(`<p>${token}</p>`, token)).toBe(false);
+  });
+
+  test("parseOwnerDomain: domain saja, bukan IP/port/localhost", () => {
+    expect(parseOwnerDomain("example.com")).toBe("example.com");
+    expect(parseOwnerDomain("https://www.Example.com/path")).toBe("www.example.com");
+    expect(() => parseOwnerDomain("93.184.216.34")).toThrow();
+    expect(() => parseOwnerDomain("example.com:8443")).toThrow();
+    expect(() => parseOwnerDomain("localhost")).toThrow();
+    expect(() => parseOwnerDomain("192.168.1.1")).toThrow();
+  });
+
+  test("user agent panduan WAF adalah UA mandiri persis", () => {
+    expect(CELAH_USER_AGENT).toBe("CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)");
   });
 });
