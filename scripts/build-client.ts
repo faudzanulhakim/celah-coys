@@ -1,6 +1,6 @@
-// Build client CELAH mandiri: Bun.build untuk JS + font CSS,
-// Tailwind CLI untuk theme.css, lalu index.html digenerate dengan
-// nama aset ber-hash.
+// Build the standalone CELAH client: Bun.build for JS + font CSS, the
+// Tailwind CLI for theme.css, then generate index.html with hashed
+// asset names.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -28,12 +28,12 @@ if (!result.success) {
 const jsFile = result.outputs.find((o) => o.path.endsWith(".js"));
 const cssFiles = result.outputs.filter((o) => o.path.endsWith(".css"));
 if (!jsFile) {
-  console.error("Bundle JS tidak dihasilkan.");
+  console.error("JS bundle was not produced.");
   process.exit(1);
 }
 
-// Tailwind v4: theme.css adalah sumber token + utility scan otomatis
-// dari file sumber di repo.
+// Tailwind v4: theme.css is the token source + automatic utility scan
+// over the source files in the repo.
 const tailwind = Bun.spawnSync(
   [
     join(root, "node_modules", ".bin", "tailwindcss"),
@@ -46,7 +46,7 @@ const tailwind = Bun.spawnSync(
   { cwd: root, stdout: "inherit", stderr: "inherit" },
 );
 if (!tailwind.success) {
-  console.error("Build Tailwind gagal.");
+  console.error("Tailwind build failed.");
   process.exit(1);
 }
 
@@ -58,4 +58,4 @@ const assetTags = [
 
 const template = readFileSync(join(root, "client", "index.html"), "utf8");
 writeFileSync(join(outDir, "index.html"), template.replace("<!--ASSETS-->", assetTags));
-console.log(`Client terbangun: dist/client/index.html + ${result.outputs.length} aset`);
+console.log(`Client built: dist/client/index.html + ${result.outputs.length} assets`);
