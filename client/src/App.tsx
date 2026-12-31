@@ -4,6 +4,10 @@ import { api, type Actions, type ApiResponse } from "./api";
 import { badgeMarkdown, badgeStatusText, badgeSvg, buildReportPdf } from "./reportExport";
 import { localeFor, useLang, type Lang, type Strings } from "./i18n";
 import {
+  normalizeConfidence, normalizeSurfaceStatus, normalizeVerdict,
+  normalizeWebhookStatus, pickText, surfaceScoreLabelText, type VerdictCode,
+} from "./lang";
+import {
   buildStackInventory, inventoryConfidenceText, inventoryStatusText, type InventoryRow,
 } from "./stackInventory";
 
@@ -11,16 +15,18 @@ import {
 type ScanResult = NonNullable<ApiResponse<Actions, "scanFinish">["result"]>;
 type Finding = ScanResult["findings"][number];
 type Component = ScanResult["components"][number];
-type Verdict = ScanResult["verdict"];
-/* Riwayat hanya hidup di browser pemiliknya: ringkasan + token laporan.
-   Server tidak menyediakan daftar laporan; membuka/menghapus laporan
-   selalu wajib token acaknya. */
+/* Verdicts are normalized to English codes; legacy stored history may
+   still hold the old Indonesian codes. */
+type Verdict = VerdictCode;
+/* History lives only in its owner's browser: a summary plus the report
+   token. The server offers no report list; opening or deleting a
+   report always requires its random token. */
 interface HistoryEntry {
   ownerVerified?: boolean;
   token: string;
   ownerToken: string;
   target: string;
-  verdict: Verdict;
+  verdict: string;
   dangerCount: number;
   possibleCount: number;
   kevCount: number;
@@ -40,12 +46,12 @@ function loadHistory(): HistoryEntry[] {
 function saveHistory(entries: HistoryEntry[]) {
   try {
     window.localStorage.setItem(HISTORY_KEY, JSON.stringify(entries));
-  } catch { /* penyimpanan lokal tidak tersedia; riwayat sesi ini tetap tampil */ }
+  } catch { /* local storage unavailable; this session's history still shows */ }
 }
 
-/* Pantauan tanpa login: token pemilik rahasia hidup di browser ini.
-   Siapa pun yang memegang token itu menguasai daftar pantauannya,
-   jadi token bisa disalin untuk dipindah ke browser lain. */
+/* No-login monitoring: the secret owner token lives in this browser.
+   Whoever holds that token controls the monitoring list, so it can be
+   copied to move monitoring to another browser. */
 type Monitor = ApiResponse<Actions, "listMonitors">["monitors"][number];
 const MONITOR_OWNER_KEY = "celah-monitor-owner-v1";
 function loadMonitorOwner(): string | null {
@@ -60,11 +66,12 @@ function saveMonitorOwner(token: string | null) {
   try {
     if (token) window.localStorage.setItem(MONITOR_OWNER_KEY, token);
     else window.localStorage.removeItem(MONITOR_OWNER_KEY);
-  } catch { /* abaikan */ }
+  } catch { /* ignore */ }
 }
 
-/* Mode pemilik terverifikasi: token pemilik rahasia terpisah dari token
-   pantauan, hidup di browser ini. Server hanya menyimpan hash-nya. */
+/* Verified owner mode: a secret owner token separate from the
+   monitoring token, living in this browser. The server stores only
+   its hash. */
 type VerifiedDomain = ApiResponse<Actions, "listVerifiedDomains">["domains"][number];
 const OWNER_SECRET_KEY = "celah-owner-secret-v1";
 function loadOwnerSecret(): string | null {
@@ -79,11 +86,11 @@ function saveOwnerSecret(token: string | null) {
   try {
     if (token) window.localStorage.setItem(OWNER_SECRET_KEY, token);
     else window.localStorage.removeItem(OWNER_SECRET_KEY);
-  } catch { /* abaikan */ }
+  } catch { /* ignore */ }
 }
-/* User agent persis yang dikirim scanner mandiri (konstanta UA di
-   server/src/scanner.ts), ditampilkan apa adanya di panduan whitelist
-   WAF. Bila UA scanner berubah, ubah juga di sini. */
+/* The exact user agent the standalone scanner sends (the UA constant
+   in server/src/scanner.ts), shown as-is in the WAF allowlist guide.
+   If the scanner UA changes, change it here too. */
 const CELAH_USER_AGENT = "CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)";
 
 const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
@@ -98,11 +105,19 @@ const HEADER_LABEL: Record<string, string> = {
   "cross-origin-embedder-policy": "Cross-Origin-Embedder-Policy",
 };
 
-function verdictWord(v: Verdict, t: Strings): string {
-  return t.verdict[v];
+function verdictWord(v: string | null | undefined, t: Strings): string {
+  return t.verdict[normalizeVerdict(v)];
 }
-function threatLevel(v: Verdict): number {
-  return v === "bahaya" ? 4 : v === "kemungkinan" ? 3 : v === "belum" ? 2 : 1;
+function threatLevel(v: string | null | undefined): number {
+  const code = normalizeVerdict(v);
+  return code === "danger" ? 4 : code === "possible" ? 3 : code === "unverified" ? 2 : 1;
+}
+const VERDICT_CLASS: Record<Verdict, string> = {
+  danger: "verdict-danger", possible: "verdict-possible",
+  safe: "verdict-safe", unverified: "verdict-unverified",
+};
+function verdictClass(v: string | null | undefined): string {
+  return VERDICT_CLASS[normalizeVerdict(v)];
 }
 function formatTime(iso: string, lang: Lang): string {
   return new Intl.DateTimeFormat(localeFor(lang), {
@@ -112,18 +127,20 @@ function formatTime(iso: string, lang: Lang): string {
 function formatDate(iso: string, lang: Lang): string {
   return new Intl.DateTimeFormat(localeFor(lang), { day: "numeric", month: "short", year: "numeric" }).format(new Date(iso));
 }
-/* Link laporan: alamat halaman ini + token acak laporan. Membuka link itu
-   menampilkan laporan yang sama tanpa login; tanpa token tidak ada jalan
-   menebak atau mendaftar laporan orang lain. */
+/* Report link: this page's address + the report's random token.
+   Opening it shows the same report without login; without the token
+   there is no way to guess or list someone else's report. New links
+   use ?report=; legacy ?laporan= links are still accepted on open. */
 function shareUrlFor(token: string | null): string | null {
   if (!token) return null;
-  return `${window.location.origin}${window.location.pathname}?laporan=${token}`;
+  return `${window.location.origin}${window.location.pathname}?report=${token}`;
 }
 function tokenFromUrl(): string | null {
-  const fromSearch = new URLSearchParams(window.location.search).get("laporan");
+  const search = new URLSearchParams(window.location.search);
+  const fromSearch = search.get("report") ?? search.get("laporan");
   if (fromSearch) return fromSearch;
-  const hash = window.location.hash.replace(/^#/, "");
-  return new URLSearchParams(hash).get("laporan");
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  return hash.get("report") ?? hash.get("laporan");
 }
 async function copyText(text: string): Promise<boolean> {
   try {
@@ -157,27 +174,27 @@ function formatDuration(ms: number | null, t: Strings, lang: Lang): string {
   return ms < 1000 ? `${ms} ms` : t.seconds(lang === "id" ? secs.replace(".", ",") : secs);
 }
 
-type ComponentStatus = "bahaya" | "kemungkinan" | "belum" | "aman";
+type ComponentStatus = Verdict;
 function componentStatus(c: Component, findings: Finding[]): ComponentStatus {
   const mine = findings.filter((f) => f.component === c.name);
-  if (mine.some((f) => f.confidence === "terkonfirmasi")) return "bahaya";
-  if (mine.length > 0) return "kemungkinan";
-  return c.checkedCve ? "aman" : "belum";
+  if (mine.some((f) => normalizeConfidence(f.confidence) === "confirmed")) return "danger";
+  if (mine.length > 0) return "possible";
+  return c.checkedCve ? "safe" : "unverified";
 }
 const STATUS_SHAPE: Record<ComponentStatus, string> = {
-  bahaya: "▲", kemungkinan: "◆", belum: "○", aman: "✓",
+  danger: "▲", possible: "◆", unverified: "○", safe: "✓",
 };
 const STATUS_COLOR: Record<ComponentStatus, string> = {
-  bahaya: "var(--danger)", kemungkinan: "var(--warning)", belum: "var(--dim)", aman: "var(--safe)",
+  danger: "var(--danger)", possible: "var(--warning)", unverified: "var(--dim)", safe: "var(--safe)",
 };
 const STATUS_BG: Record<ComponentStatus, string> = {
-  bahaya: "var(--danger-bg)", kemungkinan: "var(--warning-bg)", belum: "var(--unknown-bg)", aman: "var(--safe-bg)",
+  danger: "var(--danger-bg)", possible: "var(--warning-bg)", unverified: "var(--unknown-bg)", safe: "var(--safe-bg)",
 };
 const PANE_STATUS: Record<Verdict, string> = {
-  bahaya: "#ff4a33", kemungkinan: "#f5a623", belum: "#9aa4ad", aman: "#2fbf8f",
+  danger: "#ff4a33", possible: "#f5a623", unverified: "#9aa4ad", safe: "#2fbf8f",
 };
 
-/* Geometri fraktur: cabang diturunkan dari data nyata. */
+/* Fracture geometry: branches are derived from real data. */
 const IMPACT = { x: 640, y: 300 };
 interface Branch {
   points: string;
@@ -211,8 +228,8 @@ function jaggedPath(angle: number, length: number, seed: number): { points: stri
   }
   return { points: pts.join(" "), end: { x, y } };
 }
-/* Titik fraktur yang sama, digambar sebagai kurva organik halus
-   (Catmull-Rom → Bézier) agar retakan mengalir, bukan patah kaku. */
+/* The same fracture points, drawn as a smooth organic curve
+   (Catmull-Rom → Bézier) so cracks flow instead of snapping. */
 function smoothPath(points: string): string {
   const pts = points.split(" ").map((p) => {
     const [x = 0, y = 0] = p.split(",").map(Number);
@@ -244,7 +261,7 @@ function buildBranches(result: ScanResult | null, scanning: boolean, stage: numb
   }
   if (!result) return [];
   if (result.findings.length > 0) {
-    // Bidang kaca menampilkan cabang risiko teratas; ledger memuat semua.
+    // The glass pane shows the top risk branches; the ledger holds all.
     const top = result.findings.slice(0, 14);
     const n = top.length;
     return top.map((f, i) => {
@@ -255,7 +272,7 @@ function buildBranches(result: ScanResult | null, scanning: boolean, stage: numb
       return {
         points, end,
         width: 1.6 + (f.epss ?? 0.08) * 5.2,
-        color: f.kev ? "#ff3524" : f.confidence === "terkonfirmasi" ? "#ff7a4d" : "#f5a623",
+        color: f.kev ? "#ff3524" : normalizeConfidence(f.confidence) === "confirmed" ? "#ff7a4d" : "#f5a623",
         label: f.cveId,
         sub: `${f.component} ${f.version}${f.kev ? " · KEV" : ""}`,
         findingIndex: i,
@@ -263,7 +280,7 @@ function buildBranches(result: ScanResult | null, scanning: boolean, stage: numb
       };
     });
   }
-  const unverified = result.components.filter((c) => componentStatus(c, result.findings) === "belum");
+  const unverified = result.components.filter((c) => componentStatus(c, result.findings) === "unverified");
   return unverified.slice(0, 9).map((c, i, arr) => {
     const t = arr.length === 1 ? 0.5 : i / (arr.length - 1);
     const angle = ((160 - t * 220) * Math.PI) / 180;
@@ -327,11 +344,11 @@ export function App() {
     setInputError("");
     setTokenNotice("");
     if (token) {
-      window.history.replaceState(null, "", `?laporan=${token}`);
+      window.history.replaceState(null, "", `?report=${token}`);
     }
   }
 
-  // Buka laporan dari link ber-token (?laporan=… atau #laporan=…).
+  // Open a report from a tokenized link (?report=…; legacy ?laporan=… too).
   useEffect(() => {
     const token = tokenFromUrl();
     if (!token) return;
@@ -363,21 +380,21 @@ export function App() {
         verifiedOwnerToken: args.deep ? ownerSecret : null,
         requireOwnerVerified: args.deep,
       });
-      if (!start.ok || start.scanId === null || !start.ownerToken) throw new Error(start.error ?? t.scanStartFailed);
+      if (!start.ok || start.scanId === null || !start.ownerToken) throw new Error(pickText(start.error, lang) || t.scanStartFailed);
       setStage(2);
       const assets = await api.scanAssets({ scanId: start.scanId, ownerToken: start.ownerToken });
-      if (!assets.ok) throw new Error(assets.error ?? t.scanAssetsFailed);
+      if (!assets.ok) throw new Error(pickText(assets.error, lang) || t.scanAssetsFailed);
       setStage(3);
       const finish = await api.scanFinish({ scanId: start.scanId, ownerToken: start.ownerToken });
-      if (!finish.ok || !finish.result) throw new Error(finish.error ?? t.scanMatchFailed);
-      // Tahap 4 terpisah: CT log crt.sh lambat/kadang gagal, jadi
-      // kegagalannya tidak boleh menggagalkan laporan utama.
+      if (!finish.ok || !finish.result) throw new Error(pickText(finish.error, lang) || t.scanMatchFailed);
+      // Stage 4 is separate: the crt.sh CT log is slow and sometimes
+      // fails, so its failure must not sink the main report.
       setStage(4);
       let result = finish.result;
       try {
         const subs = await api.scanSubdomains({ scanId: start.scanId, ownerToken: start.ownerToken });
         if (subs.ok && subs.result) result = subs.result;
-      } catch { /* laporan utama tetap ditampilkan apa adanya */ }
+      } catch { /* the main report still shows as-is */ }
       return { result, shareToken: finish.shareToken, ownerToken: start.ownerToken };
     },
     onSuccess: (data) => {
@@ -389,8 +406,8 @@ export function App() {
           ownerToken: data.ownerToken,
           target: data.result.target,
           verdict: data.result.verdict,
-          dangerCount: data.result.findings.filter((f) => f.confidence === "terkonfirmasi").length,
-          possibleCount: data.result.findings.filter((f) => f.confidence === "kemungkinan").length,
+          dangerCount: data.result.findings.filter((f) => normalizeConfidence(f.confidence) === "confirmed").length,
+          possibleCount: data.result.findings.filter((f) => normalizeConfidence(f.confidence) === "possible").length,
           kevCount: data.result.findings.filter((f) => f.kev).length,
           faviconUrl: data.result.faviconUrl,
           createdAt: data.result.scannedAt,
@@ -439,8 +456,8 @@ export function App() {
       setInputError(t.fillDomain);
       return;
     }
-    // Domain yang sudah terverifikasi milik browser ini otomatis
-    // mendapat scan dalam; domain lain tetap scan publik biasa.
+    // A domain already verified as this browser's automatically gets a
+    // deep scan; other domains stay ordinary public scans.
     let host = "";
     try {
       host = new URL(/^https?:\/\//i.test(v) ? v : `https://${v}`).hostname.toLowerCase();
@@ -457,12 +474,12 @@ export function App() {
 
   const scanning = stage > 0;
   const statusWord = scanning ? t.statusScanning : result ? verdictWord(result.verdict, t).toUpperCase() : t.statusReady;
-  const statusColor = scanning ? "#f5a623" : result ? PANE_STATUS[result.verdict] : "#2fbf8f";
+  const statusColor = scanning ? "#f5a623" : result ? PANE_STATUS[normalizeVerdict(result.verdict)] : "#2fbf8f";
 
   return (
     <div className="min-h-screen bg-[var(--ground)] text-[var(--text)]">
       <div className="mx-auto max-w-[1560px] px-3 pb-12 pt-4 sm:px-6 sm:pt-6">
-        {/* Kepala halaman yang bernapas */}
+        {/* Breathing page header */}
         <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-3 px-1 pb-6 pt-1 sm:px-2">
           <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1">
             <h1 className="font-display text-[38px] font-bold leading-none sm:text-[46px]">
@@ -498,7 +515,7 @@ export function App() {
               className="inline-flex items-center gap-2 rounded-full bg-[var(--surface)] px-3.5 py-1.5 font-semibold shadow-[var(--shadow-soft)] transition-colors duration-500"
               style={{ color: statusColor === "#9aa4ad" ? "var(--dim)" : statusColor }}
             >
-              <span aria-hidden className={`h-2 w-2 rounded-full ${scanning || result?.verdict === "bahaya" ? "alarm-pulse" : ""}`} style={{ background: statusColor }} />
+              <span aria-hidden className={`h-2 w-2 rounded-full ${scanning || (result && normalizeVerdict(result.verdict) === "danger") ? "alarm-pulse" : ""}`} style={{ background: statusColor }} />
               {statusWord}
             </span>
           </div>
@@ -592,21 +609,21 @@ function GlassPane(props: {
     () => buildBranches(result, scanning, stage, t),
     [result, scanning, stage, t],
   );
-  const verdict = result?.verdict;
+  const verdict = result ? normalizeVerdict(result.verdict) : undefined;
   const impactColor = scanning ? "#f5a623" : verdict ? PANE_STATUS[verdict] : "rgba(242,243,240,0.55)";
   const ringCount = scanning ? stage + 1 : verdict ? threatLevel(verdict) + 1 : 2;
 
   function jumpToFinding(i: number) {
-    document.getElementById(`temuan-${i}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    document.getElementById(`finding-${i}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   const paneGlow = scanning
     ? "rgba(245,166,35,0.14)"
-    : verdict === "bahaya"
+    : verdict === "danger"
       ? "rgba(255,53,36,0.16)"
-      : verdict === "kemungkinan"
+      : verdict === "possible"
         ? "rgba(245,166,35,0.13)"
-        : verdict === "aman"
+        : verdict === "safe"
           ? "rgba(47,191,143,0.12)"
           : "rgba(255,255,255,0.07)";
 
@@ -616,7 +633,7 @@ function GlassPane(props: {
       style={{ "--pane-glow": paneGlow } as CSSProperties}
       aria-label={t.paneAria}
     >
-      {/* Fraktur yang mengalir */}
+      {/* Flowing fracture */}
       <svg viewBox="0 0 1000 700" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 h-full w-full" aria-hidden>
         <defs>
           <radialGradient id="impact-halo">
@@ -658,14 +675,14 @@ function GlassPane(props: {
         ))}
         <circle cx={IMPACT.x} cy={IMPACT.y} r={86} fill="url(#impact-halo)" className="halo-breathe" />
         <circle cx={IMPACT.x} cy={IMPACT.y} r={26} fill="none" stroke={impactColor} strokeWidth={1.3} strokeOpacity={0.65} />
-        <circle cx={IMPACT.x} cy={IMPACT.y} r={6.5} fill={impactColor} className={verdict === "bahaya" || scanning ? "alarm-pulse" : undefined} />
+        <circle cx={IMPACT.x} cy={IMPACT.y} r={6.5} fill={impactColor} className={verdict === "danger" || scanning ? "alarm-pulse" : undefined} />
       </svg>
 
       {scanning && (
         <div aria-hidden className="scan-sweep pointer-events-none absolute inset-y-0 left-0 w-36 bg-gradient-to-r from-transparent via-white/[0.09] to-transparent" />
       )}
 
-      {/* Label cabang melayang di ujung retakan */}
+      {/* Branch labels floating at the crack tips */}
       {branches.map((b, i) =>
         b.label ? (
           <button
@@ -689,7 +706,7 @@ function GlassPane(props: {
         ) : null,
       )}
 
-      {/* Lapisan yang diperiksa, melayang halus di kaca */}
+      {/* Checked layers, floating softly on the glass */}
       {!result && !scanning && (
         <div aria-hidden className="pointer-events-none absolute inset-0 z-10 hidden sm:block">
           {t.layers.map(([name, note], i) => {
@@ -704,7 +721,7 @@ function GlassPane(props: {
         </div>
       )}
 
-      {/* Kepala bidang: vonis / keadaan */}
+      {/* Pane head: verdict / state */}
       <div className="absolute left-6 top-6 z-20 max-w-[78%] sm:left-10 sm:top-10">
         {scanning ? (
           <>
@@ -725,7 +742,7 @@ function GlassPane(props: {
             </div>
             <p
               className="font-display rise-in pt-5 text-[54px] font-bold leading-[0.98] sm:text-[80px]"
-              style={{ color: PANE_STATUS[result.verdict], textShadow: `0 0 44px ${PANE_STATUS[result.verdict]}55` }}
+              style={{ color: PANE_STATUS[normalizeVerdict(result.verdict)], textShadow: `0 0 44px ${PANE_STATUS[normalizeVerdict(result.verdict)]}55` }}
             >
               {verdictWord(result.verdict, t)}
             </p>
@@ -756,7 +773,7 @@ function GlassPane(props: {
         )}
       </div>
 
-      {/* Skala ancaman */}
+      {/* Threat scale */}
       <div className="absolute right-6 top-6 z-20 sm:right-10 sm:top-10" aria-hidden>
         <div className="flex items-end gap-1.5">
           {[1, 2, 3, 4].map((n) => {
@@ -777,7 +794,7 @@ function GlassPane(props: {
         <p className="pt-2 text-right text-[11px] text-[var(--pane-dim)]">{t.threat}</p>
       </div>
 
-      {/* Tahap scan di bidang */}
+      {/* Scan stages on the pane */}
       {scanning && (
         <ol className="absolute bottom-60 left-6 z-20 space-y-2 sm:bottom-48 sm:left-10" aria-label={t.stageAria(stage)}>
           {t.stages.map((label, i) => {
@@ -795,7 +812,7 @@ function GlassPane(props: {
         </ol>
       )}
 
-      {/* Form melayang di dasar kaca */}
+      {/* Form floating at the base of the glass */}
       <div className="absolute inset-x-4 bottom-4 z-20 rounded-[24px] bg-black/35 px-5 pb-4 pt-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_18px_36px_-16px_rgba(0,0,0,0.6)] backdrop-blur-xl sm:inset-x-6 sm:bottom-6 sm:px-6">
         <form onSubmit={props.onSubmit}>
           <label htmlFor="celah-target" className="text-[13px] font-medium text-[var(--pane-dim)]">
@@ -884,7 +901,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
         ownerToken: monitorOwner,
         webhookUrl: monitorWebhook.trim() ? monitorWebhook.trim() : null,
       });
-      if (!data.ok || !data.ownerToken) throw new Error(data.error ?? t.monitorCreateFailed);
+      if (!data.ok || !data.ownerToken) throw new Error(pickText(data.error, lang) || t.monitorCreateFailed);
       return data;
     },
     onSuccess: (data) => {
@@ -907,15 +924,15 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
   const shareUrl = shareUrlFor(shareToken);
   const badge = badgeSvg(result, lang);
   const markdown = badgeMarkdown(result, shareUrl, lang);
-  const confirmed = result.findings.filter((f) => f.confidence === "terkonfirmasi").length;
+  const confirmed = result.findings.filter((f) => normalizeConfidence(f.confidence) === "confirmed").length;
   const possible = result.findings.length - confirmed;
   const kevCount = result.findings.filter((f) => f.kev).length;
-  const counts: Record<ComponentStatus, number> = { bahaya: 0, kemungkinan: 0, belum: 0, aman: 0 };
+  const counts: Record<ComponentStatus, number> = { danger: 0, possible: 0, unverified: 0, safe: 0 };
   for (const c of result.components) counts[componentStatus(c, result.findings)] += 1;
 
   const summary = result.partialReport
-    ? `${result.partialReason ?? t.partialFallback(result.httpStatus)}${result.findings.length > 0 ? t.partialBannerCves(result.findings.length) : ""}`
-    : result.verdict === "belum"
+    ? `${pickText(result.partialReason, lang) || t.partialFallback(result.httpStatus)}${result.findings.length > 0 ? t.partialBannerCves(result.findings.length) : ""}`
+    : normalizeVerdict(result.verdict) === "unverified"
       ? t.summaryUnverified
       : result.findings.length === 0
         ? t.summaryNone
@@ -927,7 +944,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       summary,
       ...result.findings.map(
         (f) =>
-          `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.aliases && f.aliases.length > 0 ? ` (${f.aliases.join(", ")})` : ""}${f.sources && f.sources.length > 0 ? ` · ${f.sources.join("/")}` : ""}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
+          `- [${t.confidenceWord[normalizeConfidence(f.confidence)]}] ${f.component} ${f.version} · ${f.cveId}${f.aliases && f.aliases.length > 0 ? ` (${f.aliases.join(", ")})` : ""}${f.sources && f.sources.length > 0 ? ` · ${f.sources.join("/")}` : ""}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
       ),
       ...(() => {
         const inventory = buildStackInventory(result, lang);
@@ -950,11 +967,11 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       ...(result.subdomains && !result.subdomains.error
         ? [t.summarySubdomainsLine(result.subdomains.totalFound, result.subdomains.checkedCount)]
         : result.subdomains?.error
-          ? [t.summarySubdomainsError(result.subdomains.error)]
+          ? [t.summarySubdomainsError(pickText(result.subdomains.error, lang))]
           : []),
       t.scannedLine(formatTime(result.scannedAt, lang), result.finalUrl),
     ];
-    await copyWithFeedback("ringkasan", lines.join("\n"));
+    await copyWithFeedback("summary", lines.join("\n"));
   }
   async function copyWithFeedback(kind: string, text: string) {
     if (await copyText(text)) {
@@ -984,12 +1001,12 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
   }
 
   const metrics: { label: string; value: number; cls: string }[] = [
-    { label: t.metricDanger, value: counts.bahaya, cls: counts.bahaya ? "verdict-bahaya" : "" },
-    { label: t.metricPossible, value: counts.kemungkinan, cls: counts.kemungkinan ? "verdict-kemungkinan" : "" },
-    { label: t.metricUnverified, value: counts.belum, cls: "" },
-    { label: t.metricUnaffected, value: counts.aman, cls: "" },
-    { label: t.metricConfirmedCve, value: confirmed, cls: confirmed ? "verdict-bahaya" : "" },
-    { label: t.metricKevActive, value: kevCount, cls: kevCount ? "verdict-bahaya" : "" },
+    { label: t.metricDanger, value: counts.danger, cls: counts.danger ? verdictClass("danger") : "" },
+    { label: t.metricPossible, value: counts.possible, cls: counts.possible ? verdictClass("possible") : "" },
+    { label: t.metricUnverified, value: counts.unverified, cls: "" },
+    { label: t.metricUnaffected, value: counts.safe, cls: "" },
+    { label: t.metricConfirmedCve, value: confirmed, cls: confirmed ? verdictClass("danger") : "" },
+    { label: t.metricKevActive, value: kevCount, cls: kevCount ? verdictClass("danger") : "" },
   ];
   const meta: [string, string][] = [
     [t.metaFinalUrl, result.finalUrl],
@@ -1040,7 +1057,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       <p className="pt-3 text-[15px] leading-relaxed">{summary}</p>
       {kevCount > 0 && (
         <p role="alert" className="mt-4 rounded-2xl bg-[var(--danger-bg)] px-4.5 py-3.5 text-[14px] leading-relaxed ring-1 ring-[var(--danger)]/25">
-          <span className="font-bold verdict-bahaya">{t.kevAlertBold(kevCount)}</span>{" "}
+          <span className={`font-bold ${verdictClass("danger")}`}>{t.kevAlertBold(kevCount)}</span>{" "}
           {t.kevAlertRest}
         </p>
       )}
@@ -1058,13 +1075,13 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
             <p className="text-[13px] font-semibold">{t.surfaceScoreHeading}</p>
             <p className="font-display text-[22px] font-bold leading-none tabular-nums">
               {result.surfaceScore.score}
-              <span className="text-[13px] font-semibold text-[var(--dim)]">/100 · {t.surfaceLabel[result.surfaceScore.label] ?? result.surfaceScore.label}</span>
+              <span className="text-[13px] font-semibold text-[var(--dim)]">/100 · {surfaceScoreLabelText(result.surfaceScore.label, lang)}</span>
             </p>
           </div>
           <div
             className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]"
             role="img"
-            aria-label={t.surfaceScoreAria(result.surfaceScore.score, t.surfaceLabel[result.surfaceScore.label] ?? result.surfaceScore.label)}
+            aria-label={t.surfaceScoreAria(result.surfaceScore.score, surfaceScoreLabelText(result.surfaceScore.label, lang))}
           >
             <div
               className="h-full rounded-full transition-all duration-700"
@@ -1080,34 +1097,37 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
             />
           </div>
           <ul className="flex flex-wrap gap-1.5 pt-3">
-            {result.surfaceScore.items.map((item) => (
+            {result.surfaceScore.items.map((item) => {
+              const status = normalizeSurfaceStatus(item.status);
+              return (
               <li
                 key={item.key}
-                title={`${t.surfaceStatus[item.status] ?? item.status} — ${item.detail}`}
+                title={`${t.surfaceStatus[status]} — ${pickText(item.detail, lang)}`}
                 className="rounded-full px-3 py-1 text-[11px] font-semibold"
                 style={{
                   background:
-                    item.status === "baik"
+                    status === "good"
                       ? "var(--safe-bg)"
-                      : item.status === "perhatian"
+                      : status === "attention"
                         ? "var(--warning-bg)"
-                        : item.status === "buruk"
+                        : status === "bad"
                           ? "var(--danger-bg)"
                           : "var(--unknown-bg)",
                   color:
-                    item.status === "baik"
+                    status === "good"
                       ? "var(--safe)"
-                      : item.status === "perhatian"
+                      : status === "attention"
                         ? "var(--warning)"
-                        : item.status === "buruk"
+                        : status === "bad"
                           ? "var(--danger)"
                           : "var(--dim)",
                 }}
               >
-                {item.status === "baik" ? "✓" : item.status === "perhatian" ? "◆" : item.status === "buruk" ? "▲" : "○"}{" "}
-                {t.surfaceItem[item.key] ?? item.label}
+                {status === "good" ? "✓" : status === "attention" ? "◆" : status === "bad" ? "▲" : "○"}{" "}
+                {t.surfaceItem[item.key] ?? pickText(item.label, lang)}
               </li>
-            ))}
+              );
+            })}
           </ul>
           <p className="pt-2.5 text-[11px] leading-relaxed text-[var(--dim)]">
             {t.surfaceScoreDesc}
@@ -1136,7 +1156,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
           onFocus={(e) => e.target.select()}
           className="mt-3 w-full rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[11px] text-[var(--dim)] outline-none"
         />
-        {copyFailed && <p role="alert" className="pt-2 text-[12px] font-medium verdict-kemungkinan">{copyFailed}</p>}
+        {copyFailed && <p role="alert" className={`pt-2 text-[12px] font-medium ${verdictClass("possible")}`}>{copyFailed}</p>}
         <div className="grid grid-cols-2 gap-2.5 pt-3">
           <button
             type="button"
@@ -1193,7 +1213,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
         </p>
         {existingMonitor && !monitorMsg ? (
           <p className="mt-3 rounded-2xl bg-[var(--safe-bg)] px-4 py-3 text-[13px] leading-relaxed">
-            <span className="font-semibold verdict-aman">{t.monitoredWord}</span>{" "}
+            <span className={`font-semibold ${verdictClass("safe")}`}>{t.monitoredWord}</span>{" "}
             {t.monitoredSince(formatTime(existingMonitor.createdAt, lang), existingMonitor.baselineFindingCount, existingMonitor.totalNewCount)}
           </p>
         ) : (
@@ -1239,7 +1259,7 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
           onClick={copySummary}
           className="flex-1 rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-soft)] active:translate-y-0"
         >
-          {copiedKind === "ringkasan" ? t.copied : t.copySummary}
+          {copiedKind === "summary" ? t.copied : t.copySummary}
         </button>
         <button
           type="button"
@@ -1311,7 +1331,7 @@ function OwnerPanel(props: {
       if (!domain) throw new Error(t.ownerFillDomain);
       const data = await api.createOwnerChallenge({ domain, ownerToken: props.ownerSecret });
       if (!data.ok || !data.challengeToken || !data.ownerToken) {
-        throw new Error(data.error ?? t.ownerCreateFailed);
+        throw new Error(pickText(data.error, lang) || t.ownerCreateFailed);
       }
       return data;
     },
@@ -1337,7 +1357,7 @@ function OwnerPanel(props: {
         ownerToken: props.ownerSecret,
         challengeToken: challenge.challengeToken,
       });
-      if (!data.ok) throw new Error(data.error ?? t.ownerCheckFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.ownerCheckFailed);
       return data;
     },
     onSuccess: (data) => {
@@ -1454,7 +1474,7 @@ function OwnerPanel(props: {
             {createChallenge.isPending ? t.ownerCreating : t.ownerCreateToken}
           </button>
         </div>
-        {inputError && <p role="alert" className="pt-2 text-[12px] font-medium verdict-kemungkinan">{inputError}</p>}
+        {inputError && <p role="alert" className={`pt-2 text-[12px] font-medium ${verdictClass("possible")}`}>{inputError}</p>}
         <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
           {t.ownerHostNoteBefore}
           <span className="font-mono">www.example.com</span>
@@ -1516,7 +1536,7 @@ function OwnerPanel(props: {
               style={{ background: c.found ? "var(--safe-bg)" : "var(--warning-bg)" }}
             >
               <span className="font-bold">{c.found ? "✓" : "○"} {t.ownerMethod[c.method]}</span>
-              <span className="block pt-0.5">{c.detail}</span>
+              <span className="block pt-0.5">{pickText(c.detail, lang)}</span>
             </li>
           ))}
         </ul>
@@ -1630,7 +1650,7 @@ function VerifiedDomainItem(props: {
   const revoke = useMutation({
     mutationFn: async () => {
       const data = await api.revokeVerifiedDomain({ ownerToken: props.ownerSecret, domainId: d.id });
-      if (!data.ok) throw new Error(data.error ?? t.ownerRevokeFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.ownerRevokeFailed);
       return data;
     },
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["verified-domains"] }),
@@ -1648,12 +1668,12 @@ function VerifiedDomainItem(props: {
           <p className="evidence-text font-mono text-[13px] font-semibold">{d.domain}</p>
           <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">
             {d.expired ? (
-              <span className="font-semibold verdict-kemungkinan">
+              <span className={`font-semibold ${verdictClass("possible")}`}>
                 {t.ownerExpiredLine(formatDate(d.expiresAt, lang))}
               </span>
             ) : (
               <>
-                <span className="font-semibold verdict-aman">{t.ownerVerifiedWord}</span>
+                <span className={`font-semibold ${verdictClass("safe")}`}>{t.ownerVerifiedWord}</span>
                 {" · "}{t.ownerViaLine(t.ownerMethod[d.method], formatDate(d.verifiedAt, lang), formatDate(d.expiresAt, lang))}
               </>
             )}
@@ -1878,7 +1898,7 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
   const checkNow = useMutation({
     mutationFn: async () => {
       const data = await api.checkMonitorNow({ ownerToken, monitorId: m.id });
-      if (!data.ok) throw new Error(data.error ?? t.checkFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.checkFailed);
       return data;
     },
     onSuccess: (data) => {
@@ -1890,10 +1910,10 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
       } else {
         setMsg(
           `${t.newCves(data.newFindings.length, data.newFindings.map((f) => f.cveId).join(", "))} ${
-            data.webhookStatus === "terkirim"
+            normalizeWebhookStatus(data.webhookStatus) === "sent"
               ? t.webhookSent
-              : data.webhookStatus === "gagal"
-                ? t.webhookFailedRetry(data.webhookError ?? t.webhookNotConnected)
+              : normalizeWebhookStatus(data.webhookStatus) === "failed"
+                ? t.webhookFailedRetry(pickText(data.webhookError, lang) || t.webhookNotConnected)
                 : t.webhookNoneAlert
           }`,
         );
@@ -1912,7 +1932,7 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
         monitorId: m.id,
         webhookUrl: webhookInput.trim() ? webhookInput.trim() : null,
       });
-      if (!data.ok) throw new Error(data.error ?? t.webhookSaveFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.webhookSaveFailed);
       return data;
     },
     onSuccess: () => {
@@ -1927,7 +1947,7 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
   const testWebhook = useMutation({
     mutationFn: async () => {
       const data = await api.testMonitorWebhook({ ownerToken, monitorId: m.id });
-      if (!data.ok) throw new Error(data.error ?? t.testFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.testFailed);
       return data;
     },
     onSuccess: (data) => {
@@ -1939,14 +1959,14 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
   const stopMonitor = useMutation({
     mutationFn: async () => {
       const data = await api.deleteMonitor({ ownerToken, monitorId: m.id });
-      if (!data.ok) throw new Error(data.error ?? t.stopFailed);
+      if (!data.ok) throw new Error(pickText(data.error, lang) || t.stopFailed);
       return data;
     },
     onSuccess: () => invalidate(),
     onError: (e) => setError(e instanceof Error ? e.message : t.stopFailed),
   });
 
-  const verdict = m.verdict ?? "belum";
+  const verdict = normalizeVerdict(m.verdict);
   return (
     <li className="-mx-3 rounded-3xl px-3 py-4 transition-colors duration-300 hover:bg-[var(--inset)]">
       <div className="flex items-start gap-3">
@@ -1954,7 +1974,7 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
         <div className="min-w-0 flex-1">
           <p className="evidence-text font-mono text-[13px] font-semibold">{m.target}</p>
           <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">
-            <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict, t)}</span>
+            <span className={`${verdictClass(verdict)} font-semibold`}>{verdictWord(verdict, t)}</span>
             {" · "}{t.monitorMeta(m.baselineFindingCount, m.versionedCount, m.totalNewCount)}
           </p>
           <p className="pt-0.5 text-xs text-[var(--dim)]">
@@ -1964,14 +1984,14 @@ function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
       </div>
       {m.lastAlert && (
         <div className="mt-3 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[12px] leading-relaxed">
-          <p className="font-semibold verdict-bahaya">
+          <p className={`font-semibold ${verdictClass("danger")}`}>
             {t.alertLine(formatTime(m.lastAlert.at, lang), m.lastAlert.findings.length)}
           </p>
           <p className="evidence-text pt-1 font-mono text-[11px]">
             {m.lastAlert.findings.map((f) => `${f.cveId} (${f.component} ${f.version}${f.kev ? ", KEV" : ""})`).join(" · ")}
           </p>
           <p className="pt-1 text-[var(--dim)]">
-            {t.webhookLine(m.lastAlert.webhookStatus, m.lastAlert.webhookError)}
+            {t.webhookLine(normalizeWebhookStatus(m.lastAlert.webhookStatus), pickText(m.lastAlert.webhookError, lang) || null)}
           </p>
           {m.lastAlert.reportShareToken && (
             <button
@@ -2129,7 +2149,7 @@ function HistoryRail(props: {
 
 function HistoryItem({ row, onOpen, onDelete }: { row: HistoryEntry; onOpen: () => void; onDelete: () => void }) {
   const { lang, t } = useLang();
-  const verdict = row.verdict ?? "aman";
+  const verdict = normalizeVerdict(row.verdict);
   const parts = [
     row.dangerCount + row.possibleCount === 0 ? t.noCveMatch : t.cveCount(row.dangerCount + row.possibleCount),
     row.kevCount > 0 ? `${row.kevCount} KEV` : null,
@@ -2143,7 +2163,7 @@ function HistoryItem({ row, onOpen, onDelete }: { row: HistoryEntry; onOpen: () 
       <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left" aria-label={t.openReportAria(row.target)}>
         <span className="block truncate font-mono text-[13px] font-semibold">{row.target}</span>
         <span className="block pt-0.5 text-xs text-[var(--dim)]">
-          <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict, t)}</span>
+          <span className={`${verdictClass(verdict)} font-semibold`}>{verdictWord(verdict, t)}</span>
           {" · "}{parts.join(" · ")}
         </span>
       </button>
@@ -2182,9 +2202,9 @@ function Favicon({ url, target, small = false }: { url: string | null; target: s
   );
 }
 
-/* Ledger bukti: satu permukaan di bawah bidang kaca. */
+/* Evidence ledger: one surface below the glass pane. */
 function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdomain: (name: string) => void }) {
-  const { t } = useLang();
+  const { lang, t } = useLang();
   const kevCount = result.findings.filter((f) => f.kev).length;
   return (
     <main className="soft-surface rise-in mt-5 px-6 py-7 sm:px-9 sm:py-8" aria-label={t.reportAria(result.target)}>
@@ -2196,7 +2216,7 @@ function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdoma
             </h2>
             <span className="text-[13px] text-[var(--dim)]">
               {t.findingsCount(result.findings.length)}
-              {kevCount > 0 && <span className="font-semibold verdict-bahaya">{t.kevActive(kevCount)}</span>}
+              {kevCount > 0 && <span className={`font-semibold ${verdictClass("danger")}`}>{t.kevActive(kevCount)}</span>}
             </span>
           </div>
           <p className="pt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
@@ -2216,8 +2236,8 @@ function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdoma
       <PublicSurfaceSection result={result} />
       <SurfaceSection result={result} />
       <SubdomainSection result={result} onScanSubdomain={onScanSubdomain} />
-      {result.notes.map((note) => (
-        <p key={note} className="pt-4 text-sm text-[var(--dim)]">{note}</p>
+      {result.notes.map((note, i) => (
+        <p key={`${i}-${pickText(note, lang)}`} className="pt-4 text-sm text-[var(--dim)]">{pickText(note, lang)}</p>
       ))}
     </main>
   );
@@ -2243,11 +2263,12 @@ function DetailItem({ label, children }: { label: string; children: ReactNode })
 
 function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Finding; defaultOpen: boolean; priority: number; index: number }) {
   const { lang, t } = useLang();
-  const confirmed = f.confidence === "terkonfirmasi";
+  const confirmed = normalizeConfidence(f.confidence) === "confirmed";
+  const severity = pickText(f.severityLabel, lang);
   const actNow = f.kev || (priority === 1 && confirmed);
   const branchColor = f.kev ? "#ff3524" : confirmed ? "#ff7a4d" : "#f5a623";
   return (
-    <article id={`temuan-${index}`} className="-mx-3 scroll-mt-4 rounded-3xl px-3 transition-colors duration-300 hover:bg-[var(--inset)] sm:-mx-4 sm:px-4">
+    <article id={`finding-${index}`} className="-mx-3 scroll-mt-4 rounded-3xl px-3 transition-colors duration-300 hover:bg-[var(--inset)] sm:-mx-4 sm:px-4">
       <details open={defaultOpen} className="group">
         <summary className="cursor-pointer list-none py-6 [&::-webkit-details-marker]:hidden">
           <span className="flex items-start gap-4 sm:gap-6">
@@ -2259,7 +2280,7 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                 />
                 <circle cx={2} cy={13} r={3} fill={branchColor} />
               </svg>
-              <span className={`font-display text-[36px] font-bold leading-none ${confirmed ? "verdict-bahaya" : "verdict-kemungkinan"}`}>
+              <span className={`font-display text-[36px] font-bold leading-none ${confirmed ? verdictClass("danger") : verdictClass("possible")}`}>
                 {f.cvss !== null ? f.cvss.toFixed(1) : "—"}
               </span>
               <span className="pt-1.5 text-[11px] text-[var(--dim)]">CVSS</span>
@@ -2270,7 +2291,7 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                   {f.component} <span className="font-mono text-sm font-semibold">{f.version}</span>
                 </span>
                 <span
-                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${confirmed ? "verdict-bahaya" : "verdict-kemungkinan"}`}
+                  className={`rounded-full px-3 py-1 text-[11px] font-semibold ${confirmed ? verdictClass("danger") : verdictClass("possible")}`}
                   style={{ background: confirmed ? "var(--danger-bg)" : "var(--warning-bg)" }}
                 >
                   {confirmed ? t.confirmedChip : t.possibleChip}
@@ -2280,14 +2301,14 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                     {t.kevChip}
                   </span>
                 )}
-                {actNow && <span className="text-[12px] font-bold verdict-bahaya">{t.priority(priority)}</span>}
+                {actNow && <span className={`text-[12px] font-bold ${verdictClass("danger")}`}>{t.priority(priority)}</span>}
                 <span className="ml-auto rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] transition-colors group-hover:text-[var(--text)] group-open:hidden">{t.detail}</span>
                 <span className="ml-auto hidden rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] group-open:inline">{t.close}</span>
               </span>
-              <span className="block max-w-[760px] pt-2 leading-relaxed">{f.summary}</span>
+              <span className="block max-w-[760px] pt-2 leading-relaxed">{pickText(f.summary, lang)}</span>
               <span className="flex flex-wrap items-baseline gap-x-5 gap-y-1 pt-3 text-sm text-[var(--dim)]">
                 <span className="font-mono font-semibold text-[var(--text)]">{f.cveId}</span>
-                {f.severityLabel && <span>{f.severityLabel}</span>}
+                {severity && <span>{severity}</span>}
                 {f.epss !== null && (
                   <span>EPSS <span className="font-mono font-semibold text-[var(--text)]">{f.epss.toFixed(2)}</span></span>
                 )}
@@ -2299,7 +2320,7 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
           </span>
         </summary>
         <div className="detail-body pb-5 pl-0 sm:pl-[100px]">
-          <DetailItem label={t.evidenceLabel}><span className="font-mono">{f.evidence}</span></DetailItem>
+          <DetailItem label={t.evidenceLabel}><span className="font-mono">{pickText(f.evidence, lang)}</span></DetailItem>
           <DetailItem label={t.sourcesLabel}>
             <span className="font-mono">
               {(f.sources && f.sources.length > 0 ? f.sources.join(" · ") : "—")}
@@ -2307,13 +2328,13 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
             </span>
           </DetailItem>
           <DetailItem label={t.affectedRange}>
-            {f.affectedRange ? <span className="font-mono">{f.affectedRange}</span> : t.notProvided}
+            {pickText(f.affectedRange, lang) ? <span className="font-mono">{pickText(f.affectedRange, lang)}</span> : t.notProvided}
           </DetailItem>
           <DetailItem label="CVSS">
             {f.cvss !== null ? (
               <>
                 <span className="font-semibold">{f.cvss.toFixed(1)}</span>
-                {f.severityLabel ? ` (${f.severityLabel})` : ""}
+                {severity ? ` (${severity})` : ""}
                 {f.cvssVector && <span className="block font-mono text-[var(--dim)]">{f.cvssVector}</span>}
               </>
             ) : t.scoreUnavailable}
@@ -2327,7 +2348,7 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
           </DetailItem>
           <DetailItem label="CISA KEV">
             {f.kev ? (
-              <span className="font-semibold verdict-bahaya">
+              <span className={`font-semibold ${verdictClass("danger")}`}>
                 {t.kevRegistered(f.kevDateAdded ? formatDate(f.kevDateAdded, lang) : null)}
               </span>
             ) : t.kevNotRegistered}
@@ -2363,9 +2384,9 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
   );
 }
 
-/* Inventaris stack: jawaban sekali lihat untuk "domain ini pakai apa
-   saja" — semua software terdeteksi per lapisan, versi dan buktinya.
-   Data dari hasil scan yang sama; lapisan kosong tidak ditampilkan. */
+/* Stack inventory: the at-a-glance answer to "what does this domain
+   run" — every detected piece of software by layer, with version and
+   evidence. Same scan data; empty layers are not shown. */
 function StackInventoryPanel({ result }: { result: ScanResult }) {
   const { lang, t } = useLang();
   const inventory = useMemo(() => buildStackInventory(result, lang), [result, lang]);
@@ -2377,7 +2398,7 @@ function StackInventoryPanel({ result }: { result: ScanResult }) {
             <span className="text-[13px] text-[var(--dim)]">
               {t.inventoryAside(inventory.total, inventory.versioned)}
               {inventory.unverified > 0 && (
-                <span className="font-semibold verdict-kemungkinan">
+                <span className={`font-semibold ${verdictClass("possible")}`}>
                   {t.inventoryUnverified(inventory.unverified)}
                 </span>
               )}
@@ -2429,7 +2450,7 @@ function InventoryRowItem({ row }: { row: InventoryRow }) {
           <span className="text-[12px] text-[var(--dim)]">{t.versionNotExposed}</span>
         )}
         <span
-          className={`ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold verdict-${row.status}`}
+          className={`ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold ${verdictClass(row.status)}`}
           style={{ background: STATUS_BG[row.status] }}
         >
           <span aria-hidden>{STATUS_SHAPE[row.status]}</span>
@@ -2444,11 +2465,11 @@ function InventoryRowItem({ row }: { row: InventoryRow }) {
             <span aria-hidden>·</span>
           </>
         )}
-        <span className={row.status === "bahaya" ? "font-semibold verdict-bahaya" : row.status === "kemungkinan" ? "font-semibold verdict-kemungkinan" : ""}>
+        <span className={row.status === "danger" ? `font-semibold ${verdictClass("danger")}` : row.status === "possible" ? `font-semibold ${verdictClass("possible")}` : ""}>
           {inventoryStatusText(row, lang)}
         </span>
       </p>
-      {row.eol && <p className="pt-0.5 text-xs font-medium leading-relaxed verdict-kemungkinan">{row.eol}</p>}
+      {row.eol && <p className={`pt-0.5 text-xs font-medium leading-relaxed ${verdictClass("possible")}`}>{row.eol}</p>}
       {row.note && <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">{row.note}</p>}
     </li>
   );
@@ -2467,9 +2488,9 @@ function SurfaceSection({ result }: { result: ScanResult }) {
             <span className="text-[13px] text-[var(--dim)]">
               {t.secHeadersAside(presentCount, headers.length)}
               {presentCount < headers.length ? (
-                <span className="font-semibold verdict-kemungkinan">{t.secHeadersMissing(headers.length - presentCount)}</span>
+                <span className={`font-semibold ${verdictClass("possible")}`}>{t.secHeadersMissing(headers.length - presentCount)}</span>
               ) : (
-                <span className="font-semibold verdict-aman">{t.secHeadersComplete}</span>
+                <span className={`font-semibold ${verdictClass("safe")}`}>{t.secHeadersComplete}</span>
               )}
             </span>
           ) : undefined
@@ -2480,7 +2501,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
       <div className="pb-2">
         <DetailItem label={t.tlsLabel}>
           {!isHttps ? (
-            <span className="font-semibold verdict-bahaya">{t.tlsNone}</span>
+            <span className={`font-semibold ${verdictClass("danger")}`}>{t.tlsNone}</span>
           ) : result.tls ? (
             <>
               {result.tls.issuer ?? t.issuerUnreadable}
@@ -2489,7 +2510,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 <>
                   {" "}· {t.expiresOn(formatDate(result.tls.validTo, lang))}
                   {result.tls.daysLeft !== null && (
-                    <span className={result.tls.daysLeft < 30 ? "font-semibold verdict-kemungkinan" : ""}>
+                    <span className={result.tls.daysLeft < 30 ? `font-semibold ${verdictClass("possible")}` : ""}>
                       {" "}({t.daysLeft(result.tls.daysLeft)})
                     </span>
                   )}
@@ -2504,17 +2525,17 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 </span>
               )}
               {result.tls.daysLeft !== null && result.tls.daysLeft < 0 && (
-                <span className="block font-semibold verdict-bahaya">
+                <span className={`block font-semibold ${verdictClass("danger")}`}>
                   {t.certExpiredAgo(-result.tls.daysLeft)}
                 </span>
               )}
               {result.tls.daysLeft !== null && result.tls.daysLeft >= 0 && result.tls.daysLeft < 30 && (
-                <span className="block font-semibold verdict-kemungkinan">
+                <span className={`block font-semibold ${verdictClass("possible")}`}>
                   {t.certExpiringSoon(result.tls.daysLeft)}
                 </span>
               )}
               {!result.tls.authorized && (
-                <span className="block font-semibold verdict-bahaya">{t.chainUnverified}</span>
+                <span className={`block font-semibold ${verdictClass("danger")}`}>{t.chainUnverified}</span>
               )}
             </>
           ) : t.tlsUnavailable}
@@ -2547,7 +2568,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
               {result.cdnWaf.map((c) => (
                 <span key={c.name}>
                   <span className="font-semibold">{c.name}</span>
-                  <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{c.evidence}</span>
+                  <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{pickText(c.evidence, lang)}</span>
                 </span>
               ))}
               <span className="text-[var(--dim)]">{t.cdnOriginNote}</span>
@@ -2578,7 +2599,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                     <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.dns.spf}</span>
                   </>
                 ) : (
-                  <span className="font-medium verdict-kemungkinan">{t.spfNone}</span>
+                  <span className={`font-medium ${verdictClass("possible")}`}>{t.spfNone}</span>
                 )}
               </span>
               <span>
@@ -2588,12 +2609,12 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                     {t.dmarcPolicyWord} <span className="font-semibold">p={result.dns.dmarcPolicy ?? "?"}</span>
                     {result.dns.dmarcPct !== null && <> · pct={result.dns.dmarcPct}</>}
                     {result.dns.dmarcPolicy === "none" && (
-                      <span className="font-medium verdict-kemungkinan">{t.dmarcNoneMode}</span>
+                      <span className={`font-medium ${verdictClass("possible")}`}>{t.dmarcNoneMode}</span>
                     )}
                     <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.dns.dmarc}</span>
                   </>
                 ) : (
-                  <span className="font-medium verdict-kemungkinan">{t.dmarcNone(result.dns.domain)}</span>
+                  <span className={`font-medium ${verdictClass("possible")}`}>{t.dmarcNone(result.dns.domain)}</span>
                 )}
               </span>
               <span>
@@ -2609,12 +2630,12 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 {result.dns.dnssec === null ? (
                   <span className="text-[var(--dim)]">{t.dnssecUnreadable}</span>
                 ) : result.dns.dnssec ? (
-                  <span className="font-semibold verdict-aman">{t.dnssecActive}</span>
+                  <span className={`font-semibold ${verdictClass("safe")}`}>{t.dnssecActive}</span>
                 ) : (
-                  <span className="font-medium verdict-kemungkinan">{t.dnssecInactive}</span>
+                  <span className={`font-medium ${verdictClass("possible")}`}>{t.dnssecInactive}</span>
                 )}
-                {result.dns.dnssecNote && (
-                  <span className="block pt-0.5 text-xs text-[var(--dim)]">{result.dns.dnssecNote}</span>
+                {pickText(result.dns.dnssecNote, lang) && (
+                  <span className="block pt-0.5 text-xs text-[var(--dim)]">{pickText(result.dns.dnssecNote, lang)}</span>
                 )}
               </span>
               <span className="text-xs text-[var(--dim)]">
@@ -2634,7 +2655,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                     {" "}· Secure {c.secure ? "✓" : "—"} · HttpOnly {c.httpOnly ? "✓" : "—"} · SameSite {c.sameSite ?? "—"}
                   </span>
                   {isHttps && !c.secure && (
-                    <span className="font-medium verdict-kemungkinan">{t.cookieNoSecure}</span>
+                    <span className={`font-medium ${verdictClass("possible")}`}>{t.cookieNoSecure}</span>
                   )}
                 </span>
               ))}
@@ -2645,9 +2666,9 @@ function SurfaceSection({ result }: { result: ScanResult }) {
 
         <DetailItem label={t.corsLabel}>
           {result.cors === null ? t.corsNotChecked : result.cors.problem ? (
-            <span className="font-semibold verdict-bahaya">{result.cors.note}</span>
+            <span className={`font-semibold ${verdictClass("danger")}`}>{pickText(result.cors.note, lang)}</span>
           ) : (
-            <span className={result.cors.checked ? "" : "text-[var(--dim)]"}>{result.cors.note}</span>
+            <span className={result.cors.checked ? "" : "text-[var(--dim)]"}>{pickText(result.cors.note, lang)}</span>
           )}
         </DetailItem>
 
@@ -2657,10 +2678,10 @@ function SurfaceSection({ result }: { result: ScanResult }) {
               ? t.mixedPartial
               : t.notRecordedReport
             : result.mixedContent.count === 0 ? (
-                <span className="font-semibold verdict-aman">{t.mixedNone}</span>
+                <span className={`font-semibold ${verdictClass("safe")}`}>{t.mixedNone}</span>
               ) : (
                 <span className="flex flex-col gap-1">
-                  <span className="font-semibold verdict-bahaya">
+                  <span className={`font-semibold ${verdictClass("danger")}`}>
                     {t.mixedCount(result.mixedContent.count)}
                   </span>
                   {result.mixedContent.examples.map((ex) => (
@@ -2673,7 +2694,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
         <DetailItem label={t.securityTxtLabel}>
           {result.securityTxt === null ? t.notRecordedReport : result.securityTxt.present ? (
             <>
-              <span className="font-semibold verdict-aman">{t.presentCapital}</span>
+              <span className={`font-semibold ${verdictClass("safe")}`}>{t.presentCapital}</span>
               {result.securityTxt.contact && (
                 <> · {t.contactWord} <span className="evidence-text font-mono">{result.securityTxt.contact}</span></>
               )}
@@ -2683,7 +2704,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
               )}
             </>
           ) : (
-            <span className="font-medium verdict-kemungkinan">
+            <span className={`font-medium ${verdictClass("possible")}`}>
               {t.securityTxtNotFound}
             </span>
           )}
@@ -2719,7 +2740,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
               <span className="block pt-0.5 text-xs text-[var(--dim)]">{t.renderNote}</span>
             </>
           ) : (
-            t.renderFallback(result.render?.note ?? null)
+            t.renderFallback(pickText(result.render?.note, lang) || null)
           )}
         </DetailItem>
 
@@ -2755,7 +2776,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 <span key={s.host}>
                   <span className="font-mono font-semibold">{s.host}</span> · {t.scriptsCount(s.count)} · SRI {s.sriCount}/{s.count}
                   {s.sriCount < s.count && (
-                    <span className="font-medium verdict-kemungkinan">{t.sriMissing}</span>
+                    <span className={`font-medium ${verdictClass("possible")}`}>{t.sriMissing}</span>
                   )}
                 </span>
               ))}
@@ -2767,11 +2788,11 @@ function SurfaceSection({ result }: { result: ScanResult }) {
   );
 }
 
-// Permukaan API & file publik: robots/manifest/service worker/favicon
-// hash/source map + referensi API yang dirujuk situs sendiri. Endpoint
-// tidak pernah dipanggil dari panel ini.
+// API & public file surface: robots/manifest/service worker/favicon
+// hash/source maps + API references the site itself points to. Endpoints
+// are never called from this panel.
 function PublicSurfaceSection({ result }: { result: ScanResult }) {
-  const { t } = useLang();
+  const { lang, t } = useLang();
   const surface = result.publicSurface;
   if (!surface) return null;
   return (
@@ -2823,7 +2844,7 @@ function PublicSurfaceSection({ result }: { result: ScanResult }) {
                 <span key={`${ref.kind}-${ref.method ?? ""}-${ref.url}`} className="evidence-text font-mono text-xs">
                   <span className="font-semibold">{ref.kind.toUpperCase()}{ref.method ? ` ${ref.method}` : ""}</span>
                   {" "}{ref.url}
-                  <span className="text-[var(--dim)]"> · {ref.source}</span>
+                  <span className="text-[var(--dim)]"> · {pickText(ref.source, lang)}</span>
                 </span>
               ))}
               <span className="text-xs text-[var(--dim)]">{t.apiRefsNote}</span>
@@ -2835,10 +2856,10 @@ function PublicSurfaceSection({ result }: { result: ScanResult }) {
   );
 }
 
-// Permukaan subdomain dari CT log: nama hanya dari sertifikat publik
-// yang pernah terbit (crt.sh), pemeriksaan ringan maks 20 teratas.
-// CVE subdomain tidak diklaim di sini; scan penuh per subdomain yang
-// membuktikannya.
+// Subdomain surface from the CT log: names only from public
+// certificates ever issued (crt.sh), light checks on the top 20 at
+// most. No subdomain CVE is claimed here; a full scan per subdomain
+// is what proves one.
 function SubdomainSection({
   result,
   onScanSubdomain,
@@ -2846,7 +2867,7 @@ function SubdomainSection({
   result: ScanResult;
   onScanSubdomain: (name: string) => void;
 }) {
-  const { t } = useLang();
+  const { lang, t } = useLang();
   const subs = result.subdomains;
   return (
     <>
@@ -2868,8 +2889,8 @@ function SubdomainSection({
           </p>
         ) : subs.error ? (
           <p className="border-t border-[var(--border)] py-3.5 text-sm">
-            <span className="font-medium verdict-kemungkinan">{t.ctUnreadable}</span>{" "}
-            <span className="text-[var(--dim)]">{subs.error}</span>
+            <span className={`font-medium ${verdictClass("possible")}`}>{t.ctUnreadable}</span>{" "}
+            <span className="text-[var(--dim)]">{pickText(subs.error, lang)}</span>
           </p>
         ) : subs.entries.length === 0 ? (
           <p className="border-t border-[var(--border)] py-3.5 text-sm text-[var(--dim)]">
@@ -2940,9 +2961,9 @@ function SubdomainSection({
                       </span>
                     )}
                     {entry.interestReasons && entry.interestReasons.length > 0 && (
-                      <span className="block pt-0.5 text-xs">{entry.interestReasons.join(" · ")}</span>
+                      <span className="block pt-0.5 text-xs">{entry.interestReasons.map((r) => pickText(r, lang)).join(" · ")}</span>
                     )}
-                    {entry.note && <span className="block pt-0.5 text-xs">{entry.note}</span>}
+                    {pickText(entry.note, lang) && <span className="block pt-0.5 text-xs">{pickText(entry.note, lang)}</span>}
                   </span>
                   <button
                     type="button"

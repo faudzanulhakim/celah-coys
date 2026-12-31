@@ -1,11 +1,15 @@
-/* i18n CELAH: dua bahasa UI (Indonesia/Inggris), tanpa library tambahan.
-   Default mengikuti bahasa browser; pilihan manual tersimpan di
-   localStorage browser ini saja. Data hasil scan dari server (bukti,
-   notes, ringkasan advisory) ditampilkan apa adanya dari server —
-   yang diterjemahkan adalah label UI di sekitarnya. */
+/* CELAH i18n: two UI languages (Indonesian/English), no extra library.
+   The default follows the browser language; a manual choice is stored
+   in this browser's localStorage only. Server-generated scan text
+   (evidence, notes, advisory summaries) arrives as bilingual
+   LocalizedText and is resolved with pickText from ./lang; the labels
+   around it come from the dictionaries below. Indonesian UI text lives
+   only in the `id` dictionary. */
 
 import { createContext, createElement, useContext, useEffect, useState, type ReactNode } from "react";
 import type { Lang } from "./lang";
+
+export { pickText, type LocalizedText } from "./lang";
 
 export type { Lang };
 export { localeFor } from "./lang";
@@ -15,7 +19,7 @@ export function detectLang(): Lang {
   try {
     const stored = window.localStorage.getItem(LANG_KEY);
     if (stored === "id" || stored === "en") return stored;
-  } catch { /* penyimpanan lokal tidak tersedia; pakai bahasa browser */ }
+  } catch { /* local storage unavailable; fall back to the browser language */ }
   const candidates =
     typeof navigator !== "undefined"
       ? [...(navigator.languages ?? []), navigator.language].filter(Boolean)
@@ -59,12 +63,12 @@ const id = {
     framework: "Framework", build: "Build tool",
   },
   verdict: {
-    bahaya: "Bahaya", kemungkinan: "Kemungkinan",
-    belum: "Belum terverifikasi", aman: "Aman",
+    danger: "Bahaya", possible: "Kemungkinan",
+    unverified: "Belum terverifikasi", safe: "Aman",
   },
   statusWord: {
-    bahaya: "Bahaya", kemungkinan: "Kemungkinan",
-    belum: "Belum terverifikasi", aman: "Tidak terdampak",
+    danger: "Bahaya", possible: "Kemungkinan",
+    unverified: "Belum terverifikasi", safe: "Tidak terdampak",
   },
   notRecorded: "tidak tercatat",
   seconds: (n: string) => `${n} detik`,
@@ -99,7 +103,7 @@ const id = {
     "Tidak ada CVE yang cocok dengan komponen berversi yang berhasil diperiksa.",
   summaryCounts: (confirmed: number, possible: number, kev: number) =>
     `${confirmed} CVE terkonfirmasi, ${possible} kemungkinan terdampak${kev ? `, ${kev} di antaranya dieksploitasi aktif` : ""}.`,
-  confidenceWord: { terkonfirmasi: "terkonfirmasi", kemungkinan: "kemungkinan" },
+  confidenceWord: { confirmed: "terkonfirmasi", possible: "kemungkinan" },
   fixTo: (v: string) => `perbaiki ke ${v}+`,
   scannedLine: (time: string, url: string) => `Di-scan ${time} · ${url}`,
   copyFailed: "Gagal menyalin otomatis — salin manual dari kolom di atas.",
@@ -227,7 +231,7 @@ const id = {
     `Terakhir diperiksa ${time ?? "belum pernah"} · webhook ${host ?? "belum diisi"}`,
   alertLine: (time: string, n: number) => `Alert ${time}: ${n} CVE baru`,
   webhookLine: (status: string, error: string | null) =>
-    `Webhook: ${status === "terkirim" ? "terkirim" : status === "gagal" ? `gagal${error ? ` — ${error}` : ""}` : "tidak diisi"}`,
+    `Webhook: ${status === "sent" ? "terkirim" : status === "failed" ? `gagal${error ? ` — ${error}` : ""}` : "tidak diisi"}`,
   openAlertReport: "Buka laporan alert",
   openAlertAria: (target: string) => `Buka laporan alert ${target}`,
   webhookEditLabel: (target: string) =>
@@ -368,16 +372,14 @@ const id = {
   surfaceScoreDesc:
     "Header, TLS, DNS & email, cookie, CORS, aset, security.txt — terpisah dari vonis CVE di atas, tidak mengubahnya.",
   surfaceStatus: {
-    baik: "baik", perhatian: "perhatian", buruk: "buruk",
-    "tidak diketahui": "tidak diketahui",
-  } as Record<string, string>,
+    good: "baik", attention: "perhatian", bad: "buruk", unknown: "tidak diketahui",
+  },
   surfaceItem: {
     header: "Header keamanan", tls: "TLS", dns: "DNS & email",
-    cookie: "Cookie", cors: "CORS", aset: "Mixed content & SRI",
+    cookie: "Cookie", cors: "CORS", assets: "Mixed content & SRI",
+    // Legacy key from stored reports; new reports use "assets".
+    aset: "Mixed content & SRI",
     securitytxt: "security.txt",
-  } as Record<string, string>,
-  surfaceLabel: {
-    Kuat: "Kuat", Cukup: "Cukup", "Perlu perhatian": "Perlu perhatian", Lemah: "Lemah",
   } as Record<string, string>,
   certExpiredAgo: (n: number) =>
     `Sertifikat sudah kedaluwarsa ${n} hari lalu — perbarui sekarang.`,
@@ -411,7 +413,7 @@ const id = {
   thirdPartyTotal: (scripts: number, hosts: number, sriOk: number, sriTotal: number) =>
     `Total ${scripts} script dari ${hosts} host · SRI ${sriOk}/${sriTotal}`,
 
-  // Analisis bundle JS + permukaan subdomain CT log.
+  // JS bundle analysis + CT log subdomain surface.
   metaBundle: "Analisis bundle JS",
   metaBundleValue: (bundles: number, maps: number) =>
     `${bundles} bundle · ${maps} source map (bukan render)`,
@@ -484,7 +486,7 @@ const id = {
   tooManyScans: "Terlalu banyak scan dari alamat ini. Tunggu sebentar, lalu coba lagi.",
   serverNoAnswer: "Server CELAH tidak menjawab. Coba lagi.",
 
-  // Mode pemilik terverifikasi (panel + badge + scan dalam).
+  // Verified owner mode (panel + badge + deep scan).
   deepScanLocked: "Scan dalam · pemilik terverifikasi",
   ownerBadge: "✓ Pemilik terverifikasi · scan dalam",
   ownerBadgeLong: "✓ Pemilik terverifikasi · scan dalam atas izin pemilik",
@@ -615,12 +617,12 @@ const en: Strings = {
     framework: "Framework", build: "Build tool",
   },
   verdict: {
-    bahaya: "Danger", kemungkinan: "Likely affected",
-    belum: "Unverified", aman: "Safe",
+    danger: "Danger", possible: "Likely affected",
+    unverified: "Unverified", safe: "Safe",
   },
   statusWord: {
-    bahaya: "Danger", kemungkinan: "Likely affected",
-    belum: "Unverified", aman: "Not affected",
+    danger: "Danger", possible: "Likely affected",
+    unverified: "Unverified", safe: "Not affected",
   },
   notRecorded: "not recorded",
   seconds: (n) => `${n} s`,
@@ -655,7 +657,7 @@ const en: Strings = {
     "No CVE matches the versioned components that could be checked.",
   summaryCounts: (confirmed, possible, kev) =>
     `${confirmed} confirmed CVE${confirmed === 1 ? "" : "s"}, ${possible} likely affected${kev ? `, ${kev} of them actively exploited` : ""}.`,
-  confidenceWord: { terkonfirmasi: "confirmed", kemungkinan: "likely" },
+  confidenceWord: { confirmed: "confirmed", possible: "likely" },
   fixTo: (v) => `fix by upgrading to ${v}+`,
   scannedLine: (time, url) => `Scanned ${time} · ${url}`,
   copyFailed: "Automatic copy failed — copy manually from the field above.",
@@ -775,7 +777,7 @@ const en: Strings = {
   webhookSaveFailed: "Webhook failed to save.",
   testFailed: "Test webhook failed.",
   testSent: (status) =>
-    `Test webhook sent${status ? ` (HTTP ${status})` : ""}. Check your channel for the celah.webhook_uji payload.`,
+    `Test webhook sent${status ? ` (HTTP ${status})` : ""}. Check your channel for the test payload.`,
   stopFailed: "Failed to stop monitoring.",
   monitorMeta: (baseline, versioned, newCount) =>
     `baseline ${baseline} CVE${baseline === 1 ? "" : "s"} · ${versioned} versioned component${versioned === 1 ? "" : "s"} · ${newCount} new CVE${newCount === 1 ? "" : "s"} since monitoring`,
@@ -783,7 +785,7 @@ const en: Strings = {
     `Last checked ${time ?? "never"} · webhook ${host ?? "not set"}`,
   alertLine: (time, n) => `Alert ${time}: ${n} new CVE${n === 1 ? "" : "s"}`,
   webhookLine: (status, error) =>
-    `Webhook: ${status === "terkirim" ? "sent" : status === "gagal" ? `failed${error ? ` — ${error}` : ""}` : "not set"}`,
+    `Webhook: ${status === "sent" ? "sent" : status === "failed" ? `failed${error ? ` — ${error}` : ""}` : "not set"}`,
   openAlertReport: "Open alert report",
   openAlertAria: (target) => `Open alert report for ${target}`,
   webhookEditLabel: (target) =>
@@ -922,16 +924,14 @@ const en: Strings = {
   surfaceScoreDesc:
     "Headers, TLS, DNS & email, cookies, CORS, assets, security.txt — separate from the CVE verdict above; it does not change it.",
   surfaceStatus: {
-    baik: "good", perhatian: "attention", buruk: "poor",
-    "tidak diketahui": "unknown",
-  } as Record<string, string>,
+    good: "good", attention: "attention", bad: "poor", unknown: "unknown",
+  },
   surfaceItem: {
     header: "Security headers", tls: "TLS", dns: "DNS & email",
-    cookie: "Cookies", cors: "CORS", aset: "Mixed content & SRI",
+    cookie: "Cookies", cors: "CORS", assets: "Mixed content & SRI",
+    // Legacy key from stored reports; new reports use "assets".
+    aset: "Mixed content & SRI",
     securitytxt: "security.txt",
-  } as Record<string, string>,
-  surfaceLabel: {
-    Kuat: "Strong", Cukup: "Fair", "Perlu perhatian": "Needs attention", Lemah: "Weak",
   } as Record<string, string>,
   certExpiredAgo: (n: number) =>
     `The certificate expired ${n} day${n === 1 ? "" : "s"} ago — renew it now.`,
@@ -1159,7 +1159,7 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     setLangState(next);
     try {
       window.localStorage.setItem(LANG_KEY, next);
-    } catch { /* pilihan bahasa sesi ini tetap berlaku */ }
+    } catch { /* the language choice still applies for this session */ }
   }
   return createElement(
     LangContext.Provider,

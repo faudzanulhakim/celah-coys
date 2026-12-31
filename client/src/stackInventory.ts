@@ -1,42 +1,50 @@
-/* Inventaris stack: semua software terdeteksi dikelompokkan per lapisan,
-   dari data hasil scan yang sudah ada (components + cdnWaf + findings).
-   Tidak ada komponen karangan: lapisan kosong tidak ditampilkan, versi
-   hanya ditulis bila terbaca dari bukti. Dipakai panel laporan, PDF,
-   dan ringkasan salin agar ketiganya selalu sama. Label mengikuti
-   bahasa UI (ID/EN) versi mandiri. */
+/* Stack inventory: every detected piece of software grouped by layer,
+   built from scan data that already exists (components + cdnWaf +
+   findings). Nothing is invented: empty layers are not shown, and a
+   version is only written when readable from evidence. Used by the
+   report panel, the PDF, and the copy summary so all three agree.
+   Server text arrives as LocalizedText (legacy stored reports may hold
+   plain strings) and is resolved here with pickText for the given
+   language; enum codes are normalized to the current English ones.
+   The id/en label tables below are this module's own dictionaries —
+   it cannot import i18n.ts, whose React chain must stay out of the
+   standalone badge import path. */
 
-import type { Lang } from "./lang";
+import {
+  normalizeConfidence, normalizeVersionConfidence, pickText,
+  type Lang, type LocalizedText, type VerdictCode, type VersionConfidenceCode,
+} from "./lang";
 
 export interface InventoryComponent {
   name: string;
   kind: string;
   version: string | null;
   versionConfidence: string;
-  evidence: string;
-  note: string | null;
+  evidence: LocalizedText | string;
+  note: LocalizedText | string | null;
   checkedCve: boolean;
-  eol?: string | null;
+  eol?: LocalizedText | string | null;
 }
 
 export interface InventoryFinding {
   component: string;
-  confidence: "terkonfirmasi" | "kemungkinan";
+  confidence: string;
   kev: boolean;
 }
 
 export interface InventorySource {
   components: InventoryComponent[];
   findings: InventoryFinding[];
-  cdnWaf?: { name: string; evidence: string }[] | null;
+  cdnWaf?: { name: string; evidence: LocalizedText | string }[] | null;
 }
 
-export type InventoryStatus = "bahaya" | "kemungkinan" | "belum" | "aman";
+export type InventoryStatus = VerdictCode;
 
 export interface InventoryRow {
   name: string;
   version: string | null;
-  /** kuat | sedang | tidak diketahui (keyakinan versi dari scanner). */
-  versionConfidence: string;
+  /** Normalized version-evidence confidence from the scanner. */
+  versionConfidence: VersionConfidenceCode;
   evidence: string;
   note: string | null;
   eol: string | null;
@@ -61,7 +69,7 @@ export interface StackInventory {
   clean: number;
 }
 
-/* Urutan lapisan dari luar ke dalam: edge dulu, build tool terakhir. */
+/* Layer order from outside in: edge first, build tools last. */
 const LAYERS: { key: string; label: Record<Lang, string>; kinds: string[] }[] = [
   { key: "edge", label: { id: "Edge / CDN-WAF", en: "Edge / CDN-WAF" }, kinds: [] },
   { key: "server", label: { id: "Server", en: "Server" }, kinds: ["server"] },
@@ -81,22 +89,26 @@ const EDGE_NOTE: Record<Lang, string> = {
 };
 
 const STATUS_RANK: Record<InventoryStatus, number> = {
-  bahaya: 0, kemungkinan: 1, belum: 2, aman: 3,
+  danger: 0, possible: 1, unverified: 2, safe: 3,
 };
 
-function rowFromComponent(c: InventoryComponent, findings: InventoryFinding[]): InventoryRow {
+function rowFromComponent(
+  c: InventoryComponent, findings: InventoryFinding[], lang: Lang,
+): InventoryRow {
   const mine = findings.filter((f) => f.component === c.name);
-  const confirmedCount = mine.filter((f) => f.confidence === "terkonfirmasi").length;
+  const confirmedCount = mine.filter(
+    (f) => normalizeConfidence(f.confidence) === "confirmed",
+  ).length;
   const possibleCount = mine.length - confirmedCount;
   const status: InventoryStatus =
-    confirmedCount > 0 ? "bahaya" : mine.length > 0 ? "kemungkinan" : c.checkedCve ? "aman" : "belum";
+    confirmedCount > 0 ? "danger" : mine.length > 0 ? "possible" : c.checkedCve ? "safe" : "unverified";
   return {
     name: c.name,
     version: c.version,
-    versionConfidence: c.versionConfidence,
-    evidence: c.evidence,
-    note: c.note,
-    eol: c.eol ?? null,
+    versionConfidence: normalizeVersionConfidence(c.versionConfidence),
+    evidence: pickText(c.evidence, lang),
+    note: pickText(c.note, lang) || null,
+    eol: pickText(c.eol, lang) || null,
     status,
     confirmedCount,
     possibleCount,
@@ -108,8 +120,8 @@ function rowFromComponent(c: InventoryComponent, findings: InventoryFinding[]): 
 export function buildStackInventory(result: InventorySource, lang: Lang = "id"): StackInventory {
   const cdnWaf = result.cdnWaf ?? [];
   const edgeNames = new Set(cdnWaf.map((c) => c.name.toLowerCase()));
-  // CDN/WAF kadang juga tercatat sebagai komponen server (laporan parsial /
-  // CNAME DNS); tampilkan sekali saja di lapisan Edge.
+  // A CDN/WAF sometimes also appears as a server component (partial
+  // report / DNS CNAME); show it once, in the Edge layer.
   const components = result.components.filter(
     (c) => !(c.kind === "server" && edgeNames.has(c.name.toLowerCase())),
   );
@@ -125,11 +137,11 @@ export function buildStackInventory(result: InventorySource, lang: Lang = "id"):
         return {
           name: c.name,
           version: null,
-          versionConfidence: "tidak diketahui",
-          evidence: c.evidence,
-          note: comp?.note ?? EDGE_NOTE[lang],
+          versionConfidence: "unknown",
+          evidence: pickText(c.evidence, lang),
+          note: pickText(comp?.note, lang) || EDGE_NOTE[lang],
           eol: null,
-          status: "belum" as InventoryStatus,
+          status: "unverified" as InventoryStatus,
           confirmedCount: 0,
           possibleCount: 0,
           kevCount: 0,
@@ -139,7 +151,7 @@ export function buildStackInventory(result: InventorySource, lang: Lang = "id"):
     } else {
       rows = components
         .filter((c) => layer.kinds.includes(c.kind))
-        .map((c) => rowFromComponent(c, result.findings));
+        .map((c) => rowFromComponent(c, result.findings, lang));
     }
     if (rows.length === 0) continue;
     rows.sort(
@@ -153,12 +165,12 @@ export function buildStackInventory(result: InventorySource, lang: Lang = "id"):
     layers,
     total: all.length,
     versioned: all.filter((r) => r.version !== null).length,
-    unverified: all.filter((r) => r.status === "belum").length,
-    clean: all.filter((r) => r.status === "aman").length,
+    unverified: all.filter((r) => r.status === "unverified").length,
+    clean: all.filter((r) => r.status === "safe").length,
   };
 }
 
-/** Status CVE ringkas satu baris inventaris. */
+/** Short CVE status for one inventory row. */
 export function inventoryStatusText(row: InventoryRow, lang: Lang = "id"): string {
   const parts: string[] = [];
   if (lang === "en") {
@@ -179,20 +191,20 @@ export function inventoryStatusText(row: InventoryRow, lang: Lang = "id"): strin
     : "belum terverifikasi";
 }
 
-/** Label keyakinan versi yang terbaca manusia. */
+/** Human-readable version-confidence label. */
 export function inventoryConfidenceText(row: InventoryRow, lang: Lang = "id"): string {
   if (lang === "en") {
     if (row.version === null) return "version not exposed";
-    return row.versionConfidence === "kuat"
+    return row.versionConfidence === "strong"
       ? "strong version evidence"
-      : row.versionConfidence === "sedang"
+      : row.versionConfidence === "medium"
         ? "medium version evidence"
         : "version evidence unknown";
   }
   if (row.version === null) return "versi tidak terekspos";
-  return row.versionConfidence === "kuat"
+  return row.versionConfidence === "strong"
     ? "bukti versi kuat"
-    : row.versionConfidence === "sedang"
+    : row.versionConfidence === "medium"
       ? "bukti versi sedang"
       : "bukti versi tidak diketahui";
 }

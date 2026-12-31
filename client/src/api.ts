@@ -1,9 +1,11 @@
-// Klien RPC CELAH mandiri: POST {action, args} ke ./actions di server
-// yang sama. Tipe diambil langsung dari server/src/actions.ts (type-only,
-// tidak ada runtime server yang ikut ke bundle client).
+// Standalone CELAH RPC client: POST {action, args} to ./actions on the
+// same server. Types come straight from server/src/actions.ts (type-only,
+// no server runtime enters the client bundle). Action errors arrive as
+// bilingual LocalizedText and are resolved here by the active language.
 
 import type { Actions } from "../../server/src/actions";
 import { detectLang, STRINGS } from "./i18n";
+import { pickText, type LocalizedText } from "./lang";
 export type { Actions };
 
 export type ApiRequest<A, K extends keyof A> = A[K] extends {
@@ -30,15 +32,13 @@ async function callAction(action: string, args: unknown): Promise<unknown> {
   });
   const data = (await res.json().catch(() => null)) as
     | { ok: true; result: unknown }
-    | { ok: false; error: string }
+    | { ok: false; error: LocalizedText | string | null }
     | null;
   if (!res.ok || !data || data.ok !== true) {
+    const lang = detectLang();
     const message =
-      data && data.ok === false
-        ? data.error
-        : res.status === 429
-          ? STRINGS[detectLang()].tooManyScans
-          : STRINGS[detectLang()].serverNoAnswer;
+      (data && data.ok === false ? pickText(data.error, lang) : "") ||
+      (res.status === 429 ? STRINGS[lang].tooManyScans : STRINGS[lang].serverNoAnswer);
     throw new Error(message);
   }
   return data.result;

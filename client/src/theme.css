@@ -197,8 +197,8 @@ details[open] > .detail-body { animation: detail-in 0.35s ease-out both; }
   .glass-pane { transition: none; }
 }
 
-.verdict-bahaya { color: var(--danger); }
-.verdict-kemungkinan { color: var(--warning); }
-.verdict-aman { color: var(--safe); }
-.verdict-belum { color: var(--dim); }
+.verdict-danger { color: var(--danger); }
+.verdict-possible { color: var(--warning); }
+.verdict-safe { color: var(--safe); }
+.verdict-unverified { color: var(--dim); }
 .evidence-text { overflow-wrap: anywhere; }

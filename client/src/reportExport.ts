@@ -1,8 +1,18 @@
-/* Ekspor laporan CELAH: badge SVG statis dan PDF teks asli yang dibuat
-   di browser dari data laporan nyata. window.print tidak bekerja di
-   iframe Muse, jadi PDF dibangun langsung sebagai berkas PDF. */
+/* CELAH report export: a static SVG badge and a real-text PDF built in
+   the browser from actual report data. window.print does not work in
+   the Muse iframe, so the PDF is assembled directly as a PDF file.
+   Server text arrives as LocalizedText (legacy stored reports may hold
+   plain strings and legacy enum codes) and is resolved with pickText /
+   the normalize* helpers for the given language, so an English badge
+   or PDF carries no Indonesian. The id/en tables below are this
+   module's own dictionaries: it cannot import i18n.ts, whose React
+   chain must stay out of the standalone badge import path. */
 
-import { localeFor, type Lang } from "./lang";
+import {
+  localeFor, normalizeConfidence, normalizeSurfaceStatus, normalizeVerdict,
+  pickText, surfaceScoreLabelText,
+  type Lang, type LocalizedText, type VerdictCode,
+} from "./lang";
 import {
   buildStackInventory, inventoryConfidenceText, inventoryStatusText,
 } from "./stackInventory";
@@ -11,19 +21,19 @@ export interface ExportFinding {
   component: string;
   version: string;
   cveId: string;
-  severityLabel: string | null;
+  severityLabel: LocalizedText | string | null;
   cvss: number | null;
   cvssVector: string | null;
-  summary: string;
+  summary: LocalizedText | string;
   fixedVersion: string | null;
-  affectedRange: string | null;
+  affectedRange: LocalizedText | string | null;
   references: { type: string; url: string }[];
   kev: boolean;
   kevDateAdded: string | null;
   epss: number | null;
   epssPercentile: number | null;
-  confidence: "terkonfirmasi" | "kemungkinan";
-  evidence: string;
+  confidence: string;
+  evidence: LocalizedText | string;
   sources?: string[];
   aliases?: string[];
 }
@@ -33,10 +43,10 @@ export interface ExportComponent {
   kind: string;
   version: string | null;
   versionConfidence: string;
-  evidence: string;
-  note: string | null;
+  evidence: LocalizedText | string;
+  note: LocalizedText | string | null;
   checkedCve: boolean;
-  eol?: string | null;
+  eol?: LocalizedText | string | null;
 }
 
 export interface ExportResult {
@@ -70,38 +80,38 @@ export interface ExportResult {
     cipher?: string | null;
   } | null;
   partialReport?: boolean;
-  partialReason?: string | null;
+  partialReason?: LocalizedText | string | null;
   dns?: {
     host: string; domain: string; a: string[]; aaaa: string[]; cname: string[];
     mx: { exchange: string; priority: number }[];
     spf: string | null; spfAll: string | null;
     dmarc: string | null; dmarcPolicy: string | null; dmarcPct: number | null;
-    caa: string[]; txtCount: number; dnssec: boolean | null; dnssecNote: string | null;
+    caa: string[]; txtCount: number; dnssec: boolean | null; dnssecNote: LocalizedText | string | null;
   } | null;
   cookies?: { name: string; secure: boolean; httpOnly: boolean; sameSite: string | null }[];
-  cors?: { checked: boolean; problem: boolean; allowOrigin: string | null; allowCredentials: boolean; note: string } | null;
+  cors?: { checked: boolean; problem: boolean; allowOrigin: string | null; allowCredentials: boolean; note: LocalizedText | string } | null;
   mixedContent?: { count: number; examples: string[] } | null;
-  cdnWaf?: { name: string; evidence: string }[];
+  cdnWaf?: { name: string; evidence: LocalizedText | string }[];
   surfaceScore?: {
-    score: number; label: string;
-    items: { key: string; label: string; status: string; detail: string }[];
+    score: number; label: LocalizedText | string;
+    items: { key: string; label: LocalizedText | string; status: string; detail: LocalizedText | string }[];
   } | null;
   bundleAnalysis?: {
-    method: "analisis-bundle"; bundlesChecked: number; inlineChecked: number; sourceMapsChecked: number;
+    method: string; bundlesChecked: number; inlineChecked: number; sourceMapsChecked: number;
   } | null;
   render?: {
-    method: "render-headless" | "analisis-bundle"; rendered: boolean;
-    requests: number; blockedRequests: number; runtimeAssets: number; note: string | null;
+    method: string; rendered: boolean;
+    requests: number; blockedRequests: number; runtimeAssets: number; note: LocalizedText | string | null;
   } | null;
   subdomains?: {
     domain: string; source: "crt.sh"; fetchedAt: string; fromCache: boolean;
     totalFound: number; checkedCount: number;
     entries: {
       name: string; checked: boolean; status: number | null; title: string | null;
-      server: string | null; cdnWaf: string[]; stack: string[]; note: string | null;
-      interesting?: boolean; interestReasons?: string[];
+      server: string | null; cdnWaf: string[]; stack: string[]; note: LocalizedText | string | null;
+      interesting?: boolean; interestReasons?: (LocalizedText | string)[];
     }[];
-    error: string | null;
+    error: LocalizedText | string | null;
   } | null;
   publicSurface?: {
     robots: { present: boolean; url: string | null; sitemaps: string[]; disallowCount: number; allowCount: number; crawlDelay: string | null } | null;
@@ -109,34 +119,34 @@ export interface ExportResult {
     serviceWorker: { present: boolean; url: string | null } | null;
     faviconHash: { algorithm: "sha256"; hash: string; bytes: number; contentType: string } | null;
     sourceMaps: { count: number; examples: string[] };
-    apiReferences: { kind: string; method: string | null; url: string; source: string }[];
+    apiReferences: { kind: string; method: string | null; url: string; source: LocalizedText | string }[];
   } | null;
   thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
   securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
   sitemap: { present: boolean; url: string | null; pagesChecked: string[] } | null;
-  verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
+  verdict: string;
   findings: ExportFinding[];
   components: ExportComponent[];
-  notes: string[];
+  notes: (LocalizedText | string)[];
 }
 
-const VERDICT_WORD: Record<Lang, Record<ExportResult["verdict"], string>> = {
+const VERDICT_WORD: Record<Lang, Record<VerdictCode, string>> = {
   id: {
-    bahaya: "Bahaya",
-    kemungkinan: "Kemungkinan",
-    aman: "Aman",
-    belum: "Belum terverifikasi",
+    danger: "Bahaya",
+    possible: "Kemungkinan",
+    safe: "Aman",
+    unverified: "Belum terverifikasi",
   },
   en: {
-    bahaya: "Danger",
-    kemungkinan: "Likely affected",
-    aman: "Safe",
-    belum: "Unverified",
+    danger: "Danger",
+    possible: "Likely affected",
+    safe: "Safe",
+    unverified: "Unverified",
   },
 };
 
-/* Label ekspor (badge/PDF) mengikuti bahasa UI; bukti/notes dari server
-   tetap apa adanya. */
+/* Export labels (badge/PDF) follow the UI language; server evidence
+   and notes are resolved with pickText for that same language. */
 const EXPORT_STRINGS = {
   id: {
     tagline: "Temukan celah CVE di domain publikmu, lengkap dengan buktinya.",
@@ -159,7 +169,7 @@ const EXPORT_STRINGS = {
     reportLink: "Link laporan",
     findings: (n: number) => `Temuan CVE (${n})`,
     noFindings: "Tidak ada temuan CVE pada laporan ini.",
-    confidence: { terkonfirmasi: "terkonfirmasi", kemungkinan: "kemungkinan" },
+    confidence: { confirmed: "terkonfirmasi", possible: "kemungkinan" },
     kevActive: "KEV dieksploitasi aktif",
     evidence: "Bukti versi", affectedRange: "Rentang terdampak", sources: "Sumber advisory",
     notProvided: "tidak disediakan sumber data",
@@ -197,6 +207,8 @@ const EXPORT_STRINGS = {
     thirdParty: "Script pihak ketiga", noneDetected: "tidak ada yang terdeteksi",
     partialFallback: (status: number) => `Target membalas HTTP ${status}; halaman utama tidak terbaca.`,
     surfaceScore: "Skor permukaan (terpisah dari vonis CVE)",
+    surfaceStatus: { good: "baik", attention: "perhatian", bad: "buruk", unknown: "tidak diketahui" },
+    faviconHash: "Hash favicon", manifestLabel: "Manifest PWA",
     cdnOrigin: "origin tersembunyi, belum terverifikasi",
     emailAuth: "Email (MX/SPF/DMARC)", noneWord: "tidak ada",
     dnssecUnreadable: "tidak bisa dibaca", dnssecActive: "aktif tervalidasi", dnssecInactive: "tidak aktif",
@@ -252,7 +264,7 @@ const EXPORT_STRINGS = {
     reportLink: "Report link",
     findings: (n: number) => `CVE findings (${n})`,
     noFindings: "No CVE findings in this report.",
-    confidence: { terkonfirmasi: "confirmed", kemungkinan: "likely" },
+    confidence: { confirmed: "confirmed", possible: "likely" },
     kevActive: "KEV actively exploited",
     evidence: "Version evidence", affectedRange: "Affected range", sources: "Advisory sources",
     notProvided: "not provided by the data source",
@@ -290,6 +302,8 @@ const EXPORT_STRINGS = {
     thirdParty: "Third-party scripts", noneDetected: "none detected",
     partialFallback: (status: number) => `The target replied HTTP ${status}; the homepage could not be read.`,
     surfaceScore: "Surface score (separate from the CVE verdict)",
+    surfaceStatus: { good: "good", attention: "attention", bad: "poor", unknown: "unknown" },
+    faviconHash: "Favicon hash", manifestLabel: "PWA manifest",
     cdnOrigin: "origin hidden, unverified",
     emailAuth: "Email (MX/SPF/DMARC)", noneWord: "none",
     dnssecUnreadable: "could not be read", dnssecActive: "active and validated", dnssecInactive: "not active",
@@ -325,26 +339,27 @@ const EXPORT_STRINGS = {
       `CELAH — report for ${target} · page ${page} of ${total}`,
   },
 } as const;
-const VERDICT_HEX: Record<ExportResult["verdict"], string> = {
-  bahaya: "#d92d20",
-  kemungkinan: "#b54708",
-  aman: "#067647",
-  belum: "#5f666d",
+const VERDICT_HEX: Record<VerdictCode, string> = {
+  danger: "#d92d20",
+  possible: "#b54708",
+  safe: "#067647",
+  unverified: "#5f666d",
 };
 
 export function badgeStatusText(result: ExportResult, lang: Lang = "id"): string {
+  const verdict = normalizeVerdict(result.verdict);
   const kev = result.findings.filter((f) => f.kev).length;
-  if (result.verdict === "bahaya" || result.verdict === "kemungkinan") {
-    return `${VERDICT_WORD[lang][result.verdict]} · ${result.findings.length} CVE${kev ? ` · ${kev} KEV` : ""}`;
+  if (verdict === "danger" || verdict === "possible") {
+    return `${VERDICT_WORD[lang][verdict]} · ${result.findings.length} CVE${kev ? ` · ${kev} KEV` : ""}`;
   }
-  return VERDICT_WORD[lang][result.verdict];
+  return VERDICT_WORD[lang][verdict];
 }
 
 function xmlEscape(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-/* Badge gaya shields: kiri "CELAH", kanan vonis + hitungan dari laporan. */
+/* Shields-style badge: "CELAH" on the left, verdict + count on the right. */
 export function badgeSvg(result: ExportResult, lang: Lang = "id"): string {
   const left = "CELAH";
   const right = badgeStatusText(result, lang);
@@ -352,7 +367,7 @@ export function badgeSvg(result: ExportResult, lang: Lang = "id"): string {
   const leftW = Math.round(left.length * charW + 18);
   const rightW = Math.round(right.length * charW + 18);
   const w = leftW + rightW;
-  const color = VERDICT_HEX[result.verdict];
+  const color = VERDICT_HEX[normalizeVerdict(result.verdict)];
   const label = `CELAH ${result.target}: ${right}`;
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="24" role="img" aria-label="${xmlEscape(label)}">`,
@@ -389,14 +404,14 @@ interface PdfLine {
 
 const INK: Rgb = [0.086, 0.098, 0.114];
 const DIM: Rgb = [0.37, 0.4, 0.43];
-const VERDICT_RGB: Record<ExportResult["verdict"], Rgb> = {
-  bahaya: [0.851, 0.176, 0.125],
-  kemungkinan: [0.71, 0.278, 0.031],
-  aman: [0.024, 0.463, 0.278],
-  belum: [0.37, 0.4, 0.43],
+const VERDICT_RGB: Record<VerdictCode, Rgb> = {
+  danger: [0.851, 0.176, 0.125],
+  possible: [0.71, 0.278, 0.031],
+  safe: [0.024, 0.463, 0.278],
+  unverified: [0.37, 0.4, 0.43],
 };
 
-/* WinAnsiEncoding: petakan karakter umum di luar Latin-1, sisanya diganti '-'. */
+/* WinAnsiEncoding: map common characters outside Latin-1, replace the rest with '-'. */
 function toWinAnsi(s: string): string {
   const map: Record<string, string> = {
     "—": "\x97", "–": "\x96", "‘": "\x91", "’": "\x92", "“": "\x93", "”": "\x94",
@@ -433,7 +448,7 @@ function wrapText(text: string, maxWidth: number, size: number, bold: boolean): 
   for (const word of words) {
     const candidate = current ? `${current} ${word}` : word;
     if (textWidth(candidate, size, bold) <= maxWidth || !current) {
-      // Kata tunggal lebih panjang dari lebar baris (URL/bukti): potong paksa.
+      // A single word longer than the line width (URL/evidence): hard-wrap it.
       if (!current && textWidth(word, size, bold) > maxWidth) {
         let rest = word;
         while (textWidth(rest, size, bold) > maxWidth) {
@@ -476,7 +491,10 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   const kv = (label: string, value: string) =>
     push(`${label}: ${value}`, 10, { indent: 0 });
 
-  const confirmed = result.findings.filter((f) => f.confidence === "terkonfirmasi").length;
+  const verdict = normalizeVerdict(result.verdict);
+  const confirmed = result.findings.filter(
+    (f) => normalizeConfidence(f.confidence) === "confirmed",
+  ).length;
   const possible = result.findings.length - confirmed;
   const kevCount = result.findings.filter((f) => f.kev).length;
   const scanned = new Intl.DateTimeFormat(localeFor(lang), {
@@ -485,8 +503,8 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
 
   push("CELAH.", 26, { bold: true });
   push(x.tagline, 10, { color: DIM, gapBefore: 2 });
-  push(`${VERDICT_WORD[lang][result.verdict]} — ${result.target}`, 20, {
-    bold: true, color: VERDICT_RGB[result.verdict], gapBefore: 18,
+  push(`${VERDICT_WORD[lang][verdict]} — ${result.target}`, 20, {
+    bold: true, color: VERDICT_RGB[verdict], gapBefore: 18,
   });
   if (result.pageTitle) push(result.pageTitle, 11, { color: DIM, gapBefore: 2 });
   if (result.ownerVerified) {
@@ -496,8 +514,8 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     );
   }
   const summary = result.partialReport
-    ? (result.partialReason ?? x.partialFallback(result.httpStatus))
-    : result.verdict === "belum"
+    ? (pickText(result.partialReason, lang) || x.partialFallback(result.httpStatus))
+    : verdict === "unverified"
       ? x.summaryUnverified
       : result.findings.length === 0
         ? x.summaryNone
@@ -521,18 +539,18 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   }
   result.findings.forEach((f, i) => {
     push(
-      `${i + 1}. ${f.component} ${f.version} — ${f.cveId} [${x.confidence[f.confidence]}]${f.kev ? ` [${x.kevActive}]` : ""}`,
+      `${i + 1}. ${f.component} ${f.version} — ${f.cveId} [${x.confidence[normalizeConfidence(f.confidence)]}]${f.kev ? ` [${x.kevActive}]` : ""}`,
       11.5, { bold: true, gapBefore: 14 },
     );
-    push(f.summary, 10.5, { gapBefore: 3 });
+    push(pickText(f.summary, lang), 10.5, { gapBefore: 3 });
     const detail = (label: string, value: string) =>
       push(`${label}: ${value}`, 9.5, { color: DIM, indent: 14, gapBefore: 2 });
-    detail(x.evidence, f.evidence);
+    detail(x.evidence, pickText(f.evidence, lang));
     detail(x.sources, `${(f.sources && f.sources.length > 0 ? f.sources.join(" · ") : "-")}${f.aliases && f.aliases.length > 0 ? ` · ${f.aliases.join(", ")}` : ""}`);
     detail("CVSS", f.cvss !== null
-      ? `${f.cvss.toFixed(1)}${f.severityLabel ? ` (${f.severityLabel})` : ""}${f.cvssVector ? ` · ${f.cvssVector}` : ""}`
+      ? `${f.cvss.toFixed(1)}${pickText(f.severityLabel, lang) ? ` (${pickText(f.severityLabel, lang)})` : ""}${f.cvssVector ? ` · ${f.cvssVector}` : ""}`
       : x.scoreUnavailable);
-    detail(x.affectedRange, f.affectedRange ?? x.notProvided);
+    detail(x.affectedRange, pickText(f.affectedRange, lang) || x.notProvided);
     detail("EPSS", f.epss !== null
       ? x.epss(f.epss.toFixed(3), f.epssPercentile !== null ? (f.epssPercentile * 100).toFixed(1).replace(".", lang === "id" ? "," : ".") : null)
       : x.notAvailable);
@@ -556,7 +574,7 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
         );
         push(row.evidence, 9.5, { color: DIM, indent: 14 });
         if (row.note) push(row.note, 9.5, { color: DIM, indent: 14 });
-        if (row.eol) push(row.eol, 9.5, { color: VERDICT_RGB.kemungkinan, indent: 14 });
+        if (row.eol) push(row.eol, 9.5, { color: VERDICT_RGB.possible, indent: 14 });
       }
     }
   }
@@ -591,11 +609,13 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     : result.thirdPartyScripts.map((s) => `${s.host} (${x.scriptsCount(s.count)}, SRI ${s.sriCount}/${s.count})`).join("; "));
   if (result.surfaceScore) {
     kv(x.surfaceScore,
-      `${result.surfaceScore.score}/100 ${result.surfaceScore.label} — ` +
-      result.surfaceScore.items.map((i) => `${i.label}: ${i.status} (${i.detail})`).join("; "));
+      `${result.surfaceScore.score}/100 ${surfaceScoreLabelText(result.surfaceScore.label, lang)} — ` +
+      result.surfaceScore.items.map((i) =>
+        `${pickText(i.label, lang)}: ${x.surfaceStatus[normalizeSurfaceStatus(i.status)]} (${pickText(i.detail, lang)})`,
+      ).join("; "));
   }
   if (result.cdnWaf && result.cdnWaf.length > 0) {
-    kv("CDN/WAF", result.cdnWaf.map((c) => `${c.name} (${c.evidence})`).join("; ") +
+    kv("CDN/WAF", result.cdnWaf.map((c) => `${c.name} (${pickText(c.evidence, lang)})`).join("; ") +
       ` — ${x.cdnOrigin}`);
   }
   if (result.dns) {
@@ -606,13 +626,13 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
       `SPF ${d.spf ? `${d.spfAll ?? "?"}all` : x.noneWord}; ` +
       `DMARC ${d.dmarc ? `p=${d.dmarcPolicy ?? "?"}${d.dmarcPct !== null ? ` pct=${d.dmarcPct}` : ""}` : x.noneWord}`);
     kv("CAA / DNSSEC",
-      `CAA ${d.caa.length ? d.caa.join("; ") : x.noneWord}; DNSSEC ${d.dnssec === null ? x.dnssecUnreadable : d.dnssec ? x.dnssecActive : x.dnssecInactive}`);
+      `CAA ${d.caa.length ? d.caa.join("; ") : x.noneWord}; DNSSEC ${d.dnssec === null ? x.dnssecUnreadable : d.dnssec ? x.dnssecActive : x.dnssecInactive}${pickText(d.dnssecNote, lang) ? ` — ${pickText(d.dnssecNote, lang)}` : ""}`);
   }
   if (result.cookies && result.cookies.length > 0) {
     kv("Cookie", result.cookies.map((c) =>
       `${c.name} (Secure ${c.secure ? x.yes : x.no}, HttpOnly ${c.httpOnly ? x.yes : x.no}, SameSite ${c.sameSite ?? "-"})`).join("; "));
   }
-  if (result.cors) kv("CORS", result.cors.note);
+  if (result.cors) kv("CORS", pickText(result.cors.note, lang));
   if (result.mixedContent) {
     kv("Mixed content", result.mixedContent.count === 0
       ? x.mixedNone
@@ -638,18 +658,18 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     kv("robots.txt", ps.robots?.present
       ? x.robotsPresent(ps.robots.sitemaps.length, ps.robots.disallowCount, ps.robots.allowCount)
       : x.absent);
-    kv("Manifest PWA", ps.manifest?.present
+    kv(x.manifestLabel, ps.manifest?.present
       ? x.manifestPresent(ps.manifest.name ?? ps.manifest.shortName ?? "—", ps.manifest.iconCount)
       : x.absent);
     kv("Service worker", ps.serviceWorker?.present
       ? `${x.serviceWorkerPresent}: ${ps.serviceWorker.url ?? ""}` : x.absent);
-    if (ps.faviconHash) kv("Hash favicon", `sha256:${ps.faviconHash.hash} · ${ps.faviconHash.bytes} B`);
+    if (ps.faviconHash) kv(x.faviconHash, `sha256:${ps.faviconHash.hash} · ${ps.faviconHash.bytes} B`);
     kv("Source map", `${ps.sourceMaps.count}${ps.sourceMaps.examples.length ? ` · ${ps.sourceMaps.examples.join(", ")}` : ""}`);
     if (ps.apiReferences.length === 0) {
       kv("API", x.apiRefsNone);
     } else {
       for (const ref of ps.apiReferences) {
-        kv(`API ${ref.kind.toUpperCase()}${ref.method ? ` ${ref.method}` : ""}`, `${ref.url} · ${ref.source}`);
+        kv(`API ${ref.kind.toUpperCase()}${ref.method ? ` ${ref.method}` : ""}`, `${ref.url} · ${pickText(ref.source, lang)}`);
       }
       push(x.apiRefsNote, 9.5, { color: DIM });
     }
@@ -658,7 +678,7 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     const subs = result.subdomains;
     push(x.subdomainsHeading, 14, { bold: true, gapBefore: 20 });
     if (subs.error) {
-      push(x.ctUnreadable(subs.error), 9.5, { color: DIM });
+      push(x.ctUnreadable(pickText(subs.error, lang)), 9.5, { color: DIM });
     } else if (subs.entries.length === 0) {
       push(x.subdomainsNone(subs.domain), 9.5, { color: DIM });
     } else {
@@ -671,15 +691,15 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
         const detail = [
           entry.stack.length ? entry.stack.join(" · ") : null,
           [entry.server, ...entry.cdnWaf].filter(Boolean).join(" · ") || null,
-          entry.interestReasons?.join(" · "),
-          entry.note,
+          entry.interestReasons?.map((r) => pickText(r, lang)).join(" · "),
+          pickText(entry.note, lang) || null,
         ].filter(Boolean).join(" — ");
         if (detail) push(detail, 9.5, { color: DIM, indent: 14 });
       }
     }
   }
 
-  for (const note of result.notes) push(note, 9.5, { color: DIM, gapBefore: 10 });
+  for (const note of result.notes) push(pickText(note, lang), 9.5, { color: DIM, gapBefore: 10 });
   push(x.footerNote, 9, { color: DIM, gapBefore: 16 });
   return lines;
 }
@@ -690,7 +710,7 @@ function escapePdfText(s: string): string {
 
 export function buildReportPdf(result: ExportResult, shareUrl: string | null, lang: Lang = "id"): Uint8Array {
   const lines = buildLines(result, shareUrl, lang);
-  // Paginasi: tiap halaman daftar operasi teks.
+  // Pagination: one list of text operations per page.
   const pages: string[][] = [];
   let ops: string[] = [];
   let y = PAGE_H - MARGIN;
@@ -710,9 +730,9 @@ export function buildReportPdf(result: ExportResult, shareUrl: string | null, la
 
   const objects: string[] = [];
   const addObject = (body: string): number => { objects.push(body); return objects.length; };
-  // 1 katalog, 2 pages, 3 font reguler, 4 font tebal; halaman menyusul.
+  // 1 catalog, 2 pages, 3 regular font, 4 bold font; pages follow.
   addObject("<< /Type /Catalog /Pages 2 0 R >>");
-  addObject(""); // diisi setelah halaman diketahui
+  addObject(""); // filled in once the pages are known
   addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
   addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
   const pageIds: number[] = [];
