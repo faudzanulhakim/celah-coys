@@ -9,6 +9,11 @@ import {
   computeSurfaceScore,
   detectBundleComponents,
   detectCdnWaf,
+  detectServices,
+  extractApiReferences,
+  parseManifest,
+  parseRobots,
+  rankSubdomainInterest,
   fileProofMatches,
   metaProofMatches,
   parseCookies,
@@ -631,5 +636,81 @@ describe("inventaris stack (builder murni)", () => {
     const empty = buildStackInventory({ components: [], findings: [], cdnWaf: [] });
     expect(empty.total).toBe(0);
     expect(empty.layers).toEqual([]);
+  });
+});
+
+describe("perluasan scanning maksimal (murni)", () => {
+  test("layanan pihak ketiga khas terdeteksi, vendor polos tidak", () => {
+    const html = `
+      <script src="https://www.googletagmanager.com/gtm.js?id=GTM-ABC123"></script>
+      <script src="https://js.stripe.com/v3"></script>
+      <script src="https://client.crisp.chat/l.js"></script>
+      <link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet">
+      <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+      <p>Kami memakai Stripe dan Google untuk pembayaran.</p>`;
+    const names = detectServices(html).map((c) => c.name);
+    expect(names).toContain("Google Tag Manager");
+    expect(names).toContain("Stripe");
+    expect(names).toContain("Crisp");
+    expect(names).toContain("Google Fonts");
+    expect(names).toContain("Cloudflare Turnstile");
+    expect(detectServices("<p>Stripe Google Intercom</p>")).toEqual([]);
+  });
+
+  test("parser robots + manifest", () => {
+    const robots = parseRobots(
+      "User-agent: *\nDisallow: /admin/\nDisallow: /tmp/\nAllow: /\nCrawl-delay: 5\nSitemap: https://example.com/sitemap.xml\nSitemap: /news.xml",
+      "https://example.com/",
+    );
+    expect(robots.present).toBe(true);
+    expect(robots.disallowCount).toBe(2);
+    expect(robots.allowCount).toBe(1);
+    expect(robots.crawlDelay).toBe("5");
+    expect(robots.sitemaps).toEqual([
+      "https://example.com/sitemap.xml",
+      "https://example.com/news.xml",
+    ]);
+    const manifest = parseManifest(
+      JSON.stringify({ name: "Contoh App", short_name: "Contoh", display: "standalone", icons: [{}, {}], theme_color: "#111111" }),
+      "https://example.com/manifest.webmanifest",
+    );
+    expect(manifest?.name).toBe("Contoh App");
+    expect(manifest?.iconCount).toBe(2);
+    expect(parseManifest("<html>bukan json</html>", "https://example.com/m.json")).toBeNull();
+    expect(parseManifest("{}", "https://example.com/m.json")).toBeNull();
+  });
+
+  test("referensi API dicatat tanpa query token, metode dari panggilan", () => {
+    const code = `
+      fetch("/api/users?token=rahasia");
+      fetch("https://api.example.com/v1/orders", { method: "POST" });
+      axios.delete("/api/items/3");
+      const ws = new WebSocket("wss://example.com/socket");
+      const gql = "/graphql";
+      fetch("/halaman-biasa");
+    `;
+    const refs = extractApiReferences(code, "https://example.com/", "bundle uji");
+    expect(refs).toContainEqual({ kind: "rest", method: "GET", url: "https://example.com/api/users", source: "bundle uji" });
+    expect(refs).toContainEqual({ kind: "rest", method: "POST", url: "https://api.example.com/v1/orders", source: "bundle uji" });
+    expect(refs).toContainEqual({ kind: "rest", method: "DELETE", url: "https://example.com/api/items/3", source: "bundle uji" });
+    expect(refs.some((r) => r.kind === "websocket")).toBe(true);
+    expect(refs.some((r) => r.kind === "graphql" && r.url.endsWith("/graphql"))).toBe(true);
+    expect(JSON.stringify(refs)).not.toContain("rahasia");
+    expect(refs.some((r) => r.url.includes("halaman-biasa"))).toBe(false);
+  });
+
+  test("ranking subdomain menarik dari fakta publik", () => {
+    const admin = rankSubdomainInterest({
+      name: "admin.example.com", checked: true, status: 200,
+      title: "Admin Login", server: "nginx/1.24.0", cdnWaf: [],
+      stack: ["WordPress 6.5.2"], note: null,
+    });
+    expect(admin.interesting).toBe(true);
+    expect(admin.reasons.length).toBeGreaterThanOrEqual(3);
+    const plain = rankSubdomainInterest({
+      name: "www.example.com", checked: true, status: 404,
+      title: null, server: null, cdnWaf: [], stack: [], note: null,
+    });
+    expect(plain.interesting).toBe(false);
   });
 });
