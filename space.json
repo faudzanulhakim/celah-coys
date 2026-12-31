@@ -1,8 +1,0 @@
-{
-  "description": "CELAH is a web prototype that scans a public domain, fingerprints its exposed web technologies and versions, and renders matching CVEs with evidence.",
-  "entry": "client/dist/index.html",
-  "name": "CELAH",
-  "platformVersion": 33,
-  "runtime": "typescript",
-  "slug": "celah"
-}
