@@ -43,6 +43,37 @@ export const monitors = sqliteTable("monitors", {
     .$defaultFn(() => new Date()),
 });
 
+// Mode pemilik terverifikasi tanpa login: tantangan verifikasi sekali
+// pakai terikat hash token pemilik rahasia browser + hash token bukti.
+// Token mentah tidak pernah disimpan di server. Bukti cocok -> baris
+// verified_domains berlaku 30 hari, bisa dicabut pemilik tokennya.
+export const ownerChallenges = sqliteTable("owner_challenges", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  domain: text("domain").notNull(),
+  ownerTokenHash: text("owner_token_hash").notNull(),
+  challengeTokenHash: text("challenge_token_hash").notNull().unique(),
+  attempts: integer("attempts").notNull().default(0),
+  lastAttemptAt: integer("last_attempt_at", { mode: "timestamp_ms" }),
+  consumedAt: integer("consumed_at", { mode: "timestamp_ms" }),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+export const verifiedDomains = sqliteTable("verified_domains", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  domain: text("domain").notNull(),
+  ownerTokenHash: text("owner_token_hash").notNull(),
+  method: text("method", { enum: ["dns-txt", "well-known", "meta-tag"] }).notNull(),
+  verifiedAt: integer("verified_at", { mode: "timestamp_ms" }).notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  lastDeepScanAt: integer("last_deep_scan_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 export const kevCache = sqliteTable("kev_cache", {
   id: integer("id").primaryKey(),
   cveIdsJson: text("cve_ids_json").notNull(),

@@ -6,10 +6,14 @@ import { and, asc, desc, eq } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import {
+  CELAH_USER_AGENT,
   ScanError,
+  checkOwnerProof,
   fetchDnsSurface,
   fetchKev,
   mergeCdnWafFromDns,
+  parseOwnerDomain,
+  parseTarget,
   rematchStoredStack,
   sendWebhookAlert,
   stageCheckAssets,
@@ -17,6 +21,7 @@ import {
   stageMatchCves,
   validateWebhookUrl,
   type Finding,
+  type OwnerVerifiedInfo,
   type PartialScan,
   type ScanResult,
   type TlsInfo,
@@ -64,8 +69,19 @@ const findingSchema = z.object({
   evidence: z.string(),
 });
 
+const ownerVerifiedSchema = z
+  .object({
+    domain: z.string(),
+    method: z.enum(["dns-txt", "well-known", "meta-tag"]),
+    verifiedAt: z.string(),
+    expiresAt: z.string(),
+  })
+  .nullable();
+
 const resultSchema = z.object({
   target: z.string(),
+  ownerVerified: ownerVerifiedSchema,
+  deepScan: z.boolean(),
   finalUrl: z.string(),
   httpStatus: z.number(),
   scannedAt: z.string(),
@@ -223,6 +239,8 @@ async function kevCached(deps: Deps): Promise<Map<string, string | null> | null>
 // Laporan lama (sebelum detail diperluas) dilengkapi nilai kosong yang jujur.
 export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "target" | "finalUrl" | "httpStatus" | "scannedAt" | "verdict" | "findings" | "components" | "notes" | "kevChecked" | "epssChecked">): ScanResult {
   return {
+    ownerVerified: null,
+    deepScan: false,
     durationMs: null,
     pageTitle: null,
     serverHeader: null,
@@ -538,6 +556,76 @@ async function loadOwnedMonitor(deps: Deps, ownerToken: string, monitorId: numbe
 }
 
 
+// ---------- Mode pemilik terverifikasi tanpa login ----------
+// Token pemilik rahasia terpisah hidup di browser; server hanya menyimpan
+// hash SHA-256-nya. Token bukti sekali pakai juga hanya hash-nya yang
+// disimpan dan terikat ke token pemilik pembuat tantangannya, jadi token
+// yang bocor tidak bisa dipakai orang lain mengklaim domain yang sama.
+
+const CHALLENGE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const VERIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const VERIFY_CHECK_COOLDOWN_MS = 15 * 1000;
+const VERIFY_MAX_ATTEMPTS = 50;
+const CHALLENGE_MAX_PER_DOMAIN_HOUR = 20;
+const MAX_VERIFIED_PER_OWNER = 20;
+const DEEP_SCAN_COOLDOWN_MS = 60 * 1000;
+
+async function hashToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+const verifiedDomainSchema = z.object({
+  id: z.number(),
+  domain: z.string(),
+  method: z.enum(["dns-txt", "well-known", "meta-tag"]),
+  verifiedAt: z.string(),
+  expiresAt: z.string(),
+  expired: z.boolean(),
+});
+type VerifiedDomainSummary = z.infer<typeof verifiedDomainSchema>;
+type VerifiedRow = typeof schema.verifiedDomains.$inferSelect;
+
+function verifiedSummary(row: VerifiedRow): VerifiedDomainSummary {
+  return {
+    id: row.id,
+    domain: row.domain,
+    method: row.method,
+    verifiedAt: row.verifiedAt.toISOString(),
+    expiresAt: row.expiresAt.toISOString(),
+    expired: row.expiresAt.getTime() <= Date.now(),
+  };
+}
+
+async function loadVerifiedForHost(
+  deps: Deps,
+  ownerToken: string,
+  host: string,
+): Promise<{ row: VerifiedRow; info: OwnerVerifiedInfo } | null> {
+  const db = deps.db;
+  const ownerTokenHash = await hashToken(ownerToken);
+  const [row] = await db
+    .select()
+    .from(schema.verifiedDomains)
+    .where(
+      and(
+        eq(schema.verifiedDomains.ownerTokenHash, ownerTokenHash),
+        eq(schema.verifiedDomains.domain, host),
+      ),
+    );
+  if (!row || row.expiresAt.getTime() <= Date.now()) return null;
+  return {
+    row,
+    info: {
+      domain: row.domain,
+      method: row.method,
+      verifiedAt: row.verifiedAt.toISOString(),
+      expiresAt: row.expiresAt.toISOString(),
+    },
+  };
+}
+
+
 // Helper tipe: request zod menentukan tipe args handler, response zod
 // menentukan tipe hasil, tanpa runtime host apa pun.
 function defineAction<Req, Res>(def: {
@@ -552,8 +640,12 @@ function defineAction<Req, Res>(def: {
 export function createActions(deps: ServiceDeps) {
   return {
   scanStart: defineAction({
-    description: "Tahap 1 scan CELAH: validasi target publik, ambil halaman utama (atau laporan parsial bila target menolak), fingerprint header/CDN-WAF/cookie, DNS & email, dan TLS.",
-    request: z.object({ target: z.string().trim().min(1, "Isi domain atau URL dulu.").max(300) }),
+    description: "Tahap 1 scan CELAH: validasi target publik, ambil halaman utama (atau laporan parsial bila target menolak), fingerprint header/CDN-WAF/cookie, DNS & email, dan TLS; scan dalam hanya untuk domain terverifikasi milik token pemilik.",
+    request: z.object({
+      target: z.string().trim().min(1, "Isi domain atau URL dulu.").max(300),
+      verifiedOwnerToken: tokenSchema.nullable().optional(),
+      requireOwnerVerified: z.boolean().optional(),
+    }),
     response: z.object({
       ok: z.boolean(),
       scanId: z.number().nullable(),
@@ -565,7 +657,42 @@ export function createActions(deps: ServiceDeps) {
     async handler(args) {
       const db = deps.db;
       try {
-        const partial = await stageFetchHomepage(args.target, deps.resolveDns);
+        // Scan dalam digerbangi verifikasi kepemilikan: host target harus
+        // persis domain yang terverifikasi untuk token pemilik ini dan
+        // belum kedaluwarsa. Token salah / domain orang lain ditolak.
+        let ownerVerified: OwnerVerifiedInfo | null = null;
+        if (args.verifiedOwnerToken || args.requireOwnerVerified) {
+          const host = parseTarget(args.target).hostname.toLowerCase().replace(/\.$/, "");
+          const verified = args.verifiedOwnerToken
+            ? await loadVerifiedForHost(deps, args.verifiedOwnerToken, host)
+            : null;
+          if (!verified) {
+            if (args.requireOwnerVerified) {
+              throw new ScanError(
+                `${host} belum terverifikasi untuk token pemilik ini (atau verifikasinya kedaluwarsa), jadi scan dalam ditolak. Buktikan kepemilikan di Panel Mode pemilik, atau scan publik biasa tanpa mode pemilik.`,
+              );
+            }
+          } else {
+            if (
+              verified.row.lastDeepScanAt &&
+              Date.now() - verified.row.lastDeepScanAt.getTime() < DEEP_SCAN_COOLDOWN_MS
+            ) {
+              const waitSec = Math.ceil(
+                (DEEP_SCAN_COOLDOWN_MS - (Date.now() - verified.row.lastDeepScanAt.getTime())) / 1000,
+              );
+              throw new ScanError(`Scan dalam ${host} baru saja jalan. Tunggu ±${waitSec} detik agar servermu tidak dibebani.`);
+            }
+            await db
+              .update(schema.verifiedDomains)
+              .set({ lastDeepScanAt: new Date() })
+              .where(eq(schema.verifiedDomains.id, verified.row.id));
+            ownerVerified = verified.info;
+          }
+        }
+        const partial = await stageFetchHomepage(args.target, deps.resolveDns, {
+          deep: Boolean(ownerVerified),
+          ownerVerified,
+        });
         if (partial.faviconData) {
           // Favicon disimpan inline sebagai data URL di laporan; tidak ada
           // penyimpanan blob eksternal di versi mandiri.
@@ -964,6 +1091,226 @@ export function createActions(deps: ServiceDeps) {
         }
       }
       return { checked, skipped, alerts, newCveCount };
+    },
+  }),
+
+  createOwnerChallenge: defineAction({
+    description: "Buat tantangan bukti kepemilikan domain untuk mode pemilik terverifikasi: token acak sekali pakai terikat token pemilik rahasia browser, dengan instruksi DNS TXT, file well-known, dan meta tag.",
+    request: z.object({
+      domain: z.string().trim().min(1, "Isi domain milikmu dulu.").max(300),
+      ownerToken: tokenSchema.nullable().optional(),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      ownerToken: z.string().nullable(),
+      domain: z.string().nullable(),
+      challengeToken: z.string().nullable(),
+      expiresAt: z.string().nullable(),
+      dnsName: z.string().nullable(),
+      dnsValue: z.string().nullable(),
+      fileUrl: z.string().nullable(),
+      metaTag: z.string().nullable(),
+      userAgent: z.string(),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      const fail = (error: string) => ({
+        ok: false, error, ownerToken: null, domain: null, challengeToken: null,
+        expiresAt: null, dnsName: null, dnsValue: null, fileUrl: null, metaTag: null,
+        userAgent: CELAH_USER_AGENT,
+      });
+      try {
+        const domain = parseOwnerDomain(args.domain);
+        const ownerToken = args.ownerToken ?? newShareToken();
+        const ownerTokenHash = await hashToken(ownerToken);
+        // Anti-abuse: batasi pembuatan tantangan per domain per jam.
+        const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
+        const recent = await db
+          .select()
+          .from(schema.ownerChallenges)
+          .where(eq(schema.ownerChallenges.domain, domain));
+        if (recent.filter((r) => r.createdAt.getTime() > hourAgo.getTime()).length >= CHALLENGE_MAX_PER_DOMAIN_HOUR) {
+          throw new ScanError(`Terlalu banyak tantangan verifikasi dibuat untuk ${domain} dalam sejam terakhir. Coba lagi nanti.`);
+        }
+        // Tantangan lama pemilik ini untuk domain sama hangus: token bukti
+        // yang pernah ditampilkan tidak bisa dipakai lagi.
+        await db
+          .delete(schema.ownerChallenges)
+          .where(
+            and(
+              eq(schema.ownerChallenges.ownerTokenHash, ownerTokenHash),
+              eq(schema.ownerChallenges.domain, domain),
+            ),
+          );
+        const challengeToken = newShareToken();
+        const expiresAt = new Date(Date.now() + CHALLENGE_TTL_MS);
+        await db.insert(schema.ownerChallenges).values({
+          domain,
+          ownerTokenHash,
+          challengeTokenHash: await hashToken(challengeToken),
+          expiresAt,
+        });
+        return {
+          ok: true,
+          error: null,
+          ownerToken,
+          domain,
+          challengeToken,
+          expiresAt: expiresAt.toISOString(),
+          dnsName: `_celah-verify.${domain}`,
+          dnsValue: `celah-verify=${challengeToken}`,
+          fileUrl: `https://${domain}/.well-known/celah-verify.txt`,
+          metaTag: `<meta name="celah-verify" content="${challengeToken}">`,
+          userAgent: CELAH_USER_AGENT,
+        };
+      } catch (e) {
+        return fail(errorMessage(e));
+      }
+    },
+  }),
+
+  checkOwnerVerification: defineAction({
+    description: "Periksa bukti kepemilikan domain (DNS TXT, file well-known, meta tag) untuk satu tantangan; cocok berarti domain terverifikasi 30 hari untuk token pemilik itu, token bukti hangus sekali pakai.",
+    request: z.object({ ownerToken: tokenSchema, challengeToken: tokenSchema }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      verified: z.boolean(),
+      domain: z.string().nullable(),
+      method: z.enum(["dns-txt", "well-known", "meta-tag"]).nullable(),
+      expiresAt: z.string().nullable(),
+      checks: z.array(
+        z.object({
+          method: z.enum(["dns-txt", "well-known", "meta-tag"]),
+          found: z.boolean(),
+          detail: z.string(),
+        }),
+      ),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      const fail = (error: string) => ({
+        ok: false, error, verified: false, domain: null, method: null,
+        expiresAt: null, checks: [],
+      });
+      try {
+        const [challenge] = await db
+          .select()
+          .from(schema.ownerChallenges)
+          .where(eq(schema.ownerChallenges.challengeTokenHash, await hashToken(args.challengeToken)));
+        const ownerTokenHash = await hashToken(args.ownerToken);
+        if (!challenge || challenge.ownerTokenHash !== ownerTokenHash) {
+          throw new ScanError("Token verifikasi tidak dikenal untuk token pemilik ini. Buat tantangan baru dari browser yang sama, lalu pasang buktinya.");
+        }
+        if (challenge.consumedAt) {
+          throw new ScanError("Token verifikasi ini sudah pernah dipakai dan hangus. Buat tantangan baru bila perlu verifikasi ulang.");
+        }
+        if (challenge.expiresAt.getTime() <= Date.now()) {
+          throw new ScanError("Tantangan verifikasi ini sudah kedaluwarsa. Buat tantangan baru, lalu pasang token barunya.");
+        }
+        if (challenge.attempts >= VERIFY_MAX_ATTEMPTS) {
+          throw new ScanError("Tantangan ini sudah terlalu sering diperiksa. Buat tantangan baru dengan token segar.");
+        }
+        if (
+          challenge.lastAttemptAt &&
+          Date.now() - challenge.lastAttemptAt.getTime() < VERIFY_CHECK_COOLDOWN_MS
+        ) {
+          const waitSec = Math.ceil(
+            (VERIFY_CHECK_COOLDOWN_MS - (Date.now() - challenge.lastAttemptAt.getTime())) / 1000,
+          );
+          throw new ScanError(`Pemeriksaan verifikasi dibatasi agar tidak membebani DNS/servermu. Coba lagi dalam ±${waitSec} detik.`);
+        }
+        await db
+          .update(schema.ownerChallenges)
+          .set({ attempts: challenge.attempts + 1, lastAttemptAt: new Date() })
+          .where(eq(schema.ownerChallenges.id, challenge.id));
+        const checks = await checkOwnerProof(challenge.domain, args.challengeToken, deps.resolveDns);
+        const hit = checks.find((c) => c.found);
+        if (!hit) {
+          return {
+            ok: true, error: null, verified: false, domain: challenge.domain,
+            method: null, expiresAt: null, checks,
+          };
+        }
+        const existing = await db
+          .select()
+          .from(schema.verifiedDomains)
+          .where(eq(schema.verifiedDomains.ownerTokenHash, ownerTokenHash));
+        const sameDomain = existing.find((r) => r.domain === challenge.domain);
+        if (!sameDomain && existing.length >= MAX_VERIFIED_PER_OWNER) {
+          throw new ScanError(`Batas ${MAX_VERIFIED_PER_OWNER} domain terverifikasi per token pemilik tercapai. Cabut salah satu dulu.`);
+        }
+        const now = new Date();
+        const expiresAt = new Date(now.getTime() + VERIFIED_TTL_MS);
+        await db
+          .update(schema.ownerChallenges)
+          .set({ consumedAt: now })
+          .where(eq(schema.ownerChallenges.id, challenge.id));
+        if (sameDomain) {
+          await db
+            .update(schema.verifiedDomains)
+            .set({ method: hit.method, verifiedAt: now, expiresAt })
+            .where(eq(schema.verifiedDomains.id, sameDomain.id));
+        } else {
+          await db.insert(schema.verifiedDomains).values({
+            domain: challenge.domain,
+            ownerTokenHash,
+            method: hit.method,
+            verifiedAt: now,
+            expiresAt,
+          });
+        }
+        return {
+          ok: true, error: null, verified: true, domain: challenge.domain,
+          method: hit.method, expiresAt: expiresAt.toISOString(), checks,
+        };
+      } catch (e) {
+        return fail(errorMessage(e));
+      }
+    },
+  }),
+
+  listVerifiedDomains: defineAction({
+    description: "Daftar domain terverifikasi milik satu token pemilik rahasia, tanpa login; token lain tidak melihat apa pun.",
+    request: z.object({ ownerToken: tokenSchema }),
+    response: z.object({ domains: z.array(verifiedDomainSchema) }),
+    async handler(args) {
+      const db = deps.db;
+      const rows = await db
+        .select()
+        .from(schema.verifiedDomains)
+        .where(eq(schema.verifiedDomains.ownerTokenHash, await hashToken(args.ownerToken)))
+        .orderBy(desc(schema.verifiedDomains.verifiedAt));
+      return { domains: rows.map(verifiedSummary) };
+    },
+  }),
+
+  revokeVerifiedDomain: defineAction({
+    description: "Cabut verifikasi kepemilikan satu domain; wajib token pemilik yang memverifikasinya, scan dalam domain itu langsung berhenti.",
+    request: z.object({ ownerToken: tokenSchema, domainId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+    async handler(args) {
+      const db = deps.db;
+      try {
+        const ownerTokenHash = await hashToken(args.ownerToken);
+        const [row] = await db
+          .select()
+          .from(schema.verifiedDomains)
+          .where(
+            and(
+              eq(schema.verifiedDomains.id, args.domainId),
+              eq(schema.verifiedDomains.ownerTokenHash, ownerTokenHash),
+            ),
+          );
+        if (!row) {
+          throw new ScanError("Domain terverifikasi tidak ditemukan untuk token pemilik itu. Token salah atau verifikasi sudah dicabut.");
+        }
+        await db.delete(schema.verifiedDomains).where(eq(schema.verifiedDomains.id, row.id));
+        return { ok: true, error: null };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e) };
+      }
     },
   }),
   };

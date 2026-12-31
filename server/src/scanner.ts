@@ -131,8 +131,21 @@ export interface SitemapInfo {
   pagesChecked: string[];
 }
 
+// Mode pemilik terverifikasi: pemilik membuktikan kepemilikan domain
+// (DNS TXT / file well-known / meta tag), lalu mengizinkan scan dalam
+// dengan user agent jujur yang sama. Bukan bypass WAF, bukan menyamar:
+// WAF pemilik sendiri yang memutihkan UA CELAH atas izin pemiliknya.
+export interface OwnerVerifiedInfo {
+  domain: string;
+  method: "dns-txt" | "well-known" | "meta-tag";
+  verifiedAt: string;
+  expiresAt: string;
+}
+
 export interface ScanResult {
   target: string;
+  ownerVerified: OwnerVerifiedInfo | null;
+  deepScan: boolean;
   finalUrl: string;
   httpStatus: number;
   scannedAt: string;
@@ -166,6 +179,8 @@ export interface ScanResult {
 
 export interface PartialScan {
   target: string;
+  ownerVerified?: OwnerVerifiedInfo | null;
+  deepScan?: boolean;
   finalUrl: string;
   httpStatus: number;
   startedAtMs: number;
@@ -204,6 +219,10 @@ export interface AssetCheck {
 export class ScanError extends Error {}
 
 const UA = "CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)";
+// User agent persis yang dikirim semua fetch CELAH, ditampilkan apa
+// adanya di panduan whitelist WAF mode pemilik. Tidak pernah diganti
+// menyamar browser, termasuk pada scan dalam pemilik terverifikasi.
+export const CELAH_USER_AGENT = UA;
 const VERSION_RX = /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/;
 
 // ---------- Validasi target (anti-SSRF) ----------
@@ -945,7 +964,12 @@ for (const sig of cookieSignals) {
   return { components, cdnWaf, cookies: parseCookies(page.setCookies), wordpressSeen };
 }
 
-export async function stageFetchHomepage(targetInput: string, resolve: DnsResolver): Promise<PartialScan> {
+export async function stageFetchHomepage(
+  targetInput: string,
+  resolve: DnsResolver,
+  opts?: { deep?: boolean; ownerVerified?: OwnerVerifiedInfo | null },
+): Promise<PartialScan> {
+  const deep = Boolean(opts?.deep && opts?.ownerVerified);
   const startedAtMs = Date.now();
   const target = parseTarget(targetInput);
   const page = await safeFetch(target, resolve, { maxBytes: 1_500_000, timeoutMs: 12_000 });
@@ -983,6 +1007,8 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     const partialReason = `${target.hostname} ${reason}. Halaman utama tidak terbaca, jadi stack dan CVE-nya belum terverifikasi — bukan aman. Laporan parsial ini hanya dari header respons, TLS, DNS, dan security.txt yang bisa dibaca sopan.`;
     return {
       target: target.hostname,
+      ownerVerified: opts?.ownerVerified ?? null,
+      deepScan: deep,
       finalUrl: page.url,
       httpStatus: page.status,
       startedAtMs,
@@ -1009,7 +1035,12 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       components: headerFp.components,
       assetChecks: [],
       wpEvidence: [],
-      notes: [partialReason],
+      notes: deep
+        ? [
+            partialReason,
+            `Domain ini terverifikasi milikmu, tetapi WAF/proteksi di depannya masih menolak user agent jujur "${UA}". Putihkan user agent itu di WAF milikmu sendiri (panduan di Panel Mode pemilik), lalu scan dalam lagi — CELAH tidak menyamar dan tidak menembus proteksi.`,
+          ]
+        : [partialReason],
     };
   }
   const html = page.body;
@@ -1104,7 +1135,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   const assetUrls: { url: URL; tag: string; integrity: boolean; rel: string }[] = [];
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
-  while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < 300) {
+  while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < (deep ? 900 : 300)) {
     const tag = tagMatch[0];
     const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
     if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
@@ -1205,7 +1236,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     }
 
     const isCss = asset.tag === "link" && (asset.rel.includes("stylesheet") || /\.css($|\?)/i.test(path));
-    if (isCss && cssCandidates.length < 6 && !cssCandidates.includes(asset.url.toString())) {
+    if (isCss && cssCandidates.length < (deep ? 14 : 6) && !cssCandidates.includes(asset.url.toString())) {
       cssCandidates.push(asset.url.toString());
     }
 
@@ -1233,7 +1264,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         });
         // Banner file menguatkan versi (dan bisa memberi versi yang belum ada).
         const queued = assetChecks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
-        if (!queued && lib.bannerRx && assetChecks.filter((a) => a.type === "js-banner").length < 14) {
+        if (!queued && lib.bannerRx && assetChecks.filter((a) => a.type === "js-banner").length < (deep ? 32 : 14)) {
           assetChecks.push({ type: "js-banner", url: asset.url.toString(), componentName: lib.name });
         }
         break;
@@ -1282,7 +1313,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   }
   // Banner di CSS terkompilasi (Tailwind/Bootstrap/Font Awesome) diperiksa
   // tahap 2; maksimal 3 berkas CSS pertama yang dirujuk.
-  for (const url of cssCandidates.slice(0, 3)) {
+  for (const url of cssCandidates.slice(0, deep ? 8 : 3)) {
     assetChecks.push({ type: "css-banner", url, componentName: "" });
   }
 
@@ -1309,7 +1340,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     }
   }
 
-  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, 12)) {
+  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 40 : 12)) {
     upsertComponent(components, {
       name: `Plugin ${prettySlug(slug)}`,
       kind: "plugin",
@@ -1329,7 +1360,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       componentName: `Plugin ${prettySlug(slug)}`,
     });
   }
-  for (const [slug, ver] of [...wpThemes.entries()].slice(0, 4)) {
+  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 12 : 4)) {
     upsertComponent(components, {
       name: `Theme ${prettySlug(slug)}`,
       kind: "theme",
@@ -1350,7 +1381,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     });
   }
 
-  for (const [host, info] of [...thirdParty.entries()].slice(0, 10)) {
+  for (const [host, info] of [...thirdParty.entries()].slice(0, deep ? 25 : 10)) {
     upsertComponent(components, {
       name: host,
       kind: "script",
@@ -1372,7 +1403,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   // readme/header WordPress; total dibatasi agar scan tetap cepat.
   const checkRank = (a: AssetCheck) =>
     a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" || a.type === "wp-feed" ? 3 : 2;
-  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, 24);
+  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, deep ? 64 : 24);
   // Mixed content: subresource http:// di halaman https (script, style,
   // gambar, iframe, media). Tautan <a> bukan mixed content, tidak dihitung.
   let mixedContent: MixedContentInfo | null = null;
@@ -1395,6 +1426,8 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   }
   return {
     target: target.hostname,
+    ownerVerified: opts?.ownerVerified ?? null,
+    deepScan: deep,
     finalUrl: page.url,
     httpStatus: page.status,
     startedAtMs,
@@ -1533,6 +1566,7 @@ function fingerprintExtraPage(
   html: string,
   pageUrl: URL,
 ): AssetCheck[] {
+  const deep = Boolean(partial.deepScan && partial.ownerVerified);
   const prefix = `Halaman sitemap ${pageUrl.pathname} · `;
   const checks: AssetCheck[] = [];
   const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1]
@@ -1546,7 +1580,7 @@ function fingerprintExtraPage(
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
   let seen = 0;
-  while ((tagMatch = tagRx.exec(html)) !== null && seen < 300) {
+  while ((tagMatch = tagRx.exec(html)) !== null && seen < (deep ? 900 : 300)) {
     const tag = tagMatch[0];
     const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
     if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
@@ -1595,7 +1629,7 @@ function fingerprintExtraPage(
         checkedCve: false,
       });
       const queued = checks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
-      if (!queued && lib.bannerRx && checks.filter((a) => a.type === "js-banner").length < 6) {
+      if (!queued && lib.bannerRx && checks.filter((a) => a.type === "js-banner").length < (deep ? 14 : 6)) {
         checks.push({ type: "js-banner", url: asset.toString(), componentName: lib.name });
       }
       break;
@@ -1614,7 +1648,7 @@ function fingerprintExtraPage(
       checkedCve: false,
     });
   }
-  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, 8)) {
+  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, deep ? 24 : 8)) {
     const name = `Plugin ${prettySlug(slug)}`;
     const isNew = !partial.components.some((c) => c.name === name && c.kind === "plugin");
     upsertComponent(partial.components, {
@@ -1629,7 +1663,7 @@ function fingerprintExtraPage(
       checks.push({ type: "wp-readme", url: new URL(`/wp-content/plugins/${slug}/readme.txt`, pageUrl).toString(), componentName: name });
     }
   }
-  for (const [slug, ver] of [...wpThemes.entries()].slice(0, 3)) {
+  for (const [slug, ver] of [...wpThemes.entries()].slice(0, deep ? 8 : 3)) {
     const name = `Theme ${prettySlug(slug)}`;
     const isNew = !partial.components.some((c) => c.name === name && c.kind === "theme");
     upsertComponent(partial.components, {
@@ -1651,6 +1685,7 @@ function fingerprintExtraPage(
 // sitemap publik. Tanpa brute force, tanpa enumerasi direktori, tanpa
 // menebak path admin. Semua lewat safeFetch anti-SSRF yang sama.
 async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<void> {
+  const deep = Boolean(partial.deepScan && partial.ownerVerified);
   const finalUrl = new URL(partial.finalUrl);
   let extraFetches = 0;
 
@@ -1681,10 +1716,12 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
 
   })();
   const sitemapTask = (async () => {
-  if (partial.partialReport) {
-    // Laporan parsial tidak mengikuti sitemap: halaman utama saja ditolak,
-    // CELAH tidak mencari jalan lain masuk. security.txt tetap dibaca
-    // karena memang diterbitkan untuk publik.
+  if (partial.partialReport && !deep) {
+    // Laporan parsial publik tidak mengikuti sitemap: halaman utama saja
+    // ditolak, CELAH tidak mencari jalan lain masuk. security.txt tetap
+    // dibaca karena memang diterbitkan untuk publik. Scan dalam pemilik
+    // terverifikasi berbeda: pemiliknya sendiri yang mengizinkan, jadi
+    // sitemap publiknya tetap dibaca dengan UA jujur yang sama.
     partial.sitemap = null;
     return;
   }
@@ -1700,11 +1737,11 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
     if (res.status < 400 && /<(urlset|sitemapindex)[\s>]/i.test(res.body)) {
       pageLocs = locsOf(res.body);
       if (/<sitemapindex[\s>]/i.test(res.body)) {
-        // Sitemap index: ikuti maksimal 2 sitemap anak se-host.
+        // Sitemap index: ikuti sitemap anak se-host (2 publik, 6 pemilik).
         const children = pageLocs
           .map((u) => { try { return new URL(u); } catch { return null; } })
           .filter((u): u is URL => u !== null && u.hostname === finalUrl.hostname)
-          .slice(0, 2);
+          .slice(0, deep ? 6 : 2);
         pageLocs = [];
         extraFetches += children.length;
         await Promise.all(children.map(async (child) => {
@@ -1754,14 +1791,18 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
       seenPaths.add(u.pathname);
       candidates.push(u);
     }
-    // Maksimal 4 halaman, tersebar dari daftar agar tidak hanya satu rubrik.
+    // Maksimal 4 halaman publik (20 scan dalam pemilik), tersebar dari
+    // daftar agar tidak hanya satu rubrik.
+    const maxPages = deep ? 20 : 4;
     const picks: URL[] = [];
     if (candidates.length > 0) {
-      const step = Math.max(1, Math.floor(candidates.length / 4));
-      for (let i = 0; i < candidates.length && picks.length < 4; i += step) picks.push(candidates[i]!);
+      const step = Math.max(1, Math.floor(candidates.length / maxPages));
+      for (let i = 0; i < candidates.length && picks.length < maxPages; i += step) picks.push(candidates[i]!);
     }
     extraFetches += picks.length;
-    await Promise.all(picks.map(async (page) => {
+    // Per batch agar scan dalam 20 halaman tetap sopan ke server pemilik.
+    for (let start = 0; start < picks.length; start += 5) {
+      await Promise.all(picks.slice(start, start + 5).map(async (page) => {
       try {
         const res = await safeFetch(page, resolve, { maxBytes: 786_432, timeoutMs: 8_000, maxRedirects: 3 });
         if (res.status >= 400) return;
@@ -1771,10 +1812,11 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
         const checks = fingerprintExtraPage(partial, res.body, new URL(res.url));
         if (checks.length > 0) {
           extraFetches += checks.length;
-          await runAssetChecks(partial, checks.slice(0, 10), resolve);
+          await runAssetChecks(partial, checks.slice(0, deep ? 24 : 10), resolve);
         }
       } catch { /* halaman sitemap gagal: lewati */ }
-    }));
+      }));
+    }
   }
   })();
   await Promise.all([securityTask, sitemapTask]);
@@ -1961,6 +2003,130 @@ export async function fetchDnsSurface(hostname: string): Promise<DnsInfo | null>
               ? "Tidak ada record DS; DNSSEC tidak aktif untuk domain ini."
               : null,
   };
+}
+
+// ---------- Bukti kepemilikan domain (mode pemilik terverifikasi) ----------
+// Tiga cara bukti, salah satu cukup: DNS TXT _celah-verify.<domain>
+// berisi celah-verify=<token>, file /.well-known/celah-verify.txt berisi
+// token, atau meta tag celah-verify di halaman utama. Pemeriksaan hanya
+// membaca path persis itu lewat safeFetch anti-SSRF / DoH; tidak ada
+// enumerasi, tidak ada tebakan path lain.
+
+export function parseOwnerDomain(input: string): string {
+  const url = parseTarget(input);
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (ipv4Parts(host) !== null || host.includes(":")) {
+    throw new ScanError("Mode pemilik hanya untuk domain, bukan alamat IP. Masukkan domain yang kamu miliki.");
+  }
+  if (url.port) {
+    throw new ScanError("Mode pemilik memverifikasi domain tanpa port. Masukkan domainnya saja, misalnya example.com.");
+  }
+  return host;
+}
+
+export function txtProofMatches(records: string[], token: string): boolean {
+  return records.some((r) => r.trim().toLowerCase() === `celah-verify=${token.toLowerCase()}`);
+}
+
+export function fileProofMatches(body: string, token: string): boolean {
+  return body
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .some((line) => line === token || line.toLowerCase() === `celah-verify=${token.toLowerCase()}`);
+}
+
+export function metaProofMatches(html: string, token: string): boolean {
+  const tagRx = /<meta\b[^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRx.exec(html)) !== null) {
+    const tag = m[0];
+    const name = tag.match(/\bname=["']([^"']+)["']/i)?.[1];
+    const content = tag.match(/\bcontent=["']([^"']+)["']/i)?.[1];
+    if (name?.toLowerCase() === "celah-verify" && content?.trim() === token) return true;
+  }
+  return false;
+}
+
+export interface OwnerProofCheck {
+  method: OwnerVerifiedInfo["method"];
+  found: boolean;
+  detail: string;
+}
+
+export async function checkOwnerProof(
+  domain: string,
+  token: string,
+  resolve: DnsResolver,
+): Promise<OwnerProofCheck[]> {
+  const dnsTask = (async (): Promise<OwnerProofCheck> => {
+    const name = `_celah-verify.${domain}`;
+    const res = await dohQuery(name, "TXT");
+    if (!res) return { method: "dns-txt", found: false, detail: `Record TXT ${name} tidak bisa dibaca saat ini.` };
+    const records = (res.Answer ?? [])
+      .filter((x) => x.type === 16 && x.data)
+      .map((x) => x.data!.replace(/"\s+"/g, "").replace(/^"|"$/g, ""));
+    return txtProofMatches(records, token)
+      ? { method: "dns-txt", found: true, detail: `Record TXT ${name} memuat token verifikasi ini.` }
+      : {
+          method: "dns-txt",
+          found: false,
+          detail: records.length
+            ? `Record TXT ${name} terbaca (${records.length}) tetapi belum memuat celah-verify=<token ini>. DNS bisa butuh waktu menyebar.`
+            : `Belum ada record TXT di ${name}. DNS bisa butuh waktu menyebar setelah dipasang.`,
+        };
+  })();
+  const fileTask = (async (): Promise<OwnerProofCheck> => {
+    const url = new URL(`https://${domain}/.well-known/celah-verify.txt`);
+    try {
+      const res = await safeFetch(url, resolve, { maxBytes: 16_384, timeoutMs: 8_000, maxRedirects: 3 });
+      const finalHost = new URL(res.url).hostname.toLowerCase();
+      if (res.status >= 400) {
+        return { method: "well-known", found: false, detail: `File /.well-known/celah-verify.txt membalas HTTP ${res.status}.` };
+      }
+      if (finalHost !== domain) {
+        return { method: "well-known", found: false, detail: `File verifikasi dialihkan ke host lain (${finalHost}); bukti harus tinggal di ${domain} sendiri.` };
+      }
+      return fileProofMatches(res.body, token)
+        ? { method: "well-known", found: true, detail: "File /.well-known/celah-verify.txt berisi token verifikasi ini." }
+        : { method: "well-known", found: false, detail: "File /.well-known/celah-verify.txt terbaca tetapi isinya bukan token ini." };
+    } catch (e) {
+      return {
+        method: "well-known",
+        found: false,
+        detail: e instanceof ScanError ? e.message : "File verifikasi tidak bisa diambil saat ini.",
+      };
+    }
+  })();
+  const metaTask = (async (): Promise<OwnerProofCheck> => {
+    try {
+      const res = await safeFetch(new URL(`https://${domain}/`), resolve, {
+        maxBytes: 1_500_000,
+        timeoutMs: 12_000,
+        maxRedirects: 5,
+      });
+      const finalHost = new URL(res.url).hostname.toLowerCase();
+      if (res.status >= 400) {
+        return {
+          method: "meta-tag",
+          found: false,
+          detail: `Halaman utama membalas HTTP ${res.status}, meta tag tidak terbaca. Pakai bukti DNS TXT atau file well-known, atau putihkan user agent CELAH di WAF-mu dulu.`,
+        };
+      }
+      if (finalHost !== domain) {
+        return { method: "meta-tag", found: false, detail: `Halaman utama dialihkan ke host lain (${finalHost}); verifikasi host itu sendiri atau pakai bukti DNS TXT.` };
+      }
+      return metaProofMatches(res.body, token)
+        ? { method: "meta-tag", found: true, detail: "Meta tag celah-verify di halaman utama memuat token ini." }
+        : { method: "meta-tag", found: false, detail: "Meta tag celah-verify belum ditemukan di halaman utama." };
+    } catch (e) {
+      return {
+        method: "meta-tag",
+        found: false,
+        detail: e instanceof ScanError ? e.message : "Halaman utama tidak bisa diambil saat ini.",
+      };
+    }
+  })();
+  return Promise.all([dnsTask, fileTask, metaTask]);
 }
 
 // Skor permukaan: ringkasan header/TLS/DNS/cookie/CORS/mixed/SRI/security.txt.
@@ -2585,8 +2751,15 @@ export async function stageMatchCves(
         ? "belum"
         : "aman";
 
+  if (partial.deepScan && partial.ownerVerified) {
+    notes.push(
+      `Scan dalam mode pemilik terverifikasi (${partial.ownerVerified.domain}, bukti ${partial.ownerVerified.method}): inventaris aset lebih besar dan sampai 20 halaman sitemap diperiksa atas izin pemilik domain. User agent tetap jujur "${UA}", tanpa menyamar, tanpa bypass WAF, tanpa brute force, dan versi plugin/theme hanya dari slug yang sudah terdeteksi di HTML.`,
+    );
+  }
   return {
     target: partial.target,
+    ownerVerified: partial.ownerVerified ?? null,
+    deepScan: Boolean(partial.deepScan && partial.ownerVerified),
     finalUrl: partial.finalUrl,
     httpStatus: partial.httpStatus,
     scannedAt: new Date().toISOString(),
@@ -2630,6 +2803,8 @@ export async function rematchStoredStack(
 ): Promise<ScanResult> {
   const partial: PartialScan = {
     target: baseline.target,
+    ownerVerified: null,
+    deepScan: false,
     finalUrl: baseline.finalUrl,
     httpStatus: baseline.httpStatus,
     startedAtMs: Date.now(),
