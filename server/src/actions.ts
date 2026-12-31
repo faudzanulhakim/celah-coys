@@ -7,7 +7,9 @@ import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import {
   ScanError,
+  fetchDnsSurface,
   fetchKev,
+  mergeCdnWafFromDns,
   rematchStoredStack,
   sendWebhookAlert,
   stageCheckAssets,
@@ -23,7 +25,9 @@ import {
 export interface ServiceDeps {
   db: BunSQLiteDatabase<typeof schema>;
   resolveDns: (hostname: string) => Promise<string[]>;
-  tlsProbe: (hostname: string) => Promise<TlsInfo | null>;
+  // address: IP publik hasil DoH untuk memin probe bila resolver lokal
+  // hanya memberi placeholder proxy; divalidasi ulang di standalone/net.ts.
+  tlsProbe: (hostname: string, address?: string | null) => Promise<TlsInfo | null>;
 }
 type Deps = ServiceDeps;
 
@@ -84,6 +88,8 @@ const resultSchema = z.object({
       daysLeft: z.number().nullable(),
       protocol: z.string().nullable(),
       authorized: z.boolean(),
+      san: z.array(z.string()).optional(),
+      cipher: z.string().nullable().optional(),
     })
     .nullable(),
   thirdPartyScripts: z.array(
@@ -99,6 +105,55 @@ const resultSchema = z.object({
     .nullable(),
   sitemap: z
     .object({ present: z.boolean(), url: z.string().nullable(), pagesChecked: z.array(z.string()) })
+    .nullable(),
+  partialReport: z.boolean(),
+  partialReason: z.string().nullable(),
+  dns: z
+    .object({
+      host: z.string(),
+      domain: z.string(),
+      a: z.array(z.string()),
+      aaaa: z.array(z.string()),
+      cname: z.array(z.string()),
+      mx: z.array(z.object({ exchange: z.string(), priority: z.number() })),
+      spf: z.string().nullable(),
+      spfAll: z.string().nullable(),
+      dmarc: z.string().nullable(),
+      dmarcPolicy: z.string().nullable(),
+      dmarcPct: z.number().nullable(),
+      caa: z.array(z.string()),
+      txtCount: z.number(),
+      dnssec: z.boolean().nullable(),
+      dnssecNote: z.string().nullable(),
+    })
+    .nullable(),
+  cookies: z.array(
+    z.object({ name: z.string(), secure: z.boolean(), httpOnly: z.boolean(), sameSite: z.string().nullable() }),
+  ),
+  cors: z
+    .object({
+      checked: z.boolean(),
+      problem: z.boolean(),
+      allowOrigin: z.string().nullable(),
+      allowCredentials: z.boolean(),
+      note: z.string(),
+    })
+    .nullable(),
+  mixedContent: z.object({ count: z.number(), examples: z.array(z.string()) }).nullable(),
+  cdnWaf: z.array(z.object({ name: z.string(), evidence: z.string() })),
+  surfaceScore: z
+    .object({
+      score: z.number(),
+      label: z.string(),
+      items: z.array(
+        z.object({
+          key: z.string(),
+          label: z.string(),
+          status: z.enum(["baik", "perhatian", "buruk", "tidak diketahui"]),
+          detail: z.string(),
+        }),
+      ),
+    })
     .nullable(),
   verdict: z.enum(["bahaya", "kemungkinan", "aman", "belum"]),
   findings: z.array(findingSchema),
@@ -175,11 +230,19 @@ export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "tar
     assetChecksCount: 0,
     redirectChain: [],
     securityHeaders: [],
-    tls: null,
     thirdPartyScripts: [],
     securityTxt: null,
     sitemap: null,
+    partialReport: false,
+    partialReason: null,
+    dns: null,
+    cookies: [],
+    cors: null,
+    mixedContent: null,
+    cdnWaf: [],
+    surfaceScore: null,
     ...raw,
+    tls: raw.tls ? { san: [], cipher: null, ...raw.tls } : null,
     components: raw.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
     // Favicon laporan lama berupa URL remote tidak dirender lagi.
     faviconUrl: raw.faviconUrl && !/^https?:\/\//i.test(raw.faviconUrl) ? raw.faviconUrl : null,
@@ -489,7 +552,7 @@ function defineAction<Req, Res>(def: {
 export function createActions(deps: ServiceDeps) {
   return {
   scanStart: defineAction({
-    description: "Tahap 1 scan CELAH: validasi target publik, ambil halaman utama, fingerprint stack yang terekspos.",
+    description: "Tahap 1 scan CELAH: validasi target publik, ambil halaman utama (atau laporan parsial bila target menolak), fingerprint header/CDN-WAF/cookie, DNS & email, dan TLS.",
     request: z.object({ target: z.string().trim().min(1, "Isi domain atau URL dulu.").max(300) }),
     response: z.object({
       ok: z.boolean(),
@@ -510,9 +573,19 @@ export function createActions(deps: ServiceDeps) {
           partial.faviconData = null;
         }
         const final = new URL(partial.finalUrl);
+        // DNS/email dibaca dulu (DoH memberi IP asli), lalu probe TLS
+        // dipin ke IP itu; keduanya tetap tersedia walau halaman utama
+        // ditolak target.
+        try {
+          partial.dns = await fetchDnsSurface(final.hostname);
+          if (partial.dns) mergeCdnWafFromDns(partial);
+          else partial.notes.push("Record DNS tidak bisa dibaca saat scan ini.");
+        } catch {
+          partial.notes.push("Record DNS tidak bisa dibaca saat scan ini.");
+        }
         if (final.protocol === "https:") {
           try {
-            partial.tls = await deps.tlsProbe(final.hostname);
+            partial.tls = await deps.tlsProbe(final.hostname, partial.dns?.a[0] ?? null);
             if (!partial.tls) partial.notes.push("Sertifikat TLS tidak bisa diambil saat scan ini.");
           } catch {
             partial.notes.push("Sertifikat TLS tidak bisa diambil saat scan ini.");
@@ -540,7 +613,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanAssets: defineAction({
-    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, readme plugin/theme/core WordPress, security.txt, dan beberapa halaman sitemap publik.",
+    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, readme plugin/theme/core WordPress, security.txt, halaman sitemap publik, dan satu cek CORS sopan.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),

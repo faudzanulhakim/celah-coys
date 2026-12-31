@@ -53,6 +53,62 @@ export interface TlsInfo {
   daysLeft: number | null;
   protocol: string | null;
   authorized: boolean;
+  san?: string[];
+  cipher?: string | null;
+}
+
+export interface DnsInfo {
+  host: string;
+  domain: string;
+  a: string[];
+  aaaa: string[];
+  cname: string[];
+  mx: { exchange: string; priority: number }[];
+  spf: string | null;
+  spfAll: string | null;
+  dmarc: string | null;
+  dmarcPolicy: string | null;
+  dmarcPct: number | null;
+  caa: string[];
+  txtCount: number;
+  dnssec: boolean | null;
+  dnssecNote: string | null;
+}
+
+export interface CookieInfo {
+  name: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite: string | null;
+}
+
+export interface CorsInfo {
+  checked: boolean;
+  problem: boolean;
+  allowOrigin: string | null;
+  allowCredentials: boolean;
+  note: string;
+}
+
+export interface MixedContentInfo {
+  count: number;
+  examples: string[];
+}
+
+export interface CdnWafInfo {
+  name: string;
+  evidence: string;
+}
+
+export interface SurfaceScore {
+  score: number;
+  label: string;
+  items: {
+    key: string;
+    label: string;
+    status: "baik" | "perhatian" | "buruk" | "tidak diketahui";
+    detail: string;
+  }[];
 }
 
 export interface ThirdPartyScript {
@@ -92,6 +148,14 @@ export interface ScanResult {
   thirdPartyScripts: ThirdPartyScript[];
   securityTxt: SecurityTxt | null;
   sitemap: SitemapInfo | null;
+  partialReport: boolean;
+  partialReason: string | null;
+  dns: DnsInfo | null;
+  cookies: CookieInfo[];
+  cors: CorsInfo | null;
+  mixedContent: MixedContentInfo | null;
+  cdnWaf: CdnWafInfo[];
+  surfaceScore: SurfaceScore | null;
   verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
   findings: Finding[];
   components: Component[];
@@ -118,6 +182,13 @@ export interface PartialScan {
   thirdPartyScripts: ThirdPartyScript[];
   securityTxt: SecurityTxt | null;
   sitemap: SitemapInfo | null;
+  partialReport: boolean;
+  partialReason: string | null;
+  dns: DnsInfo | null;
+  cookies: CookieInfo[];
+  cors: CorsInfo | null;
+  mixedContent: MixedContentInfo | null;
+  cdnWaf: CdnWafInfo[];
   components: Component[];
   assetChecks: AssetCheck[];
   wpEvidence: { version: string; source: string }[];
@@ -246,6 +317,20 @@ interface FetchResult {
   bytes: Uint8Array;
   truncated: boolean;
   redirectChain: { url: string; status: number }[];
+  setCookies: string[];
+}
+
+function setCookiesOf(headers: Headers): string[] {
+  const getter = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  if (typeof getter === "function") {
+    try {
+      return getter.call(headers);
+    } catch {
+      return [];
+    }
+  }
+  const raw = headers.get("set-cookie");
+  return raw ? [raw] : [];
 }
 
 async function readCapped(res: Response, maxBytes: number): Promise<{ body: string; bytes: Uint8Array; truncated: boolean }> {
@@ -284,10 +369,11 @@ async function readCapped(res: Response, maxBytes: number): Promise<{ body: stri
 export async function safeFetch(
   startUrl: URL,
   resolve: DnsResolver,
-  opts: { maxBytes: number; timeoutMs: number; maxRedirects?: number },
+  opts: { maxBytes: number; timeoutMs: number; maxRedirects?: number; headers?: Record<string, string> },
 ): Promise<FetchResult> {
   let url = startUrl;
   const redirectChain: { url: string; status: number }[] = [];
+  const setCookies: string[] = [];
   const maxRedirects = opts.maxRedirects ?? 5;
   for (let hop = 0; hop <= maxRedirects; hop++) {
     if (url.protocol !== "http:" && url.protocol !== "https:") {
@@ -305,7 +391,7 @@ export async function safeFetch(
     try {
       res = await fetch(url.toString(), {
         redirect: "manual",
-        headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,text/css,text/javascript,application/json,*/*;q=0.5" },
+        headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,text/css,text/javascript,application/json,*/*;q=0.5", ...(opts.headers ?? {}) },
         signal: AbortSignal.timeout(opts.timeoutMs),
       });
     } catch (e) {
@@ -319,18 +405,19 @@ export async function safeFetch(
     // fetch runtime ini, jadi ini mitigasi deteksi, bukan pencegahan penuh.
     await assertPublicHost(url, resolve);
     redirectChain.push({ url: url.toString(), status: res.status });
+    setCookies.push(...setCookiesOf(res.headers));
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
       if (!location) {
         const { body, bytes, truncated } = await readCapped(res, opts.maxBytes);
-        return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain };
+        return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain, setCookies };
       }
       if (hop === maxRedirects) throw new ScanError("Terlalu banyak redirect dari target.");
       url = new URL(location, url);
       continue;
     }
     const { body, bytes, truncated } = await readCapped(res, opts.maxBytes);
-    return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain };
+    return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain, setCookies };
   }
   throw new ScanError("Terlalu banyak redirect dari target.");
 }
@@ -522,14 +609,409 @@ const HTML_MARKERS: {
   { rx: /id=["']__docusaurus["']/, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core", evidence: "Elemen #__docusaurus khas Docusaurus" },
 ];
 
+
+// Versi dari query string aset: ?ver= / ?version= pola x.y(.z(.w)) dan
+// ?v= hanya x.y.z penuh (v pendek terlalu sering cache-buster biasa).
+// Hanya dipakai bila token asetnya khas (plugin/theme/library terdeteksi),
+// keyakinannya tetap sedang sampai dikuatkan banner/readme.
+export function versionFromQuery(url: URL): string | null {
+  for (const key of ["ver", "version"]) {
+    const v = url.searchParams.get(key);
+    if (v && /^\d+\.\d+(\.\d+){0,2}$/.test(v)) return v;
+  }
+  const v = url.searchParams.get("v");
+  if (v && /^\d+\.\d+\.\d+$/.test(v)) return v;
+  return null;
+}
+
+// ---------- Permukaan header: CDN/WAF, cookie, fingerprint header ----------
+// Dipakai laporan normal maupun parsial (target menolak halaman utama):
+// yang dibaca hanya header respons yang memang dikirim target.
+
+export function parseCookies(setCookies: string[]): CookieInfo[] {
+  const out: CookieInfo[] = [];
+  const seen = new Set<string>();
+  for (const raw of setCookies) {
+    // Satu string bisa memuat beberapa cookie bila runtime menggabungkannya;
+    // pisah hanya pada pola ", nama=" agar Expires ber-koma tidak pecah.
+    for (const part of raw.split(/,\s*(?=[A-Za-z0-9!#$%&'*+\-.^_`|~]+=)/)) {
+      const semi = part.indexOf(";");
+      const pair = (semi === -1 ? part : part.slice(0, semi)).trim();
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      const attrs = semi === -1 ? "" : part.slice(semi + 1);
+      out.push({
+        name: name.slice(0, 80),
+        secure: /(?:^|;)\s*secure(?:\s*;|\s*$)/i.test(attrs),
+        httpOnly: /(?:^|;)\s*httponly(?:\s*;|\s*$)/i.test(attrs),
+        sameSite: attrs.match(/(?:^|;)\s*samesite\s*=\s*([A-Za-z]+)/i)?.[1] ?? null,
+      });
+      if (out.length >= 20) return out;
+    }
+  }
+  return out;
+}
+
+const CDN_WAF_SIGNALS: { name: string; test: (h: Headers, server: string) => string | null }[] = [
+  {
+    name: "Cloudflare",
+    test: (h, server) =>
+      h.get("cf-ray") ? "Header CF-Ray hadir" : /^cloudflare$/i.test(server.trim()) ? "Header Server: cloudflare" : null,
+  },
+  {
+    name: "Akamai",
+    test: (h, server) =>
+      h.get("akamai-grn") || h.get("akamai-request-bc")
+        ? "Header Akamai-GRN/Akamai-Request-BC hadir"
+        : /akamaighost/i.test(server)
+          ? `Header Server: ${server}`
+          : null,
+  },
+  {
+    name: "Fastly",
+    test: (h) =>
+      h.get("x-fastly-request-id") || h.get("fastly-stats")
+        ? "Header khas Fastly hadir"
+        : /^cache-[a-z0-9-]+/i.test(h.get("x-served-by") ?? "") && /varnish/i.test(h.get("via") ?? "")
+          ? "Header X-Served-By cache-* + Via Varnish khas Fastly"
+          : null,
+  },
+  {
+    name: "Imperva",
+    test: (h) => (h.get("x-iinfo") ? "Header X-Iinfo khas Imperva hadir" : null),
+  },
+  {
+    name: "Sucuri",
+    test: (h, server) =>
+      h.get("x-sucuri-id") || h.get("x-sucuri-cache")
+        ? "Header X-Sucuri-* hadir"
+        : /sucuri/i.test(server)
+          ? `Header Server: ${server}`
+          : null,
+  },
+  {
+    name: "AWS CloudFront",
+    test: (h, server) =>
+      h.get("x-amz-cf-id") || h.get("x-amz-cf-pop")
+        ? "Header X-Amz-Cf-* khas CloudFront hadir"
+        : /cloudfront/i.test(server) || /cloudfront\.net/i.test(h.get("via") ?? "")
+          ? "Banner/Via CloudFront terdeteksi"
+          : null,
+  },
+];
+
+const CDN_CNAME_PATTERNS: { name: string; rx: RegExp }[] = [
+  { name: "AWS CloudFront", rx: /\.cloudfront\.net\.?$/i },
+  { name: "Akamai", rx: /\.(akamaized\.net|akamaiedge\.net|edgesuite\.net|akamai\.net)\.?$/i },
+  { name: "Fastly", rx: /\.fastly\.net\.?$/i },
+  { name: "Imperva", rx: /\.incapdns\.net\.?$/i },
+  { name: "Sucuri", rx: /\.sucuri\.net\.?$/i },
+  { name: "Cloudflare", rx: /\.cloudflare\.net\.?$/i },
+];
+
+function upsertCdnWaf(partial: PartialScan, name: string, evidence: string): void {
+  if (!partial.cdnWaf.some((c) => c.name === name)) partial.cdnWaf.push({ name, evidence });
+  upsertComponent(partial.components, {
+    name,
+    kind: "server",
+    version: null,
+    versionConfidence: "tidak diketahui",
+    evidence,
+    npmPackage: null,
+    note: "Lapisan CDN/WAF terdeteksi; server origin di belakangnya tersembunyi, jadi lapisannya belum terverifikasi — bukan aman.",
+    checkedCve: false,
+  });
+}
+
+// CNAME khas CDN dari DNS melengkapi deteksi header (dipanggil setelah
+// record DNS dibaca di action scanStart).
+export function mergeCdnWafFromDns(partial: PartialScan): void {
+  for (const cname of partial.dns?.cname ?? []) {
+    const hit = CDN_CNAME_PATTERNS.find((p) => p.rx.test(cname));
+    if (hit) upsertCdnWaf(partial, hit.name, `CNAME DNS mengarah ke ${cname}`);
+  }
+}
+
+function headerFingerprint(page: FetchResult): {
+  components: Component[];
+  cdnWaf: CdnWafInfo[];
+  cookies: CookieInfo[];
+  wordpressSeen: boolean;
+} {
+  const components: Component[] = [];
+  const server = page.headers.get("server") ?? "";
+  const cdnWaf: CdnWafInfo[] = [];
+  for (const sig of CDN_WAF_SIGNALS) {
+    const evidence = sig.test(page.headers, server);
+    if (evidence) {
+      cdnWaf.push({ name: sig.name, evidence });
+      upsertComponent(components, {
+        name: sig.name,
+        kind: "server",
+        version: null,
+        versionConfidence: "tidak diketahui",
+        evidence,
+        npmPackage: null,
+        note: "Lapisan CDN/WAF terdeteksi; server origin di belakangnya tersembunyi, jadi lapisannya belum terverifikasi — bukan aman.",
+        checkedCve: false,
+      });
+    }
+  }
+  // Cookie khas Imperva hanya terbaca dari nama cookie-nya.
+  const cookieNames = page.setCookies.join("; ");
+  if (/visid_incap_|incap_ses_/i.test(cookieNames) && !cdnWaf.some((c) => c.name === "Imperva")) {
+    cdnWaf.push({ name: "Imperva", evidence: "Cookie visid_incap/incap_ses khas Imperva" });
+    upsertComponent(components, {
+      name: "Imperva",
+      kind: "server",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: "Cookie visid_incap/incap_ses khas Imperva",
+      npmPackage: null,
+      note: "Lapisan CDN/WAF terdeteksi; server origin di belakangnya tersembunyi, jadi lapisannya belum terverifikasi — bukan aman.",
+      checkedCve: false,
+    });
+  }
+// Header server / runtime
+if (server && !/^cloudflare$/i.test(server.trim())) {
+  const m = server.match(/^([A-Za-z][\w.-]*?)(?:\/(\d+\.\d+(?:\.\d+)?))?(?:\s|$)/);
+  const rawName = (m?.[1] ?? server).toLowerCase();
+  const version = m?.[2] ?? null;
+  // Nama kanonis server yang dikenal; nginx/Apache dicocokkan advisory-nya
+  // (WPVulnerability), IIS/LiteSpeed/OpenResty belum ada sumbernya.
+  const canonical: Record<string, string> = {
+    nginx: "Nginx", apache: "Apache", "microsoft-iis": "Microsoft IIS",
+    litespeed: "LiteSpeed", openresty: "OpenResty",
+    akamaighost: "Akamai", cloudfront: "AWS CloudFront", sucuri: "Sucuri",
+  };
+  const name = canonical[rawName] ?? prettySlug(rawName);
+  const matchable = rawName === "nginx" || rawName === "apache";
+  // Banner CDN/WAF sudah jadi komponen dari deteksi header khas di bawah.
+  if (!cdnWaf.some((c) => c.name === name)) upsertComponent(components, {
+    name,
+    kind: "server",
+    version,
+    versionConfidence: version ? "sedang" : "tidak diketahui",
+    evidence: `Header Server: ${server}`,
+    npmPackage: null,
+    note: !version
+      ? "Banner tidak menyebut versi."
+      : matchable
+        ? "Versi dari banner server saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi."
+        : `Sumber advisory CVE ${name} belum tersedia di CELAH; banner saja tidak cukup untuk vonis, belum terverifikasi.`,
+    checkedCve: false,
+  });
+}
+const poweredBy = page.headers.get("x-powered-by");
+if (poweredBy) {
+  const php = poweredBy.match(/PHP\/(\d+\.\d+(?:\.\d+)?)/i);
+  // Framework yang mengumumkan diri persis di X-Powered-By.
+  const knownPowered: { rx: RegExp; name: string; npm: string | null }[] = [
+    { rx: /^Express\b/i, name: "Express", npm: "express" },
+    { rx: /^Next\.js\b/i, name: "Next.js", npm: "next" },
+    { rx: /^ASP\.NET\b/i, name: "ASP.NET", npm: null },
+    { rx: /^Nuxt\b/i, name: "Nuxt", npm: "nuxt" },
+  ];
+  const known = knownPowered.find((k) => k.rx.test(poweredBy.trim()));
+  if (php?.[1]) {
+    upsertComponent(components, {
+      name: "PHP",
+      kind: "runtime",
+      version: php[1],
+      versionConfidence: "sedang",
+      evidence: `Header X-Powered-By: ${poweredBy}`,
+      npmPackage: null,
+      note: "Versi dari header saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi.",
+      checkedCve: false,
+    });
+  } else if (known) {
+    const version = poweredBy.match(VERSION_RX)?.[0] ?? null;
+    upsertComponent(components, {
+      name: known.name,
+      kind: "framework",
+      version,
+      versionConfidence: version ? "sedang" : "tidak diketahui",
+      evidence: `Header X-Powered-By: ${poweredBy}`,
+      npmPackage: known.npm,
+      note: version && !known.npm ? NO_CVE_NOTE(known.name) : version ? null : NO_VERSION_NOTE,
+      checkedCve: false,
+    });
+  } else {
+    upsertComponent(components, {
+      name: poweredBy.split(/[<(/]/)[0]?.trim() || poweredBy,
+      kind: "runtime",
+      version: poweredBy.match(VERSION_RX)?.[0] ?? null,
+      versionConfidence: "sedang",
+      evidence: `Header X-Powered-By: ${poweredBy}`,
+      npmPackage: null,
+      note: null,
+      checkedCve: false,
+    });
+  }
+}
+const aspNetVersion = page.headers.get("x-aspnet-version");
+if (aspNetVersion) {
+  const version = aspNetVersion.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? null;
+  upsertComponent(components, {
+    name: "ASP.NET",
+    kind: "framework",
+    version,
+    versionConfidence: version ? "sedang" : "tidak diketahui",
+    evidence: `Header X-AspNet-Version: ${aspNetVersion}`,
+    npmPackage: null,
+    note: NO_CVE_NOTE("ASP.NET"),
+    checkedCve: false,
+  });
+}
+if (page.headers.get("x-drupal-cache") || page.headers.get("x-drupal-dynamic-cache")) {
+  upsertComponent(components, {
+    name: "Drupal",
+    kind: "cms",
+    version: null,
+    versionConfidence: "tidak diketahui",
+    evidence: "Header X-Drupal-Cache hadir",
+    npmPackage: null,
+    note: NO_CVE_NOTE("Drupal"),
+    checkedCve: false,
+  });
+}
+if (page.headers.get("x-application-context")) {
+  upsertComponent(components, {
+    name: "Spring",
+    kind: "framework",
+    version: null,
+    versionConfidence: "tidak diketahui",
+    evidence: `Header X-Application-Context: ${page.headers.get("x-application-context")}`,
+    npmPackage: null,
+    note: NO_VERSION_NOTE,
+    checkedCve: false,
+  });
+}
+if (server && /^Werkzeug\//i.test(server.trim())) {
+  upsertComponent(components, {
+    name: "Flask",
+    kind: "framework",
+    version: null,
+    versionConfidence: "tidak diketahui",
+    evidence: `Header Server: ${server} (Werkzeug adalah server pengembangan Flask)`,
+    npmPackage: null,
+    note: "Versi pada banner adalah versi Werkzeug, bukan Flask; CVE tidak diklaim.",
+    checkedCve: false,
+  });
+}
+const setCookie = [...page.setCookies, page.headers.get("set-cookie") ?? ""].join(", ");
+const cookieSignals: { rx: RegExp; name: string; kind: Component["kind"]; evidence: string }[] = [
+  { rx: /laravel_session/i, name: "Laravel", kind: "framework", evidence: "Cookie laravel_session" },
+  { rx: /(?:^|[,;]\s*)ci_session=/i, name: "CodeIgniter", kind: "framework", evidence: "Cookie ci_session" },
+  { rx: /(?:^|[,;]\s*)csrftoken=/i, name: "Django", kind: "framework", evidence: "Cookie csrftoken" },
+  { rx: /ASP\.NET_SessionId/i, name: "ASP.NET", kind: "framework", evidence: "Cookie ASP.NET_SessionId" },
+  { rx: /(?:^|[,;]\s*)_shopify_[ys]=/i, name: "Shopify", kind: "cms", evidence: "Cookie _shopify_y/_shopify_s" },
+  { rx: /mage-cache-sessid/i, name: "Magento", kind: "cms", evidence: "Cookie mage-cache-sessid" },
+];
+for (const sig of cookieSignals) {
+  if (sig.rx.test(setCookie)) {
+    upsertComponent(components, {
+      name: sig.name,
+      kind: sig.kind,
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: sig.evidence,
+      npmPackage: null,
+      note: NO_VERSION_NOTE,
+      checkedCve: false,
+    });
+  }
+}
+
+  // Link header khas WordPress REST API mengumumkan CMS tanpa membuka halaman.
+  const linkHeader = page.headers.get("link") ?? "";
+  let wordpressSeen = false;
+  if (/wp-json|api\.w\.org/i.test(linkHeader)) {
+    wordpressSeen = true;
+    upsertComponent(components, {
+      name: "WordPress",
+      kind: "cms",
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: "Header Link mengumumkan endpoint /wp-json/ (api.w.org)",
+      npmPackage: null,
+      note: "Versi core tidak terekspos dari header; CVE tidak diklaim.",
+      checkedCve: false,
+    });
+  }
+  return { components, cdnWaf, cookies: parseCookies(page.setCookies), wordpressSeen };
+}
+
 export async function stageFetchHomepage(targetInput: string, resolve: DnsResolver): Promise<PartialScan> {
   const startedAtMs = Date.now();
   const target = parseTarget(targetInput);
   const page = await safeFetch(target, resolve, { maxBytes: 1_500_000, timeoutMs: 12_000 });
-  if (page.status >= 400) {
-    throw new ScanError(`${target.hostname} membalas HTTP ${page.status}. Halaman utama tidak bisa diambil untuk di-scan.`);
-  }
   const finalUrl = new URL(page.url);
+  const securityHeaders: SecurityHeader[] = SECURITY_HEADERS.map((name) => {
+    const value = page.headers.get(name);
+    if (name === "x-frame-options" && !value) {
+      // frame-ancestors di CSP adalah pengganti modern X-Frame-Options.
+      const fa = page.headers.get("content-security-policy")?.match(/frame-ancestors[^;]*/i)?.[0];
+      if (fa) return { name, present: true, value: `${fa.trim()} (dari CSP)`.slice(0, 220) };
+    }
+    return { name, present: value !== null, value: value ? value.slice(0, 220) : null };
+  });
+  const headerFp = headerFingerprint(page);
+  if (page.status >= 400) {
+    // Laporan parsial: target menolak halaman utama (WAF/proteksi bot,
+    // auth, rate limit, atau error server). CELAH tidak menyamar jadi
+    // browser dan tidak menembus proteksi; yang dilaporkan hanya yang
+    // bisa dibaca sopan dari respons penolakan itu sendiri, ditambah
+    // TLS/DNS/security.txt di tahap berikutnya. Vonis dipaksa Belum
+    // terverifikasi di tahap pencocokan.
+    const retryAfter = page.headers.get("retry-after");
+    const reason =
+      page.status === 401
+        ? "meminta autentikasi (HTTP 401)"
+        : page.status === 403
+          ? "menolak diambil (HTTP 403) — kemungkinan WAF/proteksi bot atau izin akses"
+          : page.status === 404
+            ? "membalas HTTP 404 untuk halaman utama"
+            : page.status === 429
+              ? `membatasi laju permintaan (HTTP 429)${retryAfter ? `, Retry-After: ${retryAfter}` : ""}`
+              : page.status >= 500
+                ? `membalas error server (HTTP ${page.status})`
+                : `membalas HTTP ${page.status}`;
+    const partialReason = `${target.hostname} ${reason}. Halaman utama tidak terbaca, jadi stack dan CVE-nya belum terverifikasi — bukan aman. Laporan parsial ini hanya dari header respons, TLS, DNS, dan security.txt yang bisa dibaca sopan.`;
+    return {
+      target: target.hostname,
+      finalUrl: page.url,
+      httpStatus: page.status,
+      startedAtMs,
+      elapsedMs: Date.now() - startedAtMs,
+      pageTitle: null,
+      faviconUrl: null,
+      faviconData: null,
+      serverHeader: page.headers.get("server"),
+      assetCount: 0,
+      assetChecksCount: 0,
+      redirectChain: page.redirectChain,
+      securityHeaders,
+      tls: null,
+      thirdPartyScripts: [],
+      securityTxt: null,
+      sitemap: null,
+      partialReport: true,
+      partialReason,
+      dns: null,
+      cookies: headerFp.cookies,
+      cors: null,
+      mixedContent: null,
+      cdnWaf: headerFp.cdnWaf,
+      components: headerFp.components,
+      assetChecks: [],
+      wpEvidence: [],
+      notes: [partialReason],
+    };
+  }
   const html = page.body;
   const pageTitle =
     html
@@ -558,186 +1040,15 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       }
     } catch { faviconData = null; }
   }
-  const securityHeaders: SecurityHeader[] = SECURITY_HEADERS.map((name) => {
-    const value = page.headers.get(name);
-    if (name === "x-frame-options" && !value) {
-      // frame-ancestors di CSP adalah pengganti modern X-Frame-Options.
-      const fa = page.headers.get("content-security-policy")?.match(/frame-ancestors[^;]*/i)?.[0];
-      if (fa) return { name, present: true, value: `${fa.trim()} (dari CSP)`.slice(0, 220) };
-    }
-    return { name, present: value !== null, value: value ? value.slice(0, 220) : null };
-  });
-  const components: Component[] = [];
+  const components: Component[] = headerFp.components;
   const assetChecks: AssetCheck[] = [];
   const notes: string[] = [];
   const wpEvidence: PartialScan["wpEvidence"] = [];
 
-  // Header server / runtime
-  const server = page.headers.get("server");
-  if (server && !/^cloudflare$/i.test(server.trim())) {
-    const m = server.match(/^([A-Za-z][\w.-]*?)(?:\/(\d+\.\d+(?:\.\d+)?))?(?:\s|$)/);
-    const rawName = (m?.[1] ?? server).toLowerCase();
-    const version = m?.[2] ?? null;
-    // Nama kanonis server yang dikenal; nginx/Apache dicocokkan advisory-nya
-    // (WPVulnerability), IIS/LiteSpeed/OpenResty belum ada sumbernya.
-    const canonical: Record<string, string> = {
-      nginx: "Nginx", apache: "Apache", "microsoft-iis": "Microsoft IIS",
-      litespeed: "LiteSpeed", openresty: "OpenResty",
-    };
-    const name = canonical[rawName] ?? prettySlug(rawName);
-    const matchable = rawName === "nginx" || rawName === "apache";
-    upsertComponent(components, {
-      name,
-      kind: "server",
-      version,
-      versionConfidence: version ? "sedang" : "tidak diketahui",
-      evidence: `Header Server: ${server}`,
-      npmPackage: null,
-      note: !version
-        ? "Banner tidak menyebut versi."
-        : matchable
-          ? "Versi dari banner server saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi."
-          : `Sumber advisory CVE ${name} belum tersedia di CELAH; banner saja tidak cukup untuk vonis, belum terverifikasi.`,
-      checkedCve: false,
-    });
-  }
-  if (page.headers.get("cf-ray")) {
-    upsertComponent(components, {
-      name: "Cloudflare",
-      kind: "server",
-      version: null,
-      versionConfidence: "tidak diketahui",
-      evidence: "Header CF-Ray hadir; origin di belakang Cloudflare",
-      npmPackage: null,
-      note: "Server origin tersembunyi di balik CDN, lapisannya belum terverifikasi.",
-      checkedCve: false,
-    });
-  }
-  const poweredBy = page.headers.get("x-powered-by");
-  if (poweredBy) {
-    const php = poweredBy.match(/PHP\/(\d+\.\d+(?:\.\d+)?)/i);
-    // Framework yang mengumumkan diri persis di X-Powered-By.
-    const knownPowered: { rx: RegExp; name: string; npm: string | null }[] = [
-      { rx: /^Express\b/i, name: "Express", npm: "express" },
-      { rx: /^Next\.js\b/i, name: "Next.js", npm: "next" },
-      { rx: /^ASP\.NET\b/i, name: "ASP.NET", npm: null },
-      { rx: /^Nuxt\b/i, name: "Nuxt", npm: "nuxt" },
-    ];
-    const known = knownPowered.find((k) => k.rx.test(poweredBy.trim()));
-    if (php?.[1]) {
-      upsertComponent(components, {
-        name: "PHP",
-        kind: "runtime",
-        version: php[1],
-        versionConfidence: "sedang",
-        evidence: `Header X-Powered-By: ${poweredBy}`,
-        npmPackage: null,
-        note: "Versi dari header saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi.",
-        checkedCve: false,
-      });
-    } else if (known) {
-      const version = poweredBy.match(VERSION_RX)?.[0] ?? null;
-      upsertComponent(components, {
-        name: known.name,
-        kind: "framework",
-        version,
-        versionConfidence: version ? "sedang" : "tidak diketahui",
-        evidence: `Header X-Powered-By: ${poweredBy}`,
-        npmPackage: known.npm,
-        note: version && !known.npm ? NO_CVE_NOTE(known.name) : version ? null : NO_VERSION_NOTE,
-        checkedCve: false,
-      });
-    } else {
-      upsertComponent(components, {
-        name: poweredBy.split(/[<(/]/)[0]?.trim() || poweredBy,
-        kind: "runtime",
-        version: poweredBy.match(VERSION_RX)?.[0] ?? null,
-        versionConfidence: "sedang",
-        evidence: `Header X-Powered-By: ${poweredBy}`,
-        npmPackage: null,
-        note: null,
-        checkedCve: false,
-      });
-    }
-  }
-  const aspNetVersion = page.headers.get("x-aspnet-version");
-  if (aspNetVersion) {
-    const version = aspNetVersion.match(/\d+\.\d+(?:\.\d+)?/)?.[0] ?? null;
-    upsertComponent(components, {
-      name: "ASP.NET",
-      kind: "framework",
-      version,
-      versionConfidence: version ? "sedang" : "tidak diketahui",
-      evidence: `Header X-AspNet-Version: ${aspNetVersion}`,
-      npmPackage: null,
-      note: NO_CVE_NOTE("ASP.NET"),
-      checkedCve: false,
-    });
-  }
-  if (page.headers.get("x-drupal-cache") || page.headers.get("x-drupal-dynamic-cache")) {
-    upsertComponent(components, {
-      name: "Drupal",
-      kind: "cms",
-      version: null,
-      versionConfidence: "tidak diketahui",
-      evidence: "Header X-Drupal-Cache hadir",
-      npmPackage: null,
-      note: NO_CVE_NOTE("Drupal"),
-      checkedCve: false,
-    });
-  }
-  if (page.headers.get("x-application-context")) {
-    upsertComponent(components, {
-      name: "Spring",
-      kind: "framework",
-      version: null,
-      versionConfidence: "tidak diketahui",
-      evidence: `Header X-Application-Context: ${page.headers.get("x-application-context")}`,
-      npmPackage: null,
-      note: NO_VERSION_NOTE,
-      checkedCve: false,
-    });
-  }
-  if (server && /^Werkzeug\//i.test(server.trim())) {
-    upsertComponent(components, {
-      name: "Flask",
-      kind: "framework",
-      version: null,
-      versionConfidence: "tidak diketahui",
-      evidence: `Header Server: ${server} (Werkzeug adalah server pengembangan Flask)`,
-      npmPackage: null,
-      note: "Versi pada banner adalah versi Werkzeug, bukan Flask; CVE tidak diklaim.",
-      checkedCve: false,
-    });
-  }
-  const setCookie = page.headers.get("set-cookie") ?? "";
-  const cookieSignals: { rx: RegExp; name: string; kind: Component["kind"]; evidence: string }[] = [
-    { rx: /laravel_session/i, name: "Laravel", kind: "framework", evidence: "Cookie laravel_session" },
-    { rx: /(?:^|[,;]\s*)ci_session=/i, name: "CodeIgniter", kind: "framework", evidence: "Cookie ci_session" },
-    { rx: /(?:^|[,;]\s*)csrftoken=/i, name: "Django", kind: "framework", evidence: "Cookie csrftoken" },
-    { rx: /ASP\.NET_SessionId/i, name: "ASP.NET", kind: "framework", evidence: "Cookie ASP.NET_SessionId" },
-    { rx: /(?:^|[,;]\s*)_shopify_[ys]=/i, name: "Shopify", kind: "cms", evidence: "Cookie _shopify_y/_shopify_s" },
-    { rx: /mage-cache-sessid/i, name: "Magento", kind: "cms", evidence: "Cookie mage-cache-sessid" },
-  ];
-  for (const sig of cookieSignals) {
-    if (sig.rx.test(setCookie)) {
-      upsertComponent(components, {
-        name: sig.name,
-        kind: sig.kind,
-        version: null,
-        versionConfidence: "tidak diketahui",
-        evidence: sig.evidence,
-        npmPackage: null,
-        note: NO_VERSION_NOTE,
-        checkedCve: false,
-      });
-    }
-  }
-
   // Meta generator
   const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1]
     ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']/i)?.[1];
-  let wordpressSeen = false;
+  let wordpressSeen = headerFp.wordpressSeen;
   if (generator) {
     // Generator yang dikenal: nama persis + versi dari string generator.
     // Yang punya paket npm jelas (Astro, Gatsby, Docusaurus, VitePress)
@@ -816,8 +1127,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
 
   for (const asset of assetUrls) {
     const path = asset.url.pathname;
-    const ver = asset.url.searchParams.get("ver");
-    const verClean = ver && /^\d+\.\d+(\.\d+)?$/.test(ver) ? ver : null;
+    const verClean = versionFromQuery(asset.url);
 
     const plugin = path.match(/\/wp-content\/plugins\/([a-z0-9][a-z0-9-_]*)\//i);
     if (plugin?.[1]) {
@@ -844,7 +1154,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
           kind: "cms",
           version: verClean,
           versionConfidence: "sedang",
-          evidence: `Query versi aset inti: ${path}?ver=${verClean}`,
+          evidence: `Query versi aset inti: ${path} (versi ${verClean})`,
           npmPackage: null,
           note: null,
           checkedCve: false,
@@ -1006,7 +1316,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       version: ver,
       versionConfidence: ver ? "sedang" : "tidak diketahui",
       evidence: ver
-        ? `Aset /wp-content/plugins/${slug}/ dengan ?ver=${ver}`
+        ? `Aset /wp-content/plugins/${slug}/ dengan query versi ${ver}`
         : `Aset /wp-content/plugins/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
       note: ver ? null : "Versi plugin tidak terbaca; CVE tidak diklaim.",
@@ -1026,7 +1336,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       version: ver,
       versionConfidence: ver ? "sedang" : "tidak diketahui",
       evidence: ver
-        ? `Aset /wp-content/themes/${slug}/ dengan ?ver=${ver}`
+        ? `Aset /wp-content/themes/${slug}/ dengan query versi ${ver}`
         : `Aset /wp-content/themes/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
       note: ver ? null : "Versi theme tidak terbaca; CVE tidak diklaim.",
@@ -1063,6 +1373,26 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   const checkRank = (a: AssetCheck) =>
     a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" || a.type === "wp-feed" ? 3 : 2;
   const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, 24);
+  // Mixed content: subresource http:// di halaman https (script, style,
+  // gambar, iframe, media). Tautan <a> bukan mixed content, tidak dihitung.
+  let mixedContent: MixedContentInfo | null = null;
+  if (finalUrl.protocol === "https:") {
+    const mixed = new Set<string>();
+    const subRx = /<(script|link|img|iframe|source|video|audio|embed|object)\b[^>]*>/gi;
+    let mm: RegExpExecArray | null;
+    while ((mm = subRx.exec(html)) !== null && mixed.size < 50) {
+      const tag = mm[0];
+      // <link> hanya subresource bila rel-nya stylesheet/icon/preload;
+      // link alternate/feed/canonical tidak dimuat browser sebagai aset.
+      if (mm[1]!.toLowerCase() === "link") {
+        const rel = (tag.match(/\brel=["']([^"']+)["']/i)?.[1] ?? "").toLowerCase();
+        if (!/(stylesheet|icon|preload|modulepreload)/.test(rel)) continue;
+      }
+      const ref = tag.match(/\b(?:src|href|data)=["'](http:\/\/[^"']+)["']/i)?.[1];
+      if (ref) mixed.add(ref.slice(0, 220));
+    }
+    mixedContent = { count: mixed.size, examples: [...mixed].slice(0, 5) };
+  }
   return {
     target: target.hostname,
     finalUrl: page.url,
@@ -1083,6 +1413,13 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     })),
     securityTxt: null,
     sitemap: null,
+    partialReport: false,
+    partialReason: null,
+    dns: null,
+    cookies: headerFp.cookies,
+    cors: null,
+    mixedContent,
+    cdnWaf: headerFp.cdnWaf,
     components,
     assetChecks: trimmedChecks,
     wpEvidence,
@@ -1217,8 +1554,7 @@ function fingerprintExtraPage(
     try { asset = new URL(ref, pageUrl); } catch { continue; }
     seen += 1;
     const path = asset.pathname;
-    const ver = asset.searchParams.get("ver");
-    const verClean = ver && /^\d+\.\d+(\.\d+)?$/.test(ver) ? ver : null;
+    const verClean = versionFromQuery(asset);
     const plugin = path.match(/\/wp-content\/plugins\/([a-z0-9][a-z0-9-_]*)\//i);
     if (plugin?.[1]) {
       const slug = plugin[1].toLowerCase();
@@ -1237,7 +1573,7 @@ function fingerprintExtraPage(
       }
       upsertComponent(partial.components, {
         name: "WordPress", kind: "cms", version: verClean, versionConfidence: "sedang",
-        evidence: `${prefix}query versi aset inti: ${path}?ver=${verClean}`,
+        evidence: `${prefix}query versi aset inti: ${path} (versi ${verClean})`,
         npmPackage: null, note: null, checkedCve: false,
       });
       continue;
@@ -1284,7 +1620,7 @@ function fingerprintExtraPage(
     upsertComponent(partial.components, {
       name, kind: "plugin", version: ver,
       versionConfidence: ver ? "sedang" : "tidak diketahui",
-      evidence: ver ? `${prefix}aset /wp-content/plugins/${slug}/ dengan ?ver=${ver}` : `${prefix}aset /wp-content/plugins/${slug}/ tanpa versi terbaca`,
+      evidence: ver ? `${prefix}aset /wp-content/plugins/${slug}/ dengan query versi ${ver}` : `${prefix}aset /wp-content/plugins/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
       note: ver ? null : "Versi plugin tidak terbaca; CVE tidak diklaim.",
       checkedCve: false, slug,
@@ -1299,7 +1635,7 @@ function fingerprintExtraPage(
     upsertComponent(partial.components, {
       name, kind: "theme", version: ver,
       versionConfidence: ver ? "sedang" : "tidak diketahui",
-      evidence: ver ? `${prefix}aset /wp-content/themes/${slug}/ dengan ?ver=${ver}` : `${prefix}aset /wp-content/themes/${slug}/ tanpa versi terbaca`,
+      evidence: ver ? `${prefix}aset /wp-content/themes/${slug}/ dengan query versi ${ver}` : `${prefix}aset /wp-content/themes/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
       note: ver ? null : "Versi theme tidak terbaca; CVE tidak diklaim.",
       checkedCve: false, slug,
@@ -1321,6 +1657,12 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
   // security.txt dan sitemap berjalan paralel; keduanya hanya membaca
   // permukaan publik dan menggabung komponen lewat upsert yang sama.
   const securityTask = (async () => {
+  if (partial.httpStatus === 429) {
+    // Target membatasi laju: hormati, jangan tambah request apa pun.
+    partial.securityTxt = null;
+    partial.notes.push("security.txt tidak diperiksa karena target membatasi laju (HTTP 429).");
+    return;
+  }
   // security.txt: lokasi standar RFC 9116, lalu lokasi lama.
   partial.securityTxt = { present: false, url: null, contact: null, expires: null };
   for (const path of ["/.well-known/security.txt", "/security.txt"]) {
@@ -1339,6 +1681,13 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
 
   })();
   const sitemapTask = (async () => {
+  if (partial.partialReport) {
+    // Laporan parsial tidak mengikuti sitemap: halaman utama saja ditolak,
+    // CELAH tidak mencari jalan lain masuk. security.txt tetap dibaca
+    // karena memang diterbitkan untuk publik.
+    partial.sitemap = null;
+    return;
+  }
   // Sitemap: /sitemap.xml, atau yang diumumkan robots.txt.
   partial.sitemap = { present: false, url: null, pagesChecked: [] };
   const locsOf = (xml: string) =>
@@ -1432,12 +1781,55 @@ async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<
   partial.assetChecksCount = (partial.assetChecksCount ?? 0) + extraFetches;
 }
 
+// Cek CORS sopan: satu request halaman utama dengan Origin asing yang
+// jelas milik scanner. Tanpa payload, tanpa preflight. Hanya dilaporkan
+// sebagai masalah bila origin asing dipantulkan, atau wildcard * dipakai
+// bersama credentials.
+async function checkCors(partial: PartialScan, resolve: DnsResolver): Promise<void> {
+  if (partial.httpStatus === 429) {
+    partial.cors = { checked: false, problem: false, allowOrigin: null, allowCredentials: false, note: "Tidak diperiksa: target membatasi laju (HTTP 429)." };
+    return;
+  }
+  const foreignOrigin = "https://celah-cors-check.example";
+  try {
+    const res = await safeFetch(new URL(partial.finalUrl), resolve, {
+      maxBytes: 65_536,
+      timeoutMs: 8_000,
+      maxRedirects: 3,
+      headers: { origin: foreignOrigin },
+    });
+    partial.assetChecksCount = (partial.assetChecksCount ?? 0) + 1;
+    const allowOrigin = res.headers.get("access-control-allow-origin");
+    const allowCredentials = /^true$/i.test(res.headers.get("access-control-allow-credentials") ?? "");
+    const reflected = allowOrigin === foreignOrigin;
+    const wildcardWithCredentials = allowOrigin === "*" && allowCredentials;
+    partial.cors = {
+      checked: true,
+      problem: reflected || wildcardWithCredentials,
+      allowOrigin,
+      allowCredentials,
+      note: reflected
+        ? `Access-Control-Allow-Origin memantulkan origin asing (${foreignOrigin})${allowCredentials ? " bersama Allow-Credentials: true" : ""}. Situs lain bisa membaca respons halaman ini atas nama pengunjung.`
+        : wildcardWithCredentials
+          ? "Access-Control-Allow-Origin: * bersama Allow-Credentials: true — kombinasi yang tidak aman."
+          : "Origin asing tidak dipantulkan; tidak ada masalah CORS teramati di halaman utama.",
+    };
+  } catch {
+    partial.cors = { checked: false, problem: false, allowOrigin: null, allowCredentials: false, note: "Cek CORS tidak bisa dilakukan saat scan ini." };
+  }
+}
+
 export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolver): Promise<PartialScan> {
   const started = Date.now();
   partial.wpEvidence = partial.wpEvidence ?? [];
-  await runAssetChecks(partial, partial.assetChecks, resolve);
-  partial.assetChecks = [];
-  await stageDeeper(partial, resolve);
+  await Promise.all([
+    (async () => {
+      await runAssetChecks(partial, partial.assetChecks, resolve);
+      partial.assetChecks = [];
+      await stageDeeper(partial, resolve);
+    })(),
+    checkCors(partial, resolve),
+  ]);
   // Dua sumber bukti publik berbeda yang menyebut versi WordPress sama
   // menguatkan keyakinan versi core menjadi kuat.
   const wp = partial.components.find((c) => c.name === "WordPress" && c.kind === "cms");
@@ -1450,6 +1842,207 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
   }
   partial.elapsedMs = (partial.elapsedMs ?? 0) + (Date.now() - started);
   return partial;
+}
+
+// Permukaan DNS & email dibaca lewat DNS-over-HTTPS resolver publik
+// Cloudflare: resolver lokal runtime memberi IP placeholder proxy
+// (198.18.x) dan tidak menjawab MX/TXT, jadi record-nya tidak jujur
+// untuk ditampilkan. DoH memberi record asli + flag AD untuk DNSSEC.
+// A/AAAA/CNAME dari host persis; MX/SPF/DMARC/CAA/DS dari domain
+// registrable-nya (email dan DNSSEC hidup di sana, bukan subdomain).
+interface DohAnswer { name?: string; type?: number; data?: string }
+interface DohResponse { Status?: number; AD?: boolean; Answer?: DohAnswer[] }
+
+async function dohQuery(name: string, type: string): Promise<DohResponse | null> {
+  try {
+    const res = await fetch(
+      `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}&do=1`,
+      { headers: { accept: "application/dns-json", "user-agent": UA }, signal: AbortSignal.timeout(8_000) },
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as DohResponse;
+  } catch {
+    return null;
+  }
+}
+
+// Parse murni SPF/DMARC dari record TXT (tanpa jaringan, bisa diuji).
+export function parseEmailAuth(txtRecords: string[], dmarcRecords: string[]): {
+  spf: string | null; spfAll: string | null;
+  dmarc: string | null; dmarcPolicy: string | null; dmarcPct: number | null;
+} {
+  const spfRaw = txtRecords.find((t) => /^v=spf1(\s|$)/i.test(t)) ?? null;
+  const dmarcRaw = dmarcRecords.find((t) => /^v=DMARC1(\s|;|$)/i.test(t)) ?? null;
+  const pctRaw = dmarcRaw?.match(/(?:^|;)\s*pct=(\d{1,3})/i)?.[1];
+  return {
+    spf: spfRaw ? spfRaw.slice(0, 300) : null,
+    spfAll: spfRaw?.match(/([+\-~?])all\b/i)?.[1] ?? null,
+    dmarc: dmarcRaw ? dmarcRaw.slice(0, 300) : null,
+    dmarcPolicy: dmarcRaw?.match(/(?:^|;)\s*p=([a-z]+)/i)?.[1]?.toLowerCase() ?? null,
+    dmarcPct: pctRaw ? Number(pctRaw) : null,
+  };
+}
+
+// Deteksi murni CDN/WAF dari header respons + CNAME DNS (tanpa jaringan).
+export function detectCdnWaf(headers: Headers, cname: string[] = []): CdnWafInfo[] {
+  const server = headers.get("server") ?? "";
+  const out: CdnWafInfo[] = [];
+  for (const sig of CDN_WAF_SIGNALS) {
+    const evidence = sig.test(headers, server);
+    if (evidence && !out.some((c) => c.name === sig.name)) out.push({ name: sig.name, evidence });
+  }
+  for (const name of cname) {
+    const hit = CDN_CNAME_PATTERNS.find((pat) => pat.rx.test(name));
+    if (hit && !out.some((c) => c.name === hit.name)) {
+      out.push({ name: hit.name, evidence: `CNAME DNS mengarah ke ${name}` });
+    }
+  }
+  return out;
+}
+
+export async function fetchDnsSurface(hostname: string): Promise<DnsInfo | null> {
+  const host = hostname.toLowerCase();
+  const labels = host.split(".");
+  const secondLevel = new Set(["go", "co", "ac", "or", "sch", "mil", "net", "com", "org", "gov", "edu"]);
+  const domain =
+    labels.length >= 3 && secondLevel.has(labels[labels.length - 2] ?? "") && (labels[labels.length - 1] ?? "").length === 2
+      ? labels.slice(-3).join(".")
+      : labels.slice(-2).join(".");
+  const [aRes, aaaaRes, cnameRes, mxRes, txtRes, dmarcRes, caaHostRes, caaDomainRes, dsRes] =
+    await Promise.all([
+      dohQuery(host, "A"),
+      dohQuery(host, "AAAA"),
+      dohQuery(host, "CNAME"),
+      dohQuery(domain, "MX"),
+      dohQuery(domain, "TXT"),
+      dohQuery(`_dmarc.${domain}`, "TXT"),
+      dohQuery(host, "CAA"),
+      host === domain ? Promise.resolve(null) : dohQuery(domain, "CAA"),
+      dohQuery(domain, "DS"),
+    ]);
+  if (!aRes && !mxRes && !txtRes) return null;
+  const answers = (r: DohResponse | null, type: number) =>
+    (r?.Answer ?? []).filter((x) => x.type === type && x.data).map((x) => x.data!);
+  const txtOf = (r: DohResponse | null) =>
+    answers(r, 16).map((d) => d.replace(/"\s+"/g, "").replace(/^"|"$/g, ""));
+  const txtRecords = txtOf(txtRes);
+  const { spf, spfAll, dmarc, dmarcPolicy, dmarcPct } = parseEmailAuth(txtRecords, txtOf(dmarcRes));
+  const caa = [...new Set([...answers(caaHostRes, 257), ...answers(caaDomainRes, 257)])]
+    .map((d) => d.replace(/^\d+\s+/, ""))
+    .slice(0, 8);
+  const hasDs = answers(dsRes, 43).length > 0;
+  const ad = [aRes, mxRes, txtRes, dsRes].some((r) => r?.AD);
+  return {
+    host,
+    domain,
+    a: answers(aRes, 1).slice(0, 8),
+    aaaa: answers(aaaaRes, 28).slice(0, 8),
+    cname: answers(cnameRes, 5).map((d) => d.replace(/\.$/, "")).slice(0, 4),
+    mx: answers(mxRes, 15)
+      .map((d) => {
+        const m = d.match(/^(\d+)\s+(\S+)$/);
+        return m && m[2] !== "." ? { priority: Number(m[1]), exchange: m[2]!.replace(/\.$/, "") } : null;
+      })
+      .filter((x): x is { priority: number; exchange: string } => x !== null)
+      .sort((x, y) => x.priority - y.priority)
+      .slice(0, 6),
+    spf, spfAll, dmarc, dmarcPolicy, dmarcPct,
+    caa,
+    txtCount: txtRecords.length,
+    dnssec: dsRes === null && !ad ? null : Boolean(ad && (hasDs || dsRes !== null)),
+    dnssecNote:
+      ad && hasDs
+        ? "Record DS ada dan rantai DNSSEC tervalidasi (AD) oleh resolver Cloudflare."
+        : ad
+          ? "Rantai DNSSEC tervalidasi (AD) oleh resolver Cloudflare."
+          : hasDs
+            ? "Record DS ada tetapi validasi DNSSEC (AD) tidak terbukti."
+            : dsRes
+              ? "Tidak ada record DS; DNSSEC tidak aktif untuk domain ini."
+              : null,
+  };
+}
+
+// Skor permukaan: ringkasan header/TLS/DNS/cookie/CORS/mixed/SRI/security.txt.
+// Terpisah total dari vonis CVE — skor bagus tidak membuat CVE hilang,
+// skor jelek tidak mengarang CVE. Item tak terbaca tidak ikut dihitung.
+export function computeSurfaceScore(partial: PartialScan): SurfaceScore {
+  const items: SurfaceScore["items"] = [];
+  const push = (key: string, label: string, status: SurfaceScore["items"][number]["status"], detail: string) =>
+    items.push({ key, label, status, detail });
+
+  const headers = partial.securityHeaders ?? [];
+  if (headers.length > 0) {
+    const present = headers.filter((h) => h.present).length;
+    push("header", "Header keamanan",
+      present >= 6 ? "baik" : present >= 3 ? "perhatian" : "buruk",
+      `${present}/${headers.length} header keamanan terpasang${partial.partialReport ? " (dari respons penolakan)" : ""}`);
+  } else push("header", "Header keamanan", "tidak diketahui", "header tidak terbaca");
+
+  const isHttps = partial.finalUrl.startsWith("https:");
+  if (!isHttps) push("tls", "TLS", "buruk", "halaman dilayani lewat HTTP");
+  else if (!partial.tls) push("tls", "TLS", "tidak diketahui", "sertifikat tidak bisa diambil");
+  else if (partial.tls.daysLeft !== null && partial.tls.daysLeft < 0)
+    push("tls", "TLS", "buruk", `sertifikat kedaluwarsa ${-partial.tls.daysLeft} hari lalu`);
+  else if (!partial.tls.authorized) push("tls", "TLS", "buruk", "rantai sertifikat tidak terverifikasi");
+  else if (partial.tls.daysLeft !== null && partial.tls.daysLeft < 30)
+    push("tls", "TLS", "perhatian", `sertifikat sisa ${partial.tls.daysLeft} hari`);
+  else push("tls", "TLS", "baik", `${partial.tls.protocol ?? "TLS"} · sisa ${partial.tls.daysLeft ?? "?"} hari`);
+
+  const dns = partial.dns;
+  if (!dns) push("dns", "DNS & email", "tidak diketahui", "record DNS tidak terbaca");
+  else {
+    const dmarcStrong = dns.dmarcPolicy === "reject" || dns.dmarcPolicy === "quarantine";
+    const spfStrong = dns.spfAll === "-" || dns.spfAll === "~";
+    if (dmarcStrong && spfStrong) push("dns", "DNS & email", "baik", `SPF ${dns.spfAll}all · DMARC p=${dns.dmarcPolicy}${dns.dnssec ? " · DNSSEC aktif" : ""}`);
+    else if (dns.spf || dns.dmarc)
+      push("dns", "DNS & email", "perhatian",
+        `${dns.spf ? `SPF ${dns.spfAll ?? "?"}all` : "tanpa SPF"} · ${dns.dmarc ? `DMARC p=${dns.dmarcPolicy ?? "?"}` : "tanpa DMARC"}`);
+    else push("dns", "DNS & email", "buruk", "tanpa SPF dan tanpa DMARC — domain mudah dipalsukan untuk email");
+  }
+
+  const cookies = partial.cookies ?? [];
+  if (cookies.length === 0) push("cookie", "Cookie", "tidak diketahui", "tidak ada cookie teramati");
+  else {
+    const noSecure = isHttps ? cookies.filter((c) => !c.secure).length : 0;
+    const noHttpOnly = cookies.filter((c) => !c.httpOnly).length;
+    const noSameSite = cookies.filter((c) => !c.sameSite).length;
+    if (noSecure > 0) push("cookie", "Cookie", "perhatian", `${noSecure}/${cookies.length} cookie tanpa flag Secure`);
+    else if (noHttpOnly > 0 || noSameSite > 0)
+      push("cookie", "Cookie", "perhatian", `${cookies.length} cookie · ${noHttpOnly} tanpa HttpOnly · ${noSameSite} tanpa SameSite`);
+    else push("cookie", "Cookie", "baik", `${cookies.length} cookie berflag Secure/HttpOnly/SameSite`);
+  }
+
+  if (!partial.cors?.checked) push("cors", "CORS", "tidak diketahui", partial.cors?.note ?? "tidak diperiksa");
+  else if (partial.cors.problem) push("cors", "CORS", "buruk", partial.cors.note);
+  else push("cors", "CORS", "baik", "origin asing tidak dipantulkan");
+
+  const mixed = partial.mixedContent;
+  const thirdParty = partial.thirdPartyScripts ?? [];
+  const sriTotal = thirdParty.reduce((n, t) => n + t.count, 0);
+  const sriOk = thirdParty.reduce((n, t) => n + t.sriCount, 0);
+  if (partial.partialReport) push("aset", "Mixed content & SRI", "tidak diketahui", "halaman utama tidak terbaca");
+  else if (mixed && mixed.count > 0) push("aset", "Mixed content & SRI", "buruk", `${mixed.count} aset http:// di halaman https`);
+  else if (sriTotal > 0 && sriOk < sriTotal) push("aset", "Mixed content & SRI", "perhatian", `SRI ${sriOk}/${sriTotal} script pihak ketiga`);
+  else push("aset", "Mixed content & SRI", "baik", sriTotal > 0 ? `SRI lengkap ${sriOk}/${sriTotal}, tanpa mixed content` : "tanpa mixed content");
+
+  if (partial.securityTxt?.present) push("securitytxt", "security.txt", "baik", "kontak keamanan diterbitkan");
+  else if (partial.securityTxt) push("securitytxt", "security.txt", "perhatian", "tidak ditemukan");
+  else push("securitytxt", "security.txt", "tidak diketahui", "tidak diperiksa");
+
+  const weights: Record<string, number> = { header: 25, tls: 25, dns: 20, cookie: 10, cors: 10, aset: 5, securitytxt: 5 };
+  const points: Record<string, number> = { baik: 1, perhatian: 0.5, buruk: 0 };
+  let earned = 0;
+  let total = 0;
+  for (const item of items) {
+    if (item.status === "tidak diketahui") continue;
+    const w = weights[item.key] ?? 0;
+    total += w;
+    earned += w * (points[item.status] ?? 0);
+  }
+  const score = total > 0 ? Math.round((earned / total) * 100) : 0;
+  const label = score >= 85 ? "Kuat" : score >= 65 ? "Cukup" : score >= 40 ? "Perlu perhatian" : "Lemah";
+  return { score, label, items };
 }
 
 // ---------- Tahap 3: pencocokan CVE (OSV) + KEV + EPSS ----------
@@ -1979,7 +2572,12 @@ export async function stageMatchCves(
   const coreKinds: Component["kind"][] = ["server", "runtime", "cms", "plugin", "theme", "framework", "library"];
   const uncheckedCore = partial.components.some((c) => coreKinds.includes(c.kind) && !c.checkedCve);
   const anyChecked = partial.components.some((c) => c.checkedCve);
-  const verdict = deduped.some((f) => f.confidence === "terkonfirmasi")
+  // Laporan parsial tidak pernah divonis selain Belum terverifikasi:
+  // halaman utama tidak terbaca, temuan banner (bila ada) tetap
+  // Kemungkinan dan tidak mengangkat vonis.
+  const verdict = partial.partialReport
+    ? "belum"
+    : deduped.some((f) => f.confidence === "terkonfirmasi")
     ? "bahaya"
     : deduped.length > 0
       ? "kemungkinan"
@@ -2004,6 +2602,14 @@ export async function stageMatchCves(
     thirdPartyScripts: partial.thirdPartyScripts ?? [],
     securityTxt: partial.securityTxt ?? null,
     sitemap: partial.sitemap ?? null,
+    partialReport: partial.partialReport ?? false,
+    partialReason: partial.partialReason ?? null,
+    dns: partial.dns ?? null,
+    cookies: partial.cookies ?? [],
+    cors: partial.cors ?? null,
+    mixedContent: partial.mixedContent ?? null,
+    cdnWaf: partial.cdnWaf ?? [],
+    surfaceScore: computeSurfaceScore(partial),
     verdict,
     findings: deduped,
     components: partial.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
@@ -2040,6 +2646,13 @@ export async function rematchStoredStack(
     thirdPartyScripts: baseline.thirdPartyScripts,
     securityTxt: baseline.securityTxt,
     sitemap: baseline.sitemap,
+    partialReport: baseline.partialReport ?? false,
+    partialReason: baseline.partialReason ?? null,
+    dns: baseline.dns ?? null,
+    cookies: baseline.cookies ?? [],
+    cors: baseline.cors ?? null,
+    mixedContent: baseline.mixedContent ?? null,
+    cdnWaf: baseline.cdnWaf ?? [],
     components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
     assetChecks: [],
     wpEvidence: [],
