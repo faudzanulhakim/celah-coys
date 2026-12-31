@@ -54,6 +54,25 @@ export interface ExportResult {
     daysLeft: number | null;
     protocol: string | null;
     authorized: boolean;
+    san?: string[];
+    cipher?: string | null;
+  } | null;
+  partialReport?: boolean;
+  partialReason?: string | null;
+  dns?: {
+    host: string; domain: string; a: string[]; aaaa: string[]; cname: string[];
+    mx: { exchange: string; priority: number }[];
+    spf: string | null; spfAll: string | null;
+    dmarc: string | null; dmarcPolicy: string | null; dmarcPct: number | null;
+    caa: string[]; txtCount: number; dnssec: boolean | null; dnssecNote: string | null;
+  } | null;
+  cookies?: { name: string; secure: boolean; httpOnly: boolean; sameSite: string | null }[];
+  cors?: { checked: boolean; problem: boolean; allowOrigin: string | null; allowCredentials: boolean; note: string } | null;
+  mixedContent?: { count: number; examples: string[] } | null;
+  cdnWaf?: { name: string; evidence: string }[];
+  surfaceScore?: {
+    score: number; label: string;
+    items: { key: string; label: string; status: string; detail: string }[];
   } | null;
   thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
   securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
@@ -136,6 +155,15 @@ const EXPORT_STRINGS = {
     sitemapNotFound: "tidak ditemukan sitemap publik",
     redirects: "Redirect", noRedirect: "tidak ada redirect",
     thirdParty: "Script pihak ketiga", noneDetected: "tidak ada yang terdeteksi",
+    partialFallback: (status: number) => `Target membalas HTTP ${status}; halaman utama tidak terbaca.`,
+    surfaceScore: "Skor permukaan (terpisah dari vonis CVE)",
+    cdnOrigin: "origin tersembunyi, belum terverifikasi",
+    emailAuth: "Email (MX/SPF/DMARC)", noneWord: "tidak ada",
+    dnssecUnreadable: "tidak bisa dibaca", dnssecActive: "aktif tervalidasi", dnssecInactive: "tidak aktif",
+    yes: "ya", no: "tidak",
+    mixedNone: "tidak ada aset http:// di halaman https",
+    mixedCount: (n: number) => `${n} aset http://`,
+    tlsCipher: "Cipher TLS", certSan: "SAN sertifikat",
     scriptsCount: (n: number) => `${n} script`,
     footerNote:
       "Sumber data: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
@@ -196,6 +224,15 @@ const EXPORT_STRINGS = {
     sitemapNotFound: "no public sitemap found",
     redirects: "Redirects", noRedirect: "no redirects",
     thirdParty: "Third-party scripts", noneDetected: "none detected",
+    partialFallback: (status: number) => `The target replied HTTP ${status}; the homepage could not be read.`,
+    surfaceScore: "Surface score (separate from the CVE verdict)",
+    cdnOrigin: "origin hidden, unverified",
+    emailAuth: "Email (MX/SPF/DMARC)", noneWord: "none",
+    dnssecUnreadable: "could not be read", dnssecActive: "active and validated", dnssecInactive: "not active",
+    yes: "yes", no: "no",
+    mixedNone: "no http:// assets on the https page",
+    mixedCount: (n: number) => `${n} http:// asset${n === 1 ? "" : "s"}`,
+    tlsCipher: "TLS cipher", certSan: "Certificate SAN",
     scriptsCount: (n: number) => `${n} script${n === 1 ? "" : "s"}`,
     footerNote:
       "Data sources: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
@@ -367,8 +404,9 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     bold: true, color: VERDICT_RGB[result.verdict], gapBefore: 18,
   });
   if (result.pageTitle) push(result.pageTitle, 11, { color: DIM, gapBefore: 2 });
-  const summary =
-    result.verdict === "belum"
+  const summary = result.partialReport
+    ? (result.partialReason ?? x.partialFallback(result.httpStatus))
+    : result.verdict === "belum"
       ? x.summaryUnverified
       : result.findings.length === 0
         ? x.summaryNone
@@ -461,6 +499,37 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   kv(x.thirdParty, result.thirdPartyScripts.length === 0
     ? x.noneDetected
     : result.thirdPartyScripts.map((s) => `${s.host} (${x.scriptsCount(s.count)}, SRI ${s.sriCount}/${s.count})`).join("; "));
+  if (result.surfaceScore) {
+    kv(x.surfaceScore,
+      `${result.surfaceScore.score}/100 ${result.surfaceScore.label} — ` +
+      result.surfaceScore.items.map((i) => `${i.label}: ${i.status} (${i.detail})`).join("; "));
+  }
+  if (result.cdnWaf && result.cdnWaf.length > 0) {
+    kv("CDN/WAF", result.cdnWaf.map((c) => `${c.name} (${c.evidence})`).join("; ") +
+      ` — ${x.cdnOrigin}`);
+  }
+  if (result.dns) {
+    const d = result.dns;
+    kv("DNS", `${d.host}${d.a.length ? ` A ${d.a.join(", ")}` : ""}${d.aaaa.length ? ` AAAA ${d.aaaa.join(", ")}` : ""}${d.cname.length ? ` CNAME ${d.cname.join(", ")}` : ""}`);
+    kv(x.emailAuth,
+      `MX ${d.mx.length ? d.mx.map((m) => `${m.priority} ${m.exchange}`).join(", ") : x.noneWord}; ` +
+      `SPF ${d.spf ? `${d.spfAll ?? "?"}all` : x.noneWord}; ` +
+      `DMARC ${d.dmarc ? `p=${d.dmarcPolicy ?? "?"}${d.dmarcPct !== null ? ` pct=${d.dmarcPct}` : ""}` : x.noneWord}`);
+    kv("CAA / DNSSEC",
+      `CAA ${d.caa.length ? d.caa.join("; ") : x.noneWord}; DNSSEC ${d.dnssec === null ? x.dnssecUnreadable : d.dnssec ? x.dnssecActive : x.dnssecInactive}`);
+  }
+  if (result.cookies && result.cookies.length > 0) {
+    kv("Cookie", result.cookies.map((c) =>
+      `${c.name} (Secure ${c.secure ? x.yes : x.no}, HttpOnly ${c.httpOnly ? x.yes : x.no}, SameSite ${c.sameSite ?? "-"})`).join("; "));
+  }
+  if (result.cors) kv("CORS", result.cors.note);
+  if (result.mixedContent) {
+    kv("Mixed content", result.mixedContent.count === 0
+      ? x.mixedNone
+      : `${x.mixedCount(result.mixedContent.count)}: ${result.mixedContent.examples.join(", ")}`);
+  }
+  if (result.tls?.cipher) kv(x.tlsCipher, result.tls.cipher);
+  if (result.tls?.san && result.tls.san.length > 0) kv(x.certSan, result.tls.san.join(", "));
 
   for (const note of result.notes) push(note, 9.5, { color: DIM, gapBefore: 10 });
   push(x.footerNote, 9, { color: DIM, gapBefore: 16 });

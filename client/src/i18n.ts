@@ -48,8 +48,8 @@ const id = {
   historyDeleteFailed: "Riwayat gagal dihapus.",
   fillDomain: "Isi domain atau URL dulu, misalnya example.com.",
   stages: [
-    "Mengambil halaman utama dan header",
-    "Memeriksa bukti versi aset, security.txt, dan halaman sitemap",
+    "Mengambil halaman utama, header, DNS, dan TLS",
+    "Memeriksa bukti versi aset, security.txt, sitemap, dan CORS",
     "Mencocokkan CVE dari OSV, WPVulnerability, CISA KEV, dan FIRST EPSS",
   ],
   kind: {
@@ -350,6 +350,63 @@ const id = {
   scriptsCount: (n: number) => `${n} script`,
   sriMissing: " — sebagian tanpa Subresource Integrity",
 
+  partialBadge: (status: number) =>
+    `Laporan parsial · HTTP ${status} · target menolak halaman utama`,
+  partialFallback: (status: number) =>
+    `Target membalas HTTP ${status}; halaman utama tidak terbaca.`,
+  partialBannerCves: (n: number) =>
+    ` Dari banner header ada ${n} CVE kemungkinan, belum terkonfirmasi.`,
+  metaReportType: "Jenis laporan",
+  metaPartialValue: "parsial — target menolak",
+  surfaceScoreHeading: "Skor permukaan",
+  surfaceScoreAria: (score: number, label: string) =>
+    `Skor permukaan ${score} dari 100, ${label}. Terpisah dari vonis CVE.`,
+  surfaceScoreDesc:
+    "Header, TLS, DNS & email, cookie, CORS, aset, security.txt — terpisah dari vonis CVE di atas, tidak mengubahnya.",
+  surfaceStatus: {
+    baik: "baik", perhatian: "perhatian", buruk: "buruk",
+    "tidak diketahui": "tidak diketahui",
+  } as Record<string, string>,
+  surfaceItem: {
+    header: "Header keamanan", tls: "TLS", dns: "DNS & email",
+    cookie: "Cookie", cors: "CORS", aset: "Mixed content & SRI",
+    securitytxt: "security.txt",
+  } as Record<string, string>,
+  surfaceLabel: {
+    Kuat: "Kuat", Cukup: "Cukup", "Perlu perhatian": "Perlu perhatian", Lemah: "Lemah",
+  } as Record<string, string>,
+  certExpiredAgo: (n: number) =>
+    `Sertifikat sudah kedaluwarsa ${n} hari lalu — perbarui sekarang.`,
+  certExpiringSoon: (n: number) =>
+    `Sertifikat mendekati kedaluwarsa (sisa ${n} hari) — jadwalkan perpanjangan.`,
+  cdnOriginNote:
+    "Origin di belakang lapisan ini tersembunyi; statusnya belum terverifikasi, bukan aman.",
+  dnsEmailLabel: "DNS & email",
+  dnsUnreadable: "tidak terbaca saat scan ini",
+  mxNone: (domain: string) => `tidak ada untuk ${domain}`,
+  spfNone: "tidak ada — email domain ini mudah dipalsukan",
+  dmarcPolicyWord: "policy",
+  dmarcNoneMode: " — mode pantau saja, belum menolak email palsu",
+  dmarcNone: (domain: string) => `tidak ada di _dmarc.${domain}`,
+  caaNone: "tidak ada — CA mana pun boleh menerbitkan sertifikat",
+  dnssecUnreadable: "tidak bisa dibaca",
+  dnssecActive: "aktif, tervalidasi",
+  dnssecInactive: "tidak aktif",
+  txtRecords: (n: number, domain: string) =>
+    `${n} record TXT di ${domain} (termasuk SPF/verifikasi layanan).`,
+  cookieLabel: "Cookie",
+  cookieNone: "tidak ada cookie teramati dari halaman utama",
+  cookieNoSecure: " — tanpa Secure di halaman HTTPS",
+  cookieNote: "Hanya nama dan flag yang dicatat; nilai cookie tidak disimpan.",
+  corsLabel: "CORS",
+  corsNotChecked: "tidak diperiksa di laporan ini",
+  mixedLabel: "Mixed content",
+  mixedPartial: "tidak bisa diperiksa — halaman utama tidak terbaca",
+  mixedNone: "Tidak ada aset http:// di halaman https ini",
+  mixedCount: (n: number) => `${n} aset http:// dimuat di halaman https`,
+  thirdPartyTotal: (scripts: number, hosts: number, sriOk: number, sriTotal: number) =>
+    `Total ${scripts} script dari ${hosts} host · SRI ${sriOk}/${sriTotal}`,
+
   tooManyScans: "Terlalu banyak scan dari alamat ini. Tunggu sebentar, lalu coba lagi.",
   serverNoAnswer: "Server CELAH tidak menjawab. Coba lagi.",
 };
@@ -376,8 +433,8 @@ const en: Strings = {
   historyDeleteFailed: "History entry failed to delete.",
   fillDomain: "Enter a domain or URL first, e.g. example.com.",
   stages: [
-    "Fetching the homepage and headers",
-    "Checking asset version evidence, security.txt, and sitemap pages",
+    "Fetching the homepage, headers, DNS, and TLS",
+    "Checking asset version evidence, security.txt, sitemap, and CORS",
     "Matching CVEs from OSV, WPVulnerability, CISA KEV, and FIRST EPSS",
   ],
   kind: {
@@ -675,6 +732,63 @@ const en: Strings = {
   noneDetected: "none detected",
   scriptsCount: (n) => `${n} script${n === 1 ? "" : "s"}`,
   sriMissing: " — some without Subresource Integrity",
+
+  partialBadge: (status: number) =>
+    `Partial report · HTTP ${status} · the target refused the homepage`,
+  partialFallback: (status: number) =>
+    `The target replied HTTP ${status}; the homepage could not be read.`,
+  partialBannerCves: (n: number) =>
+    ` From header banners there ${n === 1 ? "is" : "are"} ${n} likely CVE${n === 1 ? "" : "s"}, not yet confirmed.`,
+  metaReportType: "Report type",
+  metaPartialValue: "partial — target refused",
+  surfaceScoreHeading: "Surface score",
+  surfaceScoreAria: (score: number, label: string) =>
+    `Surface score ${score} out of 100, ${label}. Separate from the CVE verdict.`,
+  surfaceScoreDesc:
+    "Headers, TLS, DNS & email, cookies, CORS, assets, security.txt — separate from the CVE verdict above; it does not change it.",
+  surfaceStatus: {
+    baik: "good", perhatian: "attention", buruk: "poor",
+    "tidak diketahui": "unknown",
+  } as Record<string, string>,
+  surfaceItem: {
+    header: "Security headers", tls: "TLS", dns: "DNS & email",
+    cookie: "Cookies", cors: "CORS", aset: "Mixed content & SRI",
+    securitytxt: "security.txt",
+  } as Record<string, string>,
+  surfaceLabel: {
+    Kuat: "Strong", Cukup: "Fair", "Perlu perhatian": "Needs attention", Lemah: "Weak",
+  } as Record<string, string>,
+  certExpiredAgo: (n: number) =>
+    `The certificate expired ${n} day${n === 1 ? "" : "s"} ago — renew it now.`,
+  certExpiringSoon: (n: number) =>
+    `The certificate is near expiry (${n} day${n === 1 ? "" : "s"} left) — schedule renewal.`,
+  cdnOriginNote:
+    "The origin behind this layer is hidden; its status is unverified, not safe.",
+  dnsEmailLabel: "DNS & email",
+  dnsUnreadable: "could not be read during this scan",
+  mxNone: (domain: string) => `none for ${domain}`,
+  spfNone: "missing — this domain's email is easy to spoof",
+  dmarcPolicyWord: "policy",
+  dmarcNoneMode: " — monitoring only, not yet rejecting spoofed email",
+  dmarcNone: (domain: string) => `missing at _dmarc.${domain}`,
+  caaNone: "missing — any CA may issue certificates",
+  dnssecUnreadable: "could not be read",
+  dnssecActive: "active, validated",
+  dnssecInactive: "not active",
+  txtRecords: (n: number, domain: string) =>
+    `${n} TXT record${n === 1 ? "" : "s"} at ${domain} (including SPF/service verification).`,
+  cookieLabel: "Cookies",
+  cookieNone: "no cookies observed from the homepage",
+  cookieNoSecure: " — no Secure flag on an HTTPS page",
+  cookieNote: "Only names and flags are recorded; cookie values are not stored.",
+  corsLabel: "CORS",
+  corsNotChecked: "not checked in this report",
+  mixedLabel: "Mixed content",
+  mixedPartial: "could not be checked — the homepage could not be read",
+  mixedNone: "No http:// assets on this https page",
+  mixedCount: (n: number) => `${n} http:// asset${n === 1 ? "" : "s"} loaded on the https page`,
+  thirdPartyTotal: (scripts: number, hosts: number, sriOk: number, sriTotal: number) =>
+    `${scripts} script${scripts === 1 ? "" : "s"} from ${hosts} host${hosts === 1 ? "" : "s"} · SRI ${sriOk}/${sriTotal}`,
 
   tooManyScans: "Too many scans from this address. Wait a moment, then try again.",
   serverNoAnswer: "The CELAH server did not answer. Try again.",

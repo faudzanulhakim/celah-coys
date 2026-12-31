@@ -649,6 +649,11 @@ function GlassPane(props: {
             </p>
             <p className="pt-3 text-[13px] text-[var(--pane-dim)]">
               {t.threatLevel(threatLevel(result.verdict))} · {formatTime(result.scannedAt, lang)}
+              {result.partialReport && (
+                <span className="block pt-1 font-medium text-[#f5b95f]">
+                  {t.partialBadge(result.httpStatus)}
+                </span>
+              )}
             </p>
           </>
         ) : (
@@ -821,8 +826,9 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
   const counts: Record<ComponentStatus, number> = { bahaya: 0, kemungkinan: 0, belum: 0, aman: 0 };
   for (const c of result.components) counts[componentStatus(c, result.findings)] += 1;
 
-  const summary =
-    result.verdict === "belum"
+  const summary = result.partialReport
+    ? `${result.partialReason ?? t.partialFallback(result.httpStatus)}${result.findings.length > 0 ? t.partialBannerCves(result.findings.length) : ""}`
+    : result.verdict === "belum"
       ? t.summaryUnverified
       : result.findings.length === 0
         ? t.summaryNone
@@ -885,6 +891,10 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
     [t.metaAssetEvidence, result.assetChecksCount ? t.filesCount(result.assetChecksCount) : t.noneWord],
     ["security.txt", result.securityTxt?.present ? t.presentWord : result.securityTxt ? t.notFoundWord : t.notRecorded],
     [t.metaSitemapPages, result.sitemap ? t.pagesCount(result.sitemap.pagesChecked.length) : t.notRecorded],
+    ...(result.cdnWaf.length > 0
+      ? [["CDN/WAF", result.cdnWaf.map((c) => c.name).join(" · ")] as [string, string]]
+      : []),
+    ...(result.partialReport ? [[t.metaReportType, t.metaPartialValue] as [string, string]] : []),
     [t.metaComponents, (() => {
       const fw = result.components.filter((c) => c.kind === "framework").length;
       const lib = result.components.filter((c) => c.kind === "library").length;
@@ -915,6 +925,68 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
           </div>
         ))}
       </dl>
+      {result.surfaceScore && (
+        <div className="mt-5 rounded-2xl bg-[var(--inset)] px-4.5 py-4" aria-label={t.surfaceScoreHeading}>
+          <div className="flex items-baseline justify-between gap-3">
+            <p className="text-[13px] font-semibold">{t.surfaceScoreHeading}</p>
+            <p className="font-display text-[22px] font-bold leading-none tabular-nums">
+              {result.surfaceScore.score}
+              <span className="text-[13px] font-semibold text-[var(--dim)]">/100 · {t.surfaceLabel[result.surfaceScore.label] ?? result.surfaceScore.label}</span>
+            </p>
+          </div>
+          <div
+            className="mt-2.5 h-2 overflow-hidden rounded-full bg-[var(--surface-2)]"
+            role="img"
+            aria-label={t.surfaceScoreAria(result.surfaceScore.score, t.surfaceLabel[result.surfaceScore.label] ?? result.surfaceScore.label)}
+          >
+            <div
+              className="h-full rounded-full transition-all duration-700"
+              style={{
+                width: `${result.surfaceScore.score}%`,
+                background:
+                  result.surfaceScore.score >= 65
+                    ? "var(--safe)"
+                    : result.surfaceScore.score >= 40
+                      ? "var(--warning)"
+                      : "var(--danger)",
+              }}
+            />
+          </div>
+          <ul className="flex flex-wrap gap-1.5 pt-3">
+            {result.surfaceScore.items.map((item) => (
+              <li
+                key={item.key}
+                title={`${t.surfaceStatus[item.status] ?? item.status} — ${item.detail}`}
+                className="rounded-full px-3 py-1 text-[11px] font-semibold"
+                style={{
+                  background:
+                    item.status === "baik"
+                      ? "var(--safe-bg)"
+                      : item.status === "perhatian"
+                        ? "var(--warning-bg)"
+                        : item.status === "buruk"
+                          ? "var(--danger-bg)"
+                          : "var(--unknown-bg)",
+                  color:
+                    item.status === "baik"
+                      ? "var(--safe)"
+                      : item.status === "perhatian"
+                        ? "var(--warning)"
+                        : item.status === "buruk"
+                          ? "var(--danger)"
+                          : "var(--dim)",
+                }}
+              >
+                {item.status === "baik" ? "✓" : item.status === "perhatian" ? "◆" : item.status === "buruk" ? "▲" : "○"}{" "}
+                {t.surfaceItem[item.key] ?? item.label}
+              </li>
+            ))}
+          </ul>
+          <p className="pt-2.5 text-[11px] leading-relaxed text-[var(--dim)]">
+            {t.surfaceScoreDesc}
+          </p>
+        </div>
+      )}
       <dl className="mt-5 rounded-2xl bg-[var(--inset)] px-4.5 py-2">
         {meta.map(([k, v]) => (
           <div key={k} className="flex items-baseline justify-between gap-4 border-b border-[var(--border)] py-2.5 last:border-b-0">
@@ -1822,6 +1894,24 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                   )}
                 </>
               )}
+              {result.tls.cipher && (
+                <span className="block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.tls.cipher}</span>
+              )}
+              {result.tls.san && result.tls.san.length > 0 && (
+                <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">
+                  SAN: {result.tls.san.join(", ")}
+                </span>
+              )}
+              {result.tls.daysLeft !== null && result.tls.daysLeft < 0 && (
+                <span className="block font-semibold verdict-bahaya">
+                  {t.certExpiredAgo(-result.tls.daysLeft)}
+                </span>
+              )}
+              {result.tls.daysLeft !== null && result.tls.daysLeft >= 0 && result.tls.daysLeft < 30 && (
+                <span className="block font-semibold verdict-kemungkinan">
+                  {t.certExpiringSoon(result.tls.daysLeft)}
+                </span>
+              )}
               {!result.tls.authorized && (
                 <span className="block font-semibold verdict-bahaya">{t.chainUnverified}</span>
               )}
@@ -1849,6 +1939,135 @@ function SurfaceSection({ result }: { result: ScanResult }) {
             </span>
           </DetailItem>
         )}
+
+        {result.cdnWaf.length > 0 && (
+          <DetailItem label="CDN/WAF">
+            <span className="flex flex-col gap-1.5">
+              {result.cdnWaf.map((c) => (
+                <span key={c.name}>
+                  <span className="font-semibold">{c.name}</span>
+                  <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{c.evidence}</span>
+                </span>
+              ))}
+              <span className="text-[var(--dim)]">{t.cdnOriginNote}</span>
+            </span>
+          </DetailItem>
+        )}
+
+        <DetailItem label={t.dnsEmailLabel}>
+          {result.dns === null ? t.dnsUnreadable : (
+            <span className="flex flex-col gap-1.5">
+              <span className="evidence-text font-mono text-xs">
+                {result.dns.host}
+                {result.dns.a.length > 0 && <> · A {result.dns.a.join(", ")}</>}
+                {result.dns.aaaa.length > 0 && <> · AAAA {result.dns.aaaa.join(", ")}</>}
+                {result.dns.cname.length > 0 && <> · CNAME {result.dns.cname.join(", ")}</>}
+              </span>
+              <span>
+                MX{" "}
+                {result.dns.mx.length > 0
+                  ? result.dns.mx.map((m) => `${m.priority} ${m.exchange}`).join(", ")
+                  : <span className="text-[var(--dim)]">{t.mxNone(result.dns.domain)}</span>}
+              </span>
+              <span>
+                SPF{" "}
+                {result.dns.spf ? (
+                  <>
+                    <span className="font-semibold">{result.dns.spfAll ?? "?"}all</span>
+                    <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.dns.spf}</span>
+                  </>
+                ) : (
+                  <span className="font-medium verdict-kemungkinan">{t.spfNone}</span>
+                )}
+              </span>
+              <span>
+                DMARC{" "}
+                {result.dns.dmarc ? (
+                  <>
+                    {t.dmarcPolicyWord} <span className="font-semibold">p={result.dns.dmarcPolicy ?? "?"}</span>
+                    {result.dns.dmarcPct !== null && <> · pct={result.dns.dmarcPct}</>}
+                    {result.dns.dmarcPolicy === "none" && (
+                      <span className="font-medium verdict-kemungkinan">{t.dmarcNoneMode}</span>
+                    )}
+                    <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.dns.dmarc}</span>
+                  </>
+                ) : (
+                  <span className="font-medium verdict-kemungkinan">{t.dmarcNone(result.dns.domain)}</span>
+                )}
+              </span>
+              <span>
+                CAA{" "}
+                {result.dns.caa.length > 0 ? (
+                  <span className="evidence-text font-mono text-xs">{result.dns.caa.join("; ")}</span>
+                ) : (
+                  <span className="text-[var(--dim)]">{t.caaNone}</span>
+                )}
+              </span>
+              <span>
+                DNSSEC{" "}
+                {result.dns.dnssec === null ? (
+                  <span className="text-[var(--dim)]">{t.dnssecUnreadable}</span>
+                ) : result.dns.dnssec ? (
+                  <span className="font-semibold verdict-aman">{t.dnssecActive}</span>
+                ) : (
+                  <span className="font-medium verdict-kemungkinan">{t.dnssecInactive}</span>
+                )}
+                {result.dns.dnssecNote && (
+                  <span className="block pt-0.5 text-xs text-[var(--dim)]">{result.dns.dnssecNote}</span>
+                )}
+              </span>
+              <span className="text-xs text-[var(--dim)]">
+                {t.txtRecords(result.dns.txtCount, result.dns.domain)}
+              </span>
+            </span>
+          )}
+        </DetailItem>
+
+        <DetailItem label={t.cookieLabel}>
+          {result.cookies.length === 0 ? t.cookieNone : (
+            <span className="flex flex-col gap-1.5">
+              {result.cookies.map((c) => (
+                <span key={c.name}>
+                  <span className="font-mono font-semibold">{c.name}</span>
+                  <span className="text-[var(--dim)]">
+                    {" "}· Secure {c.secure ? "✓" : "—"} · HttpOnly {c.httpOnly ? "✓" : "—"} · SameSite {c.sameSite ?? "—"}
+                  </span>
+                  {isHttps && !c.secure && (
+                    <span className="font-medium verdict-kemungkinan">{t.cookieNoSecure}</span>
+                  )}
+                </span>
+              ))}
+              <span className="text-xs text-[var(--dim)]">{t.cookieNote}</span>
+            </span>
+          )}
+        </DetailItem>
+
+        <DetailItem label={t.corsLabel}>
+          {result.cors === null ? t.corsNotChecked : result.cors.problem ? (
+            <span className="font-semibold verdict-bahaya">{result.cors.note}</span>
+          ) : (
+            <span className={result.cors.checked ? "" : "text-[var(--dim)]"}>{result.cors.note}</span>
+          )}
+        </DetailItem>
+
+        <DetailItem label={t.mixedLabel}>
+          {result.mixedContent === null
+            ? result.partialReport
+              ? t.mixedPartial
+              : t.notRecordedReport
+            : result.mixedContent.count === 0 ? (
+                <span className="font-semibold verdict-aman">{t.mixedNone}</span>
+              ) : (
+                <span className="flex flex-col gap-1">
+                  <span className="font-semibold verdict-bahaya">
+                    {t.mixedCount(result.mixedContent.count)}
+                  </span>
+                  {result.mixedContent.examples.map((ex) => (
+                    <span key={ex} className="evidence-text font-mono text-xs text-[var(--dim)]">{ex}</span>
+                  ))}
+                </span>
+              )}
+        </DetailItem>
 
         <DetailItem label={t.securityTxtLabel}>
           {result.securityTxt === null ? t.notRecordedReport : result.securityTxt.present ? (
@@ -1895,6 +2114,14 @@ function SurfaceSection({ result }: { result: ScanResult }) {
         <DetailItem label={t.thirdPartyLabel}>
           {result.thirdPartyScripts.length === 0 ? t.noneDetected : (
             <span className="flex flex-col gap-1.5">
+              <span className="text-[var(--dim)]">
+                {t.thirdPartyTotal(
+                  result.thirdPartyScripts.reduce((n, s) => n + s.count, 0),
+                  result.thirdPartyScripts.length,
+                  result.thirdPartyScripts.reduce((n, s) => n + s.sriCount, 0),
+                  result.thirdPartyScripts.reduce((n, s) => n + s.count, 0),
+                )}
+              </span>
               {result.thirdPartyScripts.map((s) => (
                 <span key={s.host}>
                   <span className="font-mono font-semibold">{s.host}</span> · {t.scriptsCount(s.count)} · SRI {s.sriCount}/{s.count}
