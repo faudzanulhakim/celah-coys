@@ -142,6 +142,44 @@ export interface OwnerVerifiedInfo {
   expiresAt: string;
 }
 
+// Analisis bundle JS: CELAH tidak menjalankan headless browser,
+// jadi halaman TIDAK dirender. Yang dilakukan adalah membaca
+// bundle JS yang dirujuk halaman (banner/pola khas framework di kode
+// minified + source map publik bila dirujuk) dengan user agent jujur
+// yang sama. Metode ini dilabeli apa adanya di laporan.
+export interface BundleAnalysisInfo {
+  method: "analisis-bundle";
+  bundlesChecked: number;
+  inlineChecked: number;
+  sourceMapsChecked: number;
+}
+
+// Permukaan subdomain dari Certificate Transparency log publik
+// (crt.sh): hanya nama yang pernah muncul di sertifikat terbit, tanpa
+// tebakan/enumerasi. Pemeriksaan ringan maks 20 teratas; CVE subdomain
+// hanya dari scan penuh per subdomain, tidak diklaim di sini.
+export interface SubdomainEntry {
+  name: string;
+  checked: boolean;
+  status: number | null;
+  title: string | null;
+  server: string | null;
+  cdnWaf: string[];
+  stack: string[];
+  note: string | null;
+}
+
+export interface SubdomainSurface {
+  domain: string;
+  source: "crt.sh";
+  fetchedAt: string;
+  fromCache: boolean;
+  totalFound: number;
+  checkedCount: number;
+  entries: SubdomainEntry[];
+  error: string | null;
+}
+
 export interface ScanResult {
   target: string;
   ownerVerified: OwnerVerifiedInfo | null;
@@ -169,6 +207,8 @@ export interface ScanResult {
   mixedContent: MixedContentInfo | null;
   cdnWaf: CdnWafInfo[];
   surfaceScore: SurfaceScore | null;
+  bundleAnalysis: BundleAnalysisInfo | null;
+  subdomains: SubdomainSurface | null;
   verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
   findings: Finding[];
   components: Component[];
@@ -204,6 +244,7 @@ export interface PartialScan {
   cors: CorsInfo | null;
   mixedContent: MixedContentInfo | null;
   cdnWaf: CdnWafInfo[];
+  bundleAnalysis: BundleAnalysisInfo | null;
   components: Component[];
   assetChecks: AssetCheck[];
   wpEvidence: { version: string; source: string }[];
@@ -211,7 +252,7 @@ export interface PartialScan {
 }
 
 export interface AssetCheck {
-  type: "js-banner" | "css-banner" | "wp-readme" | "wp-theme-css" | "wp-json" | "wp-core-readme" | "wp-feed";
+  type: "js-banner" | "css-banner" | "wp-readme" | "wp-theme-css" | "wp-json" | "wp-core-readme" | "wp-feed" | "js-bundle";
   url: string;
   componentName: string;
 }
@@ -643,6 +684,327 @@ export function versionFromQuery(url: URL): string | null {
   return null;
 }
 
+// Domain registrable heuristik (label kedua go/co/ac/or/sch/mil/net/
+// com/org/gov/edu + ccTLD 2 huruf = 3 label). Dipakai permukaan DNS/
+// email dan query CT log subdomain.
+export function registrableDomain(hostname: string): string {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  const labels = host.split(".");
+  const secondLevel = new Set(["go", "co", "ac", "or", "sch", "mil", "net", "com", "org", "gov", "edu"]);
+  return labels.length >= 3 &&
+    secondLevel.has(labels[labels.length - 2] ?? "") &&
+    (labels[labels.length - 1] ?? "").length === 2
+    ? labels.slice(-3).join(".")
+    : labels.slice(-2).join(".");
+}
+
+// ---------- Analisis bundle JS (pengganti jujur render SPA) ----------
+// CELAH tidak punya headless browser: halaman tidak
+// dirender dan CELAH tidak mengklaim render. Bundle JS yang dirujuk
+// halaman dibaca apa adanya (user agent jujur, safeFetch anti-SSRF,
+// batas jumlah/ukuran) dan dicari pola khas framework/library yang
+// hanya ditulis kode itu sendiri: banner lisensi, pasangan
+// rendererPackageName+version React, pasangan ng-version Angular,
+// global __VUE__, string error khas, dst. Substring nama vendor polos
+// tidak dipakai. Versi hanya dari pola yang mengikat versi ke
+// library-nya; library terdeteksi tanpa versi = belum terverifikasi.
+// Source map publik yang dirujuk bundle dibaca daftar paket
+// node_modules-nya: itu bukti library ada di bundle, bukan bukti
+// versi, jadi labelnya tetap belum terverifikasi.
+interface BundleRule {
+  name: string;
+  kind: Component["kind"];
+  npm: string | null;
+  marker: RegExp;
+  version?: RegExp;
+  // Cari version generik dalam jendela karakter setelah marker.
+  versionNear?: number;
+  versionConfidence?: VersionConfidence;
+  transform?: (v: string) => string;
+  evidence: string;
+}
+
+const BUNDLE_RULES: BundleRule[] = [
+  {
+    name: "React", kind: "framework", npm: "react",
+    marker: /rendererPackageName\s*:\s*["']react-dom["']|react(?:-dom)?\.production(?:\.min)?\.js|Symbol\.for\(["']react\.(?:transitional\.)?element["']\)/,
+    version: /version\s*:\s*["'](\d+\.\d+\.\d+)["']\s*,\s*rendererPackageName\s*:\s*["']react-dom["']|rendererPackageName\s*:\s*["']react-dom["'][^}]{0,120}?reconcilerVersion\s*:\s*["'](\d+\.\d+\.\d+)["']/,
+    evidence: "pola rendererPackageName \"react-dom\" khas ReactDOM di bundle",
+  },
+  {
+    name: "Angular", kind: "framework", npm: "@angular/core",
+    marker: /ɵɵdefineComponent|ɵɵdefineInjectable|ɵɵdefineDirective/,
+    version: /ng-version[`"']\s*,\s*[`"'](\d+\.\d+\.\d+)(?:\+[^`"']*)?[`"']/,
+    evidence: "instruksi Ivy ɵɵdefineComponent khas Angular di bundle",
+  },
+  {
+    name: "Vue", kind: "framework", npm: "vue",
+    marker: /__VUE__\s*=\s*(?:!0|true)|createSSRApp/,
+    version: /\bvue v(\d+\.\d+\.\d+)\b/,
+    evidence: "global __VUE__/createSSRApp khas runtime Vue di bundle",
+  },
+  {
+    name: "Nuxt", kind: "framework", npm: "nuxt",
+    marker: /__nuxt_app_ctx__|__NUXT__\s*=/,
+    evidence: "global __nuxt_app_ctx__ khas Nuxt di bundle",
+  },
+  {
+    name: "Next.js", kind: "framework", npm: "next",
+    marker: /__NEXT_DATA__|self\.__next_f/,
+    evidence: "global __NEXT_DATA__/__next_f khas Next.js di bundle",
+  },
+  {
+    name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit",
+    marker: /__sveltekit/,
+    evidence: "global __sveltekit khas SvelteKit di bundle",
+  },
+  {
+    name: "Svelte", kind: "framework", npm: "svelte",
+    marker: /svelte\.dev\/e\/|data-svelte-h/,
+    evidence: "URL error svelte.dev/e/ khas runtime Svelte di bundle",
+  },
+  {
+    name: "Alpine.js", kind: "framework", npm: "alpinejs",
+    marker: /Alpine Expression Error/,
+    version: /version\s*:\s*["'](\d+\.\d+\.\d+)["']\s*,\s*flushAndStopDeferringMutations/,
+    evidence: "string \"Alpine Expression Error\" khas Alpine.js di bundle",
+  },
+  {
+    name: "HTMX", kind: "framework", npm: "htmx.org",
+    marker: /allowNestedOobSwaps/,
+    versionNear: 240,
+    evidence: "konfigurasi allowNestedOobSwaps khas HTMX di bundle",
+  },
+  {
+    name: "Solid", kind: "framework", npm: "solid-js",
+    marker: /_\$HY\s*=/,
+    evidence: "global _$HY khas hidrasi Solid di bundle",
+  },
+  {
+    name: "Lit", kind: "framework", npm: "lit",
+    marker: /_\$litType\$|lit-html/,
+    evidence: "penanda _$litType$/lit-html khas Lit di bundle",
+  },
+  {
+    name: "jQuery", kind: "library", npm: "jquery",
+    marker: /jQuery (?:JavaScript Library )?v\d+\.\d+\.\d+/,
+    version: /jQuery (?:JavaScript Library )?v(\d+\.\d+\.\d+)/,
+    evidence: "banner lisensi jQuery di bundle",
+  },
+  {
+    name: "Lodash", kind: "library", npm: "lodash",
+    marker: /Unsupported core-js use\. Try https:\/\/npms\.io|Lodash <https:\/\/lodash\.com\/>/,
+    evidence: "string internal khas Lodash di bundle",
+  },
+  {
+    name: "Axios", kind: "library", npm: "axios",
+    marker: /isAxiosError|ERR_BAD_REQUEST/,
+    evidence: "penanda isAxiosError/ERR_BAD_REQUEST khas Axios di bundle",
+  },
+  {
+    name: "Moment", kind: "library", npm: "moment",
+    marker: /_isAMomentObject|isMoment/,
+    evidence: "penanda _isAMomentObject khas Moment di bundle",
+  },
+  {
+    name: "Three.js", kind: "library", npm: "three",
+    marker: /WebGLRenderer/,
+    version: /REVISION\s*[:=]\s*["'](\d+(?:\.\d+\.\d+)?)["']/,
+    transform: (v) => (/^\d+$/.test(v) ? `0.${v}.0` : v),
+    evidence: "WebGLRenderer + REVISION khas Three.js di bundle",
+  },
+  {
+    name: "Bootstrap", kind: "library", npm: "bootstrap",
+    marker: /Bootstrap v\d+\.\d+\.\d+|data-bs-toggle/,
+    version: /Bootstrap v(\d+\.\d+\.\d+)/,
+    evidence: "banner/atribut data-bs-* khas Bootstrap di bundle",
+  },
+  {
+    name: "DOMPurify", kind: "library", npm: "dompurify",
+    marker: /DOMPurify/,
+    version: /DOMPurify (\d+\.\d+\.\d+)/,
+    evidence: "banner DOMPurify di bundle",
+  },
+  {
+    name: "Handlebars", kind: "library", npm: "handlebars",
+    marker: /Handlebars\.template|handlebars v\d/i,
+    version: /handlebars v(\d+\.\d+\.\d+)/i,
+    evidence: "Handlebars.template/banner khas Handlebars di bundle",
+  },
+  {
+    name: "Socket.IO", kind: "library", npm: "socket.io-client",
+    marker: /socket\.io-client|Socket\.IO \d/,
+    version: /Socket\.IO (\d+\.\d+\.\d+)/,
+    evidence: "banner Socket.IO di bundle",
+  },
+  {
+    name: "GSAP", kind: "library", npm: "gsap",
+    marker: /GSAP \d|gsap\.ticker/,
+    version: /GSAP (\d+\.\d+\.\d+)/,
+    evidence: "banner/gsap.ticker khas GSAP di bundle",
+  },
+  {
+    name: "Swiper", kind: "library", npm: "swiper",
+    marker: /swiper-slide|Swiper \d/,
+    version: /Swiper (\d+\.\d+\.\d+)/,
+    evidence: "class swiper-slide/banner khas Swiper di bundle",
+  },
+  {
+    name: "Chart.js", kind: "library", npm: "chart.js",
+    marker: /Chart\.js v\d|chartjs/,
+    version: /Chart\.js v(\d+\.\d+\.\d+)/,
+    evidence: "banner Chart.js di bundle",
+  },
+  {
+    name: "Leaflet", kind: "library", npm: "leaflet",
+    marker: /Leaflet \d|leaflet-pane/,
+    version: /Leaflet (\d+\.\d+\.\d+)/,
+    evidence: "banner/class leaflet-pane khas Leaflet di bundle",
+  },
+  {
+    name: "core-js", kind: "library", npm: "core-js",
+    marker: /__core-js_shared__/,
+    version: /push\(\{version\s*:\s*["'](\d+\.\d+\.\d+)["']\s*,\s*mode\s*:\s*["']global["']/,
+    evidence: "registri __core-js_shared__ khas core-js di bundle",
+  },
+  {
+    name: "Redux", kind: "library", npm: "redux",
+    marker: /@@redux\//,
+    evidence: "action type @@redux/ khas Redux di bundle",
+  },
+  {
+    name: "Zone.js", kind: "library", npm: "zone.js",
+    marker: /__zone_symbol__/,
+    evidence: "penanda __zone_symbol__ khas Zone.js di bundle",
+  },
+  {
+    name: "Webpack", kind: "build", npm: null,
+    marker: /webpackChunk|__webpack_require__|webpackJsonp/,
+    evidence: "global webpackChunk/__webpack_require__ khas bundle Webpack",
+  },
+  {
+    name: "Parcel", kind: "build", npm: null,
+    marker: /parcelRequire/,
+    evidence: "global parcelRequire khas bundle Parcel",
+  },
+  {
+    name: "Vite", kind: "build", npm: null,
+    marker: /__vite__mapDeps|__vite__preload/,
+    evidence: "penanda __vite__mapDeps/__vite__preload khas bundle Vite",
+  },
+];
+
+const NO_BUNDLE_VERSION_NOTE =
+  "Terdeteksi dari analisis bundle JS; versi tidak terbaca dari bundle, CVE tidak diklaim.";
+
+// Analisis satu badan bundle/script inline. Menggabung komponen lewat
+// upsert yang sama; bukti menyebut sumbernya persis.
+function analyzeBundleBody(partial: { components: Component[] }, body: string, sourceLabel: string): void {
+  for (const rule of BUNDLE_RULES) {
+    const markerMatch = body.match(rule.marker);
+    if (!markerMatch) continue;
+    let version: string | null = null;
+    if (rule.version) {
+      const vm = body.match(rule.version);
+      const raw = vm?.[1] ?? vm?.[2] ?? null;
+      if (raw) version = rule.transform ? rule.transform(raw) : raw;
+    } else if (rule.versionNear && markerMatch.index !== undefined) {
+      const window = body.slice(markerMatch.index, markerMatch.index + rule.versionNear);
+      version = window.match(/version\s*[:=]\s*["'](\d+\.\d+\.\d+)["']/)?.[1] ?? null;
+    }
+    if (!version && rule.name === "Moment") {
+      // Moment menulis f.version="x.y.z"; hanya diklaim bila bundle
+      // hanya punya satu nilai .version= yang berbeda, agar tidak
+      // tertukar library lain di bundle yang sama.
+      const values = new Set(
+        [...body.matchAll(/\.version\s*=\s*["'](\d+\.\d+\.\d+)["']/g)].map((m) => m[1]!),
+      );
+      if (values.size === 1) version = [...values][0] ?? null;
+    }
+    upsertComponent(partial.components, {
+      name: rule.name,
+      kind: rule.kind,
+      version,
+      versionConfidence: version ? (rule.versionConfidence ?? (rule.name === "Moment" ? "sedang" : "kuat")) : "tidak diketahui",
+      evidence: version
+        ? `Analisis bundle ${sourceLabel}: ${rule.evidence}, versi ${version} terbaca di bundle`
+        : `Analisis bundle ${sourceLabel}: ${rule.evidence}`,
+      npmPackage: rule.npm,
+      note: version ? null : NO_BUNDLE_VERSION_NOTE,
+      checkedCve: false,
+    });
+  }
+}
+
+// Helper murni untuk pengujian: komponen dari satu badan bundle.
+export function detectBundleComponents(body: string, sourceLabel = "bundle"): Component[] {
+  const partial: { components: Component[] } = { components: [] };
+  analyzeBundleBody(partial, body, sourceLabel);
+  return partial.components;
+}
+
+// Paket node_modules dari source map publik -> komponen. Hanya paket
+// yang pemetaannya jelas; sisanya diabaikan, bukan ditebak.
+const SOURCE_MAP_PACKAGES: { test: (pkg: string) => boolean; name: string; kind: Component["kind"]; npm: string }[] = [
+  { test: (p) => p === "react" || p === "react-dom", name: "React", kind: "framework", npm: "react" },
+  { test: (p) => p.startsWith("@angular/"), name: "Angular", kind: "framework", npm: "@angular/core" },
+  { test: (p) => p === "vue" || p.startsWith("@vue/"), name: "Vue", kind: "framework", npm: "vue" },
+  { test: (p) => p === "vue-router", name: "Vue Router", kind: "library", npm: "vue-router" },
+  { test: (p) => p === "vuex", name: "Vuex", kind: "library", npm: "vuex" },
+  { test: (p) => p === "pinia", name: "Pinia", kind: "library", npm: "pinia" },
+  { test: (p) => p === "nuxt", name: "Nuxt", kind: "framework", npm: "nuxt" },
+  { test: (p) => p === "next", name: "Next.js", kind: "framework", npm: "next" },
+  { test: (p) => p === "@sveltejs/kit", name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit" },
+  { test: (p) => p === "svelte", name: "Svelte", kind: "framework", npm: "svelte" },
+  { test: (p) => p === "preact", name: "Preact", kind: "framework", npm: "preact" },
+  { test: (p) => p === "lit" || p === "lit-html" || p.startsWith("@lit/"), name: "Lit", kind: "framework", npm: "lit" },
+  { test: (p) => p === "solid-js", name: "Solid", kind: "framework", npm: "solid-js" },
+  { test: (p) => p === "alpinejs", name: "Alpine.js", kind: "framework", npm: "alpinejs" },
+  { test: (p) => p === "htmx.org", name: "HTMX", kind: "framework", npm: "htmx.org" },
+  { test: (p) => p === "ember-source", name: "Ember", kind: "framework", npm: "ember-source" },
+  { test: (p) => p.startsWith("@remix-run/"), name: "Remix", kind: "framework", npm: "@remix-run/react" },
+  { test: (p) => p === "@builder.io/qwik", name: "Qwik", kind: "framework", npm: "@builder.io/qwik" },
+  { test: (p) => p === "jquery", name: "jQuery", kind: "library", npm: "jquery" },
+  { test: (p) => p === "lodash", name: "Lodash", kind: "library", npm: "lodash" },
+  { test: (p) => p === "axios", name: "Axios", kind: "library", npm: "axios" },
+  { test: (p) => p === "moment", name: "Moment", kind: "library", npm: "moment" },
+  { test: (p) => p === "three", name: "Three.js", kind: "library", npm: "three" },
+  { test: (p) => p === "bootstrap", name: "Bootstrap", kind: "library", npm: "bootstrap" },
+  { test: (p) => p === "dompurify", name: "DOMPurify", kind: "library", npm: "dompurify" },
+  { test: (p) => p === "handlebars", name: "Handlebars", kind: "library", npm: "handlebars" },
+  { test: (p) => p === "socket.io-client", name: "Socket.IO", kind: "library", npm: "socket.io-client" },
+  { test: (p) => p === "gsap", name: "GSAP", kind: "library", npm: "gsap" },
+  { test: (p) => p === "swiper", name: "Swiper", kind: "library", npm: "swiper" },
+  { test: (p) => p === "chart.js", name: "Chart.js", kind: "library", npm: "chart.js" },
+  { test: (p) => p === "leaflet", name: "Leaflet", kind: "library", npm: "leaflet" },
+  { test: (p) => p === "core-js", name: "core-js", kind: "library", npm: "core-js" },
+  { test: (p) => p === "redux", name: "Redux", kind: "library", npm: "redux" },
+  { test: (p) => p === "zone.js", name: "Zone.js", kind: "library", npm: "zone.js" },
+  { test: (p) => p === "tailwindcss", name: "Tailwind CSS", kind: "library", npm: "tailwindcss" },
+];
+
+function analyzeSourceMapBody(partial: { components: Component[] }, body: string, mapLabel: string): void {
+  const packages = new Set<string>();
+  for (const m of body.matchAll(/node_modules\/((?:@[a-z0-9][a-z0-9-]*\/)?[a-z0-9][a-z0-9-._]*)\//g)) {
+    if (m[1]) packages.add(m[1]);
+    if (packages.size >= 400) break;
+  }
+  for (const pkg of packages) {
+    const mapped = SOURCE_MAP_PACKAGES.find((s) => s.test(pkg));
+    if (!mapped) continue;
+    upsertComponent(partial.components, {
+      name: mapped.name,
+      kind: mapped.kind,
+      version: null,
+      versionConfidence: "tidak diketahui",
+      evidence: `Source map publik ${mapLabel} menyebut paket ${pkg} di node_modules (ada di bundle; versi tidak terbaca dari source map)`,
+      npmPackage: mapped.npm,
+      note: "Ada di bundle menurut source map publik; versi tidak terbaca, CVE tidak diklaim.",
+      checkedCve: false,
+    });
+  }
+}
+
 // ---------- Permukaan header: CDN/WAF, cookie, fingerprint header ----------
 // Dipakai laporan normal maupun parsial (target menolak halaman utama):
 // yang dibaca hanya header respons yang memang dikirim target.
@@ -1032,6 +1394,7 @@ export async function stageFetchHomepage(
       cors: null,
       mixedContent: null,
       cdnWaf: headerFp.cdnWaf,
+      bundleAnalysis: null,
       components: headerFp.components,
       assetChecks: [],
       wpEvidence: [],
@@ -1132,7 +1495,7 @@ export async function stageFetchHomepage(
   }
 
   // Aset yang dirujuk halaman
-  const assetUrls: { url: URL; tag: string; integrity: boolean; rel: string }[] = [];
+  const assetUrls: { url: URL; tag: string; integrity: boolean; rel: string; module: boolean }[] = [];
   const tagRx = /<(script|link)\b[^>]*>/gi;
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = tagRx.exec(html)) !== null && assetUrls.length < (deep ? 900 : 300)) {
@@ -1145,6 +1508,7 @@ export async function stageFetchHomepage(
         tag: tagMatch[1]!.toLowerCase(),
         integrity: /\bintegrity=/i.test(tag),
         rel: (tag.match(/\brel=["']([^"']+)["']/i)?.[1] ?? "").toLowerCase(),
+        module: /\btype=["']module["']/i.test(tag),
       });
     } catch {
       // abaikan URL aset rusak
@@ -1317,6 +1681,48 @@ export async function stageFetchHomepage(
     assetChecks.push({ type: "css-banner", url, componentName: "" });
   }
 
+  // Analisis bundle JS (bukan render): bundle se-host yang dirujuk
+  // halaman (script + modulepreload) diantrekan tahap 2, diprioritaskan
+  // module script dan nama khas bundle SPA. Batas 6 publik / 12 pemilik.
+  const bundleCandidates = new Map<string, number>();
+  for (const asset of assetUrls) {
+    const isScript = asset.tag === "script" || asset.rel.includes("modulepreload");
+    if (!isScript) continue;
+    if (asset.url.hostname !== finalUrl.hostname) continue;
+    if (!/\.(?:js|mjs)$/i.test(asset.url.pathname)) continue;
+    const filename = (asset.url.pathname.split("/").pop() ?? "").toLowerCase();
+    let score = 0;
+    if (asset.module || asset.rel.includes("modulepreload")) score += 3;
+    if (/(^|[-_.])(main|app|index|framework|vendor|chunk|runtime|bundle|entry|client)([-_.]|$)/.test(filename)) score += 2;
+    if (/\/(assets|_next|_nuxt|_app)\//.test(asset.url.pathname)) score += 1;
+    if (assetChecks.some((a) => a.type === "js-banner" && a.url === asset.url.toString())) score -= 1;
+    const key = asset.url.toString();
+    bundleCandidates.set(key, Math.max(bundleCandidates.get(key) ?? -1, score));
+  }
+  for (const [url] of [...bundleCandidates.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, deep ? 12 : 6)) {
+    assetChecks.push({ type: "js-bundle", url, componentName: "" });
+  }
+
+  // Script inline besar di HTML yang sama dianalisis langsung dari
+  // halaman yang sudah diambil (tanpa request tambahan).
+  const bundleAnalysis: BundleAnalysisInfo = {
+    method: "analisis-bundle",
+    bundlesChecked: 0,
+    inlineChecked: 0,
+    sourceMapsChecked: 0,
+  };
+  const inlineScripts = [...html.matchAll(/<script\b(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)]
+    .map((m) => m[1] ?? "")
+    .filter((body) => body.length > 2000)
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+  for (const body of inlineScripts) {
+    analyzeBundleBody({ components }, body.slice(0, 524_288), "script inline halaman utama");
+    bundleAnalysis.inlineChecked += 1;
+  }
+
   if (wordpressSeen && !components.some((c) => c.name === "WordPress")) {
     upsertComponent(components, {
       name: "WordPress",
@@ -1402,8 +1808,8 @@ export async function stageFetchHomepage(
   // Prioritas bukti tahap 2: banner JS/CSS (menentukan CVE) dulu, lalu
   // readme/header WordPress; total dibatasi agar scan tetap cepat.
   const checkRank = (a: AssetCheck) =>
-    a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" || a.type === "wp-feed" ? 3 : 2;
-  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, deep ? 64 : 24);
+    a.type === "js-banner" ? 0 : a.type === "js-bundle" ? 1 : a.type === "css-banner" ? 2 : a.type === "wp-json" || a.type === "wp-feed" ? 4 : 3;
+  const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, deep ? 76 : 30);
   // Mixed content: subresource http:// di halaman https (script, style,
   // gambar, iframe, media). Tautan <a> bukan mixed content, tidak dihitung.
   let mixedContent: MixedContentInfo | null = null;
@@ -1453,6 +1859,7 @@ export async function stageFetchHomepage(
     cors: null,
     mixedContent,
     cdnWaf: headerFp.cdnWaf,
+    bundleAnalysis,
     components,
     assetChecks: trimmedChecks,
     wpEvidence,
@@ -1466,11 +1873,34 @@ async function runAssetChecks(partial: PartialScan, checks: AssetCheck[], resolv
   await Promise.all(
     checks.map(async (check) => {
       const comp = partial.components.find((c) => c.name === check.componentName);
-      if (!comp && check.type !== "css-banner") return;
+      if (!comp && check.type !== "css-banner" && check.type !== "js-bundle") return;
       try {
         const url = new URL(check.url);
-        const res = await safeFetch(url, resolve, { maxBytes: 262_144, timeoutMs: 8_000, maxRedirects: 3 });
+        const res = await safeFetch(url, resolve, {
+          maxBytes: check.type === "js-bundle" ? 1_600_000 : 262_144,
+          timeoutMs: check.type === "js-bundle" ? 10_000 : 8_000,
+          maxRedirects: 3,
+        });
         if (res.status >= 400) return;
+        if (check.type === "js-bundle") {
+          // Analisis bundle, bukan render: pola khas framework/library
+          // di badan bundle, lalu source map publik yang dirujuknya
+          // (se-host dengan bundle, maks 3 per scan).
+          partial.bundleAnalysis ??= { method: "analisis-bundle", bundlesChecked: 0, inlineChecked: 0, sourceMapsChecked: 0 };
+          partial.bundleAnalysis.bundlesChecked += 1;
+          analyzeBundleBody(partial, res.body, url.pathname);
+          const mapRef = [...res.body.matchAll(/sourceMappingURL=([^\s"']+)/g)].pop()?.[1];
+          if (mapRef && !mapRef.startsWith("data:") && partial.bundleAnalysis.sourceMapsChecked < 3) {
+            try {
+              const mapUrl = new URL(mapRef, url);
+              if (mapUrl.hostname === url.hostname && (mapUrl.protocol === "http:" || mapUrl.protocol === "https:")) {
+                partial.bundleAnalysis.sourceMapsChecked += 1;
+                const mapRes = await safeFetch(mapUrl, resolve, { maxBytes: 1_600_000, timeoutMs: 10_000, maxRedirects: 3 });
+                if (mapRes.status < 400) analyzeSourceMapBody(partial, mapRes.body, mapUrl.pathname);
+              }
+            } catch { /* source map gagal diambil: hasil bundle tetap dipakai */ }
+          }
+        } else
         if (check.type === "js-banner" && comp) {
           const lib = LIB_DEFS.find((l) => l.name === check.componentName && l.bannerRx);
           const m = lib?.bannerRx ? res.body.slice(0, 131_072).match(lib.bannerRx) : null;
@@ -1864,14 +2294,22 @@ async function checkCors(partial: PartialScan, resolve: DnsResolver): Promise<vo
 export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolver): Promise<PartialScan> {
   const started = Date.now();
   partial.wpEvidence = partial.wpEvidence ?? [];
+  // Analisis bundle jalan sesudah bukti banner/readme: berkasnya besar
+  // dan tidak boleh berebut egress sampai banner versi (penentu vonis
+  // Terkonfirmasi) gagal diambil.
+  const bundleChecks = partial.assetChecks.filter((a) => a.type === "js-bundle");
+  const otherChecks = partial.assetChecks.filter((a) => a.type !== "js-bundle");
   await Promise.all([
     (async () => {
-      await runAssetChecks(partial, partial.assetChecks, resolve);
+      await runAssetChecks(partial, otherChecks, resolve);
       partial.assetChecks = [];
       await stageDeeper(partial, resolve);
     })(),
     checkCors(partial, resolve),
   ]);
+  if (bundleChecks.length > 0) {
+    await runAssetChecks(partial, bundleChecks, resolve);
+  }
   // Dua sumber bukti publik berbeda yang menyebut versi WordPress sama
   // menguatkan keyakinan versi core menjadi kuat.
   const wp = partial.components.find((c) => c.name === "WordPress" && c.kind === "cms");
@@ -1944,12 +2382,7 @@ export function detectCdnWaf(headers: Headers, cname: string[] = []): CdnWafInfo
 
 export async function fetchDnsSurface(hostname: string): Promise<DnsInfo | null> {
   const host = hostname.toLowerCase();
-  const labels = host.split(".");
-  const secondLevel = new Set(["go", "co", "ac", "or", "sch", "mil", "net", "com", "org", "gov", "edu"]);
-  const domain =
-    labels.length >= 3 && secondLevel.has(labels[labels.length - 2] ?? "") && (labels[labels.length - 1] ?? "").length === 2
-      ? labels.slice(-3).join(".")
-      : labels.slice(-2).join(".");
+  const domain = registrableDomain(host);
   const [aRes, aaaaRes, cnameRes, mxRes, txtRes, dmarcRes, caaHostRes, caaDomainRes, dsRes] =
     await Promise.all([
       dohQuery(host, "A"),
@@ -2756,6 +3189,11 @@ export async function stageMatchCves(
       `Scan dalam mode pemilik terverifikasi (${partial.ownerVerified.domain}, bukti ${partial.ownerVerified.method}): inventaris aset lebih besar dan sampai 20 halaman sitemap diperiksa atas izin pemilik domain. User agent tetap jujur "${UA}", tanpa menyamar, tanpa bypass WAF, tanpa brute force, dan versi plugin/theme hanya dari slug yang sudah terdeteksi di HTML.`,
     );
   }
+  if (partial.bundleAnalysis && (partial.bundleAnalysis.bundlesChecked > 0 || partial.bundleAnalysis.inlineChecked > 0)) {
+    notes.push(
+      `Framework/library SPA dideteksi lewat analisis bundle JS (${partial.bundleAnalysis.bundlesChecked} bundle, ${partial.bundleAnalysis.inlineChecked} script inline, ${partial.bundleAnalysis.sourceMapsChecked} source map publik), bukan render browser: CELAH tidak menjalankan JavaScript target. Versi hanya diklaim bila terbaca dari pola khas di bundle; library di bundle tanpa versi terbaca tetap belum terverifikasi.`,
+    );
+  }
   return {
     target: partial.target,
     ownerVerified: partial.ownerVerified ?? null,
@@ -2783,6 +3221,8 @@ export async function stageMatchCves(
     mixedContent: partial.mixedContent ?? null,
     cdnWaf: partial.cdnWaf ?? [],
     surfaceScore: computeSurfaceScore(partial),
+    bundleAnalysis: partial.bundleAnalysis ?? null,
+    subdomains: null,
     verdict,
     findings: deduped,
     components: partial.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
@@ -2828,6 +3268,7 @@ export async function rematchStoredStack(
     cors: baseline.cors ?? null,
     mixedContent: baseline.mixedContent ?? null,
     cdnWaf: baseline.cdnWaf ?? [],
+    bundleAnalysis: baseline.bundleAnalysis ?? null,
     components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
     assetChecks: [],
     wpEvidence: [],
@@ -2836,7 +3277,9 @@ export async function rematchStoredStack(
       `Pemeriksaan pantauan ${new Date().toISOString().slice(0, 10)}: CVE dicocokkan ulang untuk stack tersimpan dari scan terakhir, tanpa scan ulang ke target. Perubahan stack di situs perlu scan manual.`,
     ],
   };
-  return stageMatchCves(partial, kev);
+  const result = await stageMatchCves(partial, kev);
+  result.subdomains = baseline.subdomains ?? null;
+  return result;
 }
 
 // Webhook alert milik pemilik: wajib HTTPS publik, lolos validasi
@@ -2906,4 +3349,181 @@ export async function sendWebhookAlert(
       error: e instanceof ScanError ? e.message : "Webhook tidak bisa dihubungi (timeout atau koneksi ditolak).",
     };
   }
+}
+
+// ---------- Permukaan subdomain dari CT log (crt.sh) ----------
+// Nama subdomain hanya dari sertifikat yang pernah terbit di
+// Certificate Transparency log publik. Tanpa tebakan nama, tanpa
+// enumerasi DNS, tanpa port scan. crt.sh dikenal lambat dan kadang
+// membalas 502: satu retry hanya untuk kegagalan cepat, timeout
+// 40 detik per percobaan (crt.sh teramati 37-41 detik saat sukses),
+// hasil sukses di-cache pemanggil 24 jam.
+// Kegagalan dilaporkan jujur dan tidak menggagalkan scan utama.
+
+const SUBDOMAIN_PRIORITY = [
+  "www", "api", "app", "admin", "login", "auth", "portal", "dashboard",
+  "mail", "webmail", "dev", "staging", "beta", "test", "blog", "shop",
+  "support", "status", "wiki", "forum", "forums", "git", "vpn", "remote",
+  "cdn", "static", "assets", "docs", "help", "secure", "account", "my",
+];
+
+export function sortSubdomains(names: string[], domain: string): string[] {
+  const rank = (name: string) => {
+    const labels = name.slice(0, -(domain.length + 1)).split(".");
+    const first = labels[labels.length - 1] ?? "";
+    const priority = SUBDOMAIN_PRIORITY.indexOf(first);
+    return { depth: labels.length, priority: priority === -1 ? 999 : priority };
+  };
+  return [...names].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    return ra.depth - rb.depth || ra.priority - rb.priority || a.localeCompare(b);
+  });
+}
+
+// Parse murni entri CT log crt.sh (tanpa jaringan, bisa diuji):
+// dedupe, wildcard dan alamat email dibuang, hanya subdomain sah dari
+// domain target yang dipertahankan (domain itu sendiri bukan subdomain).
+export function parseCtEntries(
+  rows: { name_value?: string; common_name?: string }[],
+  domain: string,
+): string[] {
+  const names = new Set<string>();
+  const hostRx = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+  for (const row of rows) {
+    for (const raw of `${row.name_value ?? ""}\n${row.common_name ?? ""}`.split("\n")) {
+      const name = raw.trim().toLowerCase().replace(/\.$/, "");
+      if (!name || name.startsWith("*.") || name.includes("@")) continue;
+      if (name === domain || !name.endsWith(`.${domain}`)) continue;
+      if (name.length > 253 || !hostRx.test(name)) continue;
+      names.add(name);
+    }
+  }
+  return sortSubdomains([...names], domain);
+}
+
+export async function fetchCtSubdomains(domain: string): Promise<{ names: string[]; totalFound: number }> {
+  const url = `https://crt.sh/?Identity=${encodeURIComponent(`%.${domain}`)}&output=json&exclude=expired`;
+  let lastError = "crt.sh tidak bisa dihubungi saat ini.";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const started = Date.now();
+    try {
+      const res = await fetch(url, {
+        headers: { "user-agent": UA, accept: "application/json" },
+        signal: AbortSignal.timeout(40_000),
+      });
+      if (!res.ok) {
+        lastError = `crt.sh membalas HTTP ${res.status}.`;
+        await res.body?.cancel().catch(() => undefined);
+        // Retry hanya kegagalan cepat (502 sesaat); yang lambat tidak
+        // ditambah beban.
+        if (attempt === 0 && Date.now() - started < 10_000) {
+          await new Promise((r) => setTimeout(r, 2_000));
+          continue;
+        }
+        break;
+      }
+      const { body, truncated } = await readCapped(res, 4_000_000);
+      if (truncated) {
+        throw new ScanError(`Data CT log ${domain} terlalu besar untuk dibaca utuh saat ini.`);
+      }
+      const rows = JSON.parse(body) as { name_value?: string; common_name?: string }[];
+      if (!Array.isArray(rows)) throw new ScanError("Respons crt.sh tidak terbaca sebagai daftar sertifikat.");
+      const sorted = parseCtEntries(rows, domain);
+      return { names: sorted, totalFound: sorted.length };
+    } catch (e) {
+      if (e instanceof ScanError) throw e;
+      lastError =
+        e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")
+          ? "crt.sh tidak merespons dalam 40 detik (layanan CT log sedang lambat)."
+          : "crt.sh tidak bisa dihubungi saat ini.";
+      break;
+    }
+  }
+  throw new ScanError(lastError);
+}
+
+// Pemeriksaan permukaan ringan satu subdomain: satu GET halaman utama
+// lewat safeFetch anti-SSRF yang sama. Stack ringkas hanya dari
+// header/HTML awal; tidak ada klaim CVE di sini.
+async function checkOneSubdomain(name: string, resolve: DnsResolver): Promise<SubdomainEntry> {
+  const entry: SubdomainEntry = {
+    name, checked: true, status: null, title: null, server: null, cdnWaf: [], stack: [], note: null,
+  };
+  try {
+    const page = await safeFetch(new URL(`https://${name}/`), resolve, {
+      maxBytes: 131_072,
+      timeoutMs: 6_000,
+      maxRedirects: 3,
+    });
+    entry.status = page.status;
+    entry.server = page.headers.get("server");
+    const headerFp = headerFingerprint(page);
+    entry.cdnWaf = headerFp.cdnWaf.map((c) => c.name);
+    const stack: string[] = [];
+    const pushStack = (label: string) => {
+      if (label && !stack.includes(label) && stack.length < 6) stack.push(label);
+    };
+    for (const c of headerFp.components) {
+      if (c.kind !== "script") pushStack(c.version ? `${c.name} ${c.version}` : c.name);
+    }
+    if (page.status >= 400) {
+      entry.note =
+        page.status === 403
+          ? "Menolak diambil (HTTP 403) — kemungkinan WAF/proteksi bot; stack belum terverifikasi."
+          : page.status === 401
+            ? "Meminta autentikasi (HTTP 401)."
+            : `Membalas HTTP ${page.status}.`;
+      entry.stack = stack;
+      return entry;
+    }
+    const html = page.body;
+    entry.title =
+      html.match(/<title[^>]*>([^<]{1,200})<\/title>/i)?.[1]
+        ?.replace(/&amp;/g, "&").replace(/\s+/g, " ").trim() || null;
+    const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1]
+      ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']/i)?.[1];
+    if (generator) pushStack(generator.trim().slice(0, 60));
+    if (/\/wp-content\/|\/wp-includes\//.test(html)) pushStack("WordPress");
+    for (const marker of HTML_MARKERS) {
+      if (marker.rx.test(html)) pushStack(marker.name);
+    }
+    const refRx = /<(?:script|link)\b[^>]*\b(?:src|href)=["']([^"']+)["']/gi;
+    let refMatch: RegExpExecArray | null;
+    let seen = 0;
+    while ((refMatch = refRx.exec(html)) !== null && seen < 120 && stack.length < 6) {
+      seen += 1;
+      let path = "";
+      try { path = new URL(refMatch[1]!, page.url).pathname.toLowerCase(); } catch { continue; }
+      for (const lib of LIB_DEFS) {
+        const m = libMatchesPath(lib, path);
+        if (m) {
+          pushStack(m.version ? `${lib.name} ${m.version}` : lib.name);
+          break;
+        }
+      }
+    }
+    entry.stack = stack;
+    return entry;
+  } catch (e) {
+    entry.note =
+      e instanceof ScanError && e.message.includes("tidak bisa di-resolve")
+        ? "Tidak resolve di DNS — subdomain mungkin sudah mati, sertifikatnya saja yang tercatat di CT log."
+        : e instanceof ScanError
+          ? e.message
+          : "Tidak bisa dihubungi saat pemeriksaan ini.";
+    return entry;
+  }
+}
+
+export async function checkSubdomainSurface(
+  names: string[],
+  resolve: DnsResolver,
+): Promise<SubdomainEntry[]> {
+  const entries: SubdomainEntry[] = [];
+  // Per batch 5 agar sopan ke infrastruktur pemilik domain.
+  for (let start = 0; start < names.length; start += 5) {
+    entries.push(...(await Promise.all(names.slice(start, start + 5).map((n) => checkOneSubdomain(n, resolve)))));
+  }
+  return entries;
 }

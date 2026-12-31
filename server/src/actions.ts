@@ -9,11 +9,14 @@ import {
   CELAH_USER_AGENT,
   ScanError,
   checkOwnerProof,
+  checkSubdomainSurface,
+  fetchCtSubdomains,
   fetchDnsSurface,
   fetchKev,
   mergeCdnWafFromDns,
   parseOwnerDomain,
   parseTarget,
+  registrableDomain,
   rematchStoredStack,
   sendWebhookAlert,
   stageCheckAssets,
@@ -24,6 +27,7 @@ import {
   type OwnerVerifiedInfo,
   type PartialScan,
   type ScanResult,
+  type SubdomainSurface,
   type TlsInfo,
 } from "./scanner";
 
@@ -171,6 +175,37 @@ const resultSchema = z.object({
       ),
     })
     .nullable(),
+  bundleAnalysis: z
+    .object({
+      method: z.literal("analisis-bundle"),
+      bundlesChecked: z.number(),
+      inlineChecked: z.number(),
+      sourceMapsChecked: z.number(),
+    })
+    .nullable(),
+  subdomains: z
+    .object({
+      domain: z.string(),
+      source: z.literal("crt.sh"),
+      fetchedAt: z.string(),
+      fromCache: z.boolean(),
+      totalFound: z.number(),
+      checkedCount: z.number(),
+      entries: z.array(
+        z.object({
+          name: z.string(),
+          checked: z.boolean(),
+          status: z.number().nullable(),
+          title: z.string().nullable(),
+          server: z.string().nullable(),
+          cdnWaf: z.array(z.string()),
+          stack: z.array(z.string()),
+          note: z.string().nullable(),
+        }),
+      ),
+      error: z.string().nullable(),
+    })
+    .nullable(),
   verdict: z.enum(["bahaya", "kemungkinan", "aman", "belum"]),
   findings: z.array(findingSchema),
   components: z.array(componentSchema),
@@ -259,6 +294,8 @@ export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "tar
     mixedContent: null,
     cdnWaf: [],
     surfaceScore: null,
+    bundleAnalysis: null,
+    subdomains: null,
     ...raw,
     tls: raw.tls ? { san: [], cipher: null, ...raw.tls } : null,
     components: raw.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
@@ -740,7 +777,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanAssets: defineAction({
-    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, readme plugin/theme/core WordPress, security.txt, halaman sitemap publik, dan satu cek CORS sopan.",
+    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, analisis bundle JS dan source map publik (bukan render browser), readme plugin/theme/core WordPress, security.txt, halaman sitemap publik, dan satu cek CORS sopan.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -807,6 +844,111 @@ export function createActions(deps: ServiceDeps) {
       }
     },
   }),
+
+  scanSubdomains: defineAction({
+    description: "Tahap 4 scan CELAH: baca subdomain publik domain target dari CT log crt.sh (cache 24 jam), periksa permukaan ringan maks 20 teratas, gabungkan ke laporan. Kegagalan crt.sh tidak menggagalkan laporan utama.",
+    request: z.object({
+      scanId: z.number().int().positive(),
+      ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      result: resultSchema.nullable(),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      try {
+        const [row] = await db.select().from(schema.scans).where(eq(schema.scans.id, args.scanId));
+        if (!row || !row.ownerToken || row.ownerToken !== args.ownerToken || !row.resultJson || row.status !== "done") {
+          throw new ScanError("Sesi scan tidak valid. Mulai scan baru.");
+        }
+        const result = normalizeResult(JSON.parse(row.resultJson) as ScanResult);
+        // Permukaan subdomain yang masih segar tidak diminta ulang:
+        // crt.sh tidak dibebani dan subdomain tidak dicek berulang.
+        const existing = result.subdomains;
+        if (
+          existing && !existing.error &&
+          Date.now() - new Date(existing.fetchedAt).getTime() < 6 * 60 * 60 * 1000
+        ) {
+          return { ok: true, error: null, result };
+        }
+        const host = result.target.toLowerCase();
+        const isIp = /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(":");
+        let surface: SubdomainSurface;
+        if (isIp) {
+          surface = {
+            domain: host, source: "crt.sh", fetchedAt: new Date().toISOString(),
+            fromCache: false, totalFound: 0, checkedCount: 0, entries: [],
+            error: "Target berupa alamat IP; CT log hanya mencatat nama domain, jadi permukaan subdomain tidak tersedia.",
+          };
+        } else {
+          const domain = registrableDomain(host);
+          let names: string[] = [];
+          let totalFound = 0;
+          let fromCache = false;
+          let ctError: string | null = null;
+          const [cached] = await db.select().from(schema.ctCache).where(eq(schema.ctCache.domain, domain));
+          if (cached && Date.now() - cached.fetchedAt.getTime() < 24 * 60 * 60 * 1000) {
+            try {
+              names = JSON.parse(cached.namesJson) as string[];
+              totalFound = cached.totalFound;
+              fromCache = true;
+            } catch { names = []; }
+          }
+          if (!fromCache) {
+            try {
+              const fetched = await fetchCtSubdomains(domain);
+              names = fetched.names;
+              totalFound = fetched.totalFound;
+              const values = {
+                domain,
+                namesJson: JSON.stringify(names.slice(0, 500)),
+                totalFound,
+                fetchedAt: new Date(),
+              };
+              if (cached) {
+                await db.update(schema.ctCache).set(values).where(eq(schema.ctCache.domain, domain));
+              } else {
+                await db.insert(schema.ctCache).values(values);
+              }
+            } catch (e) {
+              ctError = e instanceof ScanError ? e.message : "crt.sh tidak bisa dihubungi saat ini.";
+            }
+          }
+          if (ctError) {
+            surface = {
+              domain, source: "crt.sh", fetchedAt: new Date().toISOString(),
+              fromCache: false, totalFound: 0, checkedCount: 0, entries: [],
+              error: `${ctError} Permukaan subdomain belum terbaca; laporan utama tetap utuh. Scan ulang nanti untuk mencoba lagi.`,
+            };
+          } else {
+            const shown = names.filter((n) => n !== host).slice(0, 50);
+            const checked = await checkSubdomainSurface(shown.slice(0, 20), deps.resolveDns);
+            const unchecked = shown.slice(20).map((name) => ({
+              name, checked: false, status: null, title: null, server: null,
+              cdnWaf: [] as string[], stack: [] as string[],
+              note: "Tercatat di CT log; permukaan ringannya belum dicek. Scan penuh untuk detailnya.",
+            }));
+            surface = {
+              domain, source: "crt.sh", fetchedAt: new Date().toISOString(),
+              fromCache, totalFound, checkedCount: checked.length,
+              entries: [...checked, ...unchecked], error: null,
+            };
+          }
+        }
+        result.subdomains = surface;
+        await db
+          .update(schema.scans)
+          .set({ resultJson: JSON.stringify(result) })
+          .where(eq(schema.scans.id, args.scanId));
+        return { ok: true, error: null, result };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e), result: null };
+      }
+    },
+  }),
+
 
   getScanByToken: defineAction({
     description: "Buka satu laporan CELAH lewat token link berbagi acak, tanpa login. Token salah atau tidak ada mengembalikan null tanpa membocorkan laporan lain.",

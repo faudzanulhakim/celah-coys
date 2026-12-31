@@ -79,3 +79,13 @@ export const kevCache = sqliteTable("kev_cache", {
   cveIdsJson: text("cve_ids_json").notNull(),
   fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
 });
+
+// Cache hasil CT log crt.sh per domain registrable (24 jam): crt.sh
+// lambat dan mudah terbebani, jadi nama subdomain yang sudah terbaca
+// tidak diminta ulang tiap scan. Hanya hasil sukses yang di-cache.
+export const ctCache = sqliteTable("ct_cache", {
+  domain: text("domain").primaryKey(),
+  namesJson: text("names_json").notNull(),
+  totalFound: integer("total_found").notNull(),
+  fetchedAt: integer("fetched_at", { mode: "timestamp_ms" }).notNull(),
+});
