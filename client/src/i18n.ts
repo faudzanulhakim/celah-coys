@@ -50,7 +50,7 @@ const id = {
   stages: [
     "Mengambil halaman utama, header, DNS, dan TLS",
     "Memeriksa bukti versi aset & bundle JS, security.txt, sitemap, dan CORS",
-    "Mencocokkan CVE dari OSV, WPVulnerability, CISA KEV, dan FIRST EPSS",
+    "Mencocokkan CVE dari OSV/GHSA, WPVulnerability, NVD, CISA KEV, dan FIRST EPSS",
     "Membaca CT log crt.sh dan permukaan subdomain (bisa agak lama)",
   ],
   kind: {
@@ -202,7 +202,7 @@ const id = {
   restoreApplied:
     "Token dipakai. Daftar pantauan token itu tampil di bawah; bila kosong, tokennya salah atau belum ada pantauan.",
   panelFooter:
-    "Pemeriksaan berkala harian mencocokkan ulang stack tersimpan ke OSV, WPVulnerability, CISA KEV, dan FIRST EPSS tanpa scan ulang ke target. Alert hanya via webhook dan hanya bila ada CVE baru; tidak ada email/SMS. Stack yang berubah di situs perlu scan manual agar baseline-nya segar.",
+    "Pemeriksaan berkala harian mencocokkan ulang stack tersimpan ke OSV/GHSA, WPVulnerability, NVD, CISA KEV, dan FIRST EPSS tanpa scan ulang ke target. Alert hanya via webhook dan hanya bila ada CVE baru; tidak ada email/SMS. Stack yang berubah di situs perlu scan manual agar baseline-nya segar.",
 
   checkFailed: "Pemeriksaan gagal.",
   justNow: "baru saja",
@@ -286,6 +286,7 @@ const id = {
   close: "Tutup −",
   fixToLabel: "Perbaiki ke",
   evidenceLabel: "Bukti versi",
+  sourcesLabel: "Sumber advisory",
   affectedRange: "Rentang terdampak",
   notProvided: "tidak disediakan sumber data",
   scoreUnavailable: "skor tidak tersedia",
@@ -430,6 +431,17 @@ const id = {
     `${bundles} bundle${inline > 0 ? ` · ${inline} script inline` : ""}${maps > 0 ? ` · ${maps} source map publik` : ""} dibaca untuk pola khas framework/library SPA.`,
   bundleNote:
     "Ini analisis bundle, bukan render browser: JavaScript target tidak dijalankan. Versi hanya diklaim bila terbaca dari pola khas di bundle; library di bundle tanpa versi terbaca tetap belum terverifikasi di tabel stack.",
+  renderLabel: "Render headless",
+  renderRead: (requests: number, blocked: number, assets: number) =>
+    `Halaman dirender Chromium headless dengan user agent jujur CELAH: ${requests} request diintersep anti-SSRF, ${blocked} diblokir, ${assets} aset runtime terbaca.`,
+  renderNote:
+    "Marker framework dan versi hanya diklaim dari DOM/global hasil render yang terbaca; tanpa klik, tanpa form submit, tanpa download.",
+  renderFallback: (note: string | null) =>
+    note ?? "Render headless tidak aktif di deployment ini; deteksi SPA memakai analisis bundle JS.",
+  metaRender: "Render headless",
+  metaRenderValue: (assets: number) => `terbukti render · ${assets} aset runtime`,
+  summaryRenderLine: (assets: number) =>
+    `Render headless Chromium terbukti: ${assets} aset runtime terbaca dari DOM hasil render.`,
   subdomainsHeading: "Permukaan subdomain",
   subdomainsAside: (total: number, checked: number, fromCache: boolean) =>
     `${total} subdomain di CT log · ${checked} dicek ringan${fromCache ? " · dari cache 24 jam" : ""}`,
@@ -572,7 +584,7 @@ const en: Strings = {
   stages: [
     "Fetching the homepage, headers, DNS, and TLS",
     "Checking asset & JS bundle version evidence, security.txt, sitemap, and CORS",
-    "Matching CVEs from OSV, WPVulnerability, CISA KEV, and FIRST EPSS",
+    "Matching CVEs from OSV/GHSA, WPVulnerability, NVD, CISA KEV, and FIRST EPSS",
     "Reading the crt.sh CT log and subdomain surface (can take a while)",
   ],
   kind: {
@@ -724,7 +736,7 @@ const en: Strings = {
   restoreApplied:
     "Token applied. That token's monitored domains appear below; if empty, the token is wrong or nothing is monitored yet.",
   panelFooter:
-    "Daily scheduled checks re-match the stored stack against OSV, WPVulnerability, CISA KEV, and FIRST EPSS without rescanning the target. Alerts go only via webhook and only for new CVEs; there is no email/SMS. A stack that changed on the site needs a manual scan to refresh its baseline.",
+    "Daily scheduled checks re-match the stored stack against OSV/GHSA, WPVulnerability, NVD, CISA KEV, and FIRST EPSS without rescanning the target. Alerts go only via webhook and only for new CVEs; there is no email/SMS. A stack that changed on the site needs a manual scan to refresh its baseline.",
 
   checkFailed: "Check failed.",
   justNow: "just now",
@@ -808,6 +820,7 @@ const en: Strings = {
   close: "Close −",
   fixToLabel: "Fix by upgrading to",
   evidenceLabel: "Version evidence",
+  sourcesLabel: "Advisory sources",
   affectedRange: "Affected range",
   notProvided: "not provided by the data source",
   scoreUnavailable: "score unavailable",
@@ -950,6 +963,17 @@ const en: Strings = {
     `${bundles} bundle${bundles === 1 ? "" : "s"}${inline > 0 ? ` · ${inline} inline script${inline === 1 ? "" : "s"}` : ""}${maps > 0 ? ` · ${maps} public source map${maps === 1 ? "" : "s"}` : ""} read for distinctive SPA framework/library patterns.`,
   bundleNote:
     "This is bundle analysis, not a browser render: the target's JavaScript is never executed. A version is only claimed when it is read from a distinctive pattern in the bundle; a library in the bundle without a readable version stays unverified in the stack table.",
+  renderLabel: "Headless render",
+  renderRead: (requests, blocked, assets) =>
+    `The page was rendered by headless Chromium with CELAH's honest user agent: ${requests} requests intercepted anti-SSRF, ${blocked} blocked, ${assets} runtime assets read.`,
+  renderNote:
+    "Framework markers and versions are only claimed from the readable rendered DOM/globals; no clicks, no form submits, no downloads.",
+  renderFallback: (note) =>
+    note ?? "Headless render is not active on this deployment; SPA detection uses JS bundle analysis.",
+  metaRender: "Headless render",
+  metaRenderValue: (assets) => `render proven · ${assets} runtime assets`,
+  summaryRenderLine: (assets) =>
+    `Headless Chromium render proven: ${assets} runtime assets read from the rendered DOM.`,
   subdomainsHeading: "Subdomain surface",
   subdomainsAside: (total, checked, fromCache) =>
     `${total} subdomain${total === 1 ? "" : "s"} in the CT log · ${checked} lightly checked${fromCache ? " · from the 24-hour cache" : ""}`,

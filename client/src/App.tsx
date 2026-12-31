@@ -474,7 +474,7 @@ export function App() {
             </p>
           </div>
           <div className="flex items-center gap-4 text-[13px]">
-            <span className="hidden text-[var(--dim)] lg:inline">OSV · WPVulnerability · CISA KEV · FIRST EPSS · crt.sh</span>
+            <span className="hidden text-[var(--dim)] lg:inline">OSV/GHSA · WPVulnerability · NVD · CISA KEV · FIRST EPSS · crt.sh</span>
             <span className="font-mono tabular-nums text-[var(--dim)]" aria-label={t.clockLabel}>{clock}</span>
             <span className="flex rounded-full bg-[var(--surface)] p-1 shadow-[var(--shadow-soft)]" role="group" aria-label={t.langLabel}>
               {(["id", "en"] as Lang[]).map((code) => (
@@ -928,11 +928,13 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
       summary,
       ...result.findings.map(
         (f) =>
-          `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
+          `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.aliases && f.aliases.length > 0 ? ` (${f.aliases.join(", ")})` : ""}${f.sources && f.sources.length > 0 ? ` · ${f.sources.join("/")}` : ""}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
       ),
-      ...(result.bundleAnalysis && result.bundleAnalysis.bundlesChecked > 0
-        ? [t.summaryBundleLine(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)]
-        : []),
+      ...(result.render?.rendered
+        ? [t.summaryRenderLine(result.render.runtimeAssets)]
+        : result.bundleAnalysis && result.bundleAnalysis.bundlesChecked > 0
+          ? [t.summaryBundleLine(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)]
+          : []),
       ...(result.subdomains && !result.subdomains.error
         ? [t.summarySubdomainsLine(result.subdomains.totalFound, result.subdomains.checkedCount)]
         : result.subdomains?.error
@@ -987,9 +989,11 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
     [t.metaAssetEvidence, result.assetChecksCount ? t.filesCount(result.assetChecksCount) : t.noneWord],
     ["security.txt", result.securityTxt?.present ? t.presentWord : result.securityTxt ? t.notFoundWord : t.notRecorded],
     [t.metaSitemapPages, result.sitemap ? t.pagesCount(result.sitemap.pagesChecked.length) : t.notRecorded],
-    ...(result.bundleAnalysis
-      ? [[t.metaBundle, t.metaBundleValue(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)] as [string, string]]
-      : []),
+    ...(result.render?.rendered
+      ? [[t.metaRender, t.metaRenderValue(result.render.runtimeAssets)] as [string, string]]
+      : result.bundleAnalysis
+        ? [[t.metaBundle, t.metaBundleValue(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)] as [string, string]]
+        : []),
     ...(result.subdomains
       ? [[t.metaSubdomains, result.subdomains.error ? t.metaSubdomainsUnreadable : t.metaSubdomainsValue(result.subdomains.totalFound, result.subdomains.checkedCount)] as [string, string]]
       : []),
@@ -2282,6 +2286,12 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
         </summary>
         <div className="detail-body pb-5 pl-0 sm:pl-[100px]">
           <DetailItem label={t.evidenceLabel}><span className="font-mono">{f.evidence}</span></DetailItem>
+          <DetailItem label={t.sourcesLabel}>
+            <span className="font-mono">
+              {(f.sources && f.sources.length > 0 ? f.sources.join(" · ") : "—")}
+              {f.aliases && f.aliases.length > 0 ? ` · ${f.aliases.join(", ")}` : ""}
+            </span>
+          </DetailItem>
           <DetailItem label={t.affectedRange}>
             {f.affectedRange ? <span className="font-mono">{f.affectedRange}</span> : t.notProvided}
           </DetailItem>
@@ -2684,6 +2694,17 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                 <span key={`${hop.url}-${i}`} className="evidence-text">{hop.status} · {hop.url}</span>
               ))}
             </span>
+          )}
+        </DetailItem>
+
+        <DetailItem label={t.renderLabel}>
+          {result.render?.rendered ? (
+            <>
+              {t.renderRead(result.render.requests, result.render.blockedRequests, result.render.runtimeAssets)}
+              <span className="block pt-0.5 text-xs text-[var(--dim)]">{t.renderNote}</span>
+            </>
+          ) : (
+            t.renderFallback(result.render?.note ?? null)
           )}
         </DetailItem>
 

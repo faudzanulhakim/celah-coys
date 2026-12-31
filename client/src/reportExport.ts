@@ -21,6 +21,8 @@ export interface ExportFinding {
   epssPercentile: number | null;
   confidence: "terkonfirmasi" | "kemungkinan";
   evidence: string;
+  sources?: string[];
+  aliases?: string[];
 }
 
 export interface ExportComponent {
@@ -84,6 +86,10 @@ export interface ExportResult {
   bundleAnalysis?: {
     method: "analisis-bundle"; bundlesChecked: number; inlineChecked: number; sourceMapsChecked: number;
   } | null;
+  render?: {
+    method: "render-headless" | "analisis-bundle"; rendered: boolean;
+    requests: number; blockedRequests: number; runtimeAssets: number; note: string | null;
+  } | null;
   subdomains?: {
     domain: string; source: "crt.sh"; fetchedAt: string; fromCache: boolean;
     totalFound: number; checkedCount: number;
@@ -143,7 +149,7 @@ const EXPORT_STRINGS = {
     noFindings: "Tidak ada temuan CVE pada laporan ini.",
     confidence: { terkonfirmasi: "terkonfirmasi", kemungkinan: "kemungkinan" },
     kevActive: "KEV dieksploitasi aktif",
-    evidence: "Bukti versi", affectedRange: "Rentang terdampak",
+    evidence: "Bukti versi", affectedRange: "Rentang terdampak", sources: "Sumber advisory",
     notProvided: "tidak disediakan sumber data",
     scoreUnavailable: "skor tidak tersedia",
     epss: (v: string, pct: string | null) =>
@@ -189,6 +195,9 @@ const EXPORT_STRINGS = {
     bundleLabel: "Analisis bundle JS",
     bundleLine: (bundles: number, inline: number, maps: number) =>
       `${bundles} bundle, ${inline} script inline, ${maps} source map publik dibaca untuk pola khas framework/library SPA. Ini analisis bundle, bukan render browser: JavaScript target tidak dijalankan.`,
+    renderLabel: "Render headless",
+    renderLine: (requests: number, blocked: number, assets: number) =>
+      `Halaman dirender Chromium headless dengan user agent jujur CELAH: ${requests} request diintersep anti-SSRF, ${blocked} diblokir, ${assets} aset runtime terbaca dari DOM hasil render.`,
     subdomainsHeading: "Permukaan subdomain (CT log crt.sh)",
     ctUnreadable: (error: string) => `CT log belum terbaca: ${error}`,
     subdomainsNone: (domain: string) => `Tidak ada subdomain ${domain} tercatat di CT log crt.sh.`,
@@ -197,7 +206,7 @@ const EXPORT_STRINGS = {
     notConnected: "tidak terhubung",
     ctRecordedUnchecked: "tercatat di CT log, belum dicek ringan",
     footerNote:
-      "Sumber data: OSV, WPVulnerability, CISA KEV, FIRST EPSS, crt.sh (CT log). Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
+      "Sumber data: OSV/GHSA, WPVulnerability, NVD, CISA KEV, FIRST EPSS, crt.sh (CT log). Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
     pageFooter: (target: string, page: number, total: number) =>
       `CELAH — laporan ${target} · halaman ${page} dari ${total}`,
   },
@@ -224,7 +233,7 @@ const EXPORT_STRINGS = {
     noFindings: "No CVE findings in this report.",
     confidence: { terkonfirmasi: "confirmed", kemungkinan: "likely" },
     kevActive: "KEV actively exploited",
-    evidence: "Version evidence", affectedRange: "Affected range",
+    evidence: "Version evidence", affectedRange: "Affected range", sources: "Advisory sources",
     notProvided: "not provided by the data source",
     scoreUnavailable: "score unavailable",
     epss: (v: string, pct: string | null) =>
@@ -270,6 +279,9 @@ const EXPORT_STRINGS = {
     bundleLabel: "JS bundle analysis",
     bundleLine: (bundles: number, inline: number, maps: number) =>
       `${bundles} bundle${bundles === 1 ? "" : "s"}, ${inline} inline script${inline === 1 ? "" : "s"}, ${maps} public source map${maps === 1 ? "" : "s"} read for distinctive SPA framework/library patterns. This is bundle analysis, not a browser render: the target's JavaScript is never executed.`,
+    renderLabel: "Headless render",
+    renderLine: (requests: number, blocked: number, assets: number) =>
+      `The page was rendered by headless Chromium with CELAH's honest user agent: ${requests} requests intercepted anti-SSRF, ${blocked} blocked, ${assets} runtime assets read from the rendered DOM.`,
     subdomainsHeading: "Subdomain surface (crt.sh CT log)",
     ctUnreadable: (error: string) => `CT log not read yet: ${error}`,
     subdomainsNone: (domain: string) => `No ${domain} subdomain is recorded in the crt.sh CT log.`,
@@ -278,7 +290,7 @@ const EXPORT_STRINGS = {
     notConnected: "not connected",
     ctRecordedUnchecked: "recorded in CT log, not lightly checked yet",
     footerNote:
-      "Data sources: OSV, WPVulnerability, CISA KEV, FIRST EPSS, crt.sh (CT log). Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
+      "Data sources: OSV/GHSA, WPVulnerability, NVD, CISA KEV, FIRST EPSS, crt.sh (CT log). Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
     pageFooter: (target: string, page: number, total: number) =>
       `CELAH — report for ${target} · page ${page} of ${total}`,
   },
@@ -486,6 +498,7 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     const detail = (label: string, value: string) =>
       push(`${label}: ${value}`, 9.5, { color: DIM, indent: 14, gapBefore: 2 });
     detail(x.evidence, f.evidence);
+    detail(x.sources, `${(f.sources && f.sources.length > 0 ? f.sources.join(" · ") : "-")}${f.aliases && f.aliases.length > 0 ? ` · ${f.aliases.join(", ")}` : ""}`);
     detail("CVSS", f.cvss !== null
       ? `${f.cvss.toFixed(1)}${f.severityLabel ? ` (${f.severityLabel})` : ""}${f.cvssVector ? ` · ${f.cvssVector}` : ""}`
       : x.scoreUnavailable);
@@ -579,6 +592,11 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   }
   if (result.tls?.cipher) kv(x.tlsCipher, result.tls.cipher);
   if (result.tls?.san && result.tls.san.length > 0) kv(x.certSan, result.tls.san.join(", "));
+  if (result.render?.rendered) {
+    kv(x.renderLabel, x.renderLine(
+      result.render.requests, result.render.blockedRequests, result.render.runtimeAssets,
+    ));
+  }
   if (result.bundleAnalysis) {
     kv(x.bundleLabel, x.bundleLine(
       result.bundleAnalysis.bundlesChecked,
