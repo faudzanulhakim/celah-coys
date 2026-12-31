@@ -43,6 +43,13 @@
       "when": 1798697106562,
       "tag": "0006_mode_pemilik_terverifikasi",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798704286430,
+      "tag": "0007_cache_ct_log_subdomain",
+      "breakpoints": true
     }
   ]
 }
