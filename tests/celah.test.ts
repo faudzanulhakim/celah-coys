@@ -1,0 +1,214 @@
+// Test CELAH tanpa jaringan: fixture HTML lokal + mock fetch advisory.
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  parseTarget,
+  safeFetch,
+  stageFetchHomepage,
+  stageMatchCves,
+  type PartialScan,
+} from "../server/src/scanner";
+import { SlidingWindowLimiter, isReportExpired } from "../standalone/abuse";
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+const publicResolver = async () => ["93.184.216.34"];
+const privateResolver = async () => ["192.168.1.10"];
+
+function mockFetch(handler: (url: string, init?: RequestInit) => Response) {
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    return handler(url, init);
+  }) as typeof fetch;
+}
+
+const FIXTURE_HTML = `<!doctype html><html><head><title>Fixture</title>
+<script id="__NEXT_DATA__" type="application/json">{}</script>
+<script src="/assets/jquery-1.12.4.min.js"></script>
+<script src="/assets/bootstrap-3.4.1.min.js"></script>
+</head><body>
+<app-root ng-version="16.2.0" _nghost-abc=""></app-root>
+<div x-data="{ open: false }"></div>
+<button hx-get="/partial">x</button>
+</body></html>`;
+
+describe("deteksi framework/library dari fixture", () => {
+  test("marker HTML + path aset terdeteksi dengan bukti", async () => {
+    mockFetch(
+      () =>
+        new Response(FIXTURE_HTML, {
+          status: 200,
+          headers: {
+            "content-type": "text/html",
+            server: "nginx/1.24.0",
+            "x-powered-by": "PHP/8.1.2",
+          },
+        }),
+    );
+    const partial = await stageFetchHomepage("fixture.example.com", publicResolver);
+    const byName = new Map(partial.components.map((c) => [c.name, c]));
+    expect(byName.get("Angular")?.version).toBe("16.2.0");
+    expect(byName.get("Next.js")).toBeDefined();
+    expect(byName.get("Alpine.js")).toBeDefined();
+    expect(byName.get("HTMX")).toBeDefined();
+    expect(byName.get("jQuery")?.version).toBe("1.12.4");
+    expect(byName.get("Bootstrap")?.version).toBe("3.4.1");
+    // Banner server/header: versi sedang, tidak pernah kuat.
+    expect(byName.get("Nginx")?.versionConfidence).toBe("sedang");
+    expect(byName.get("PHP")?.versionConfidence).toBe("sedang");
+    for (const c of partial.components) expect(c.evidence.length).toBeGreaterThan(0);
+  });
+
+  test("halaman polos tidak mengarang komponen", async () => {
+    mockFetch(
+      () =>
+        new Response("<html><head><title>Plain</title></head><body>halo</body></html>", {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        }),
+    );
+    const partial = await stageFetchHomepage("plain.example.com", publicResolver);
+    expect(partial.components).toHaveLength(0);
+  });
+});
+
+function partialWith(components: PartialScan["components"]): PartialScan {
+  return {
+    target: "fixture.example.com",
+    finalUrl: "https://fixture.example.com/",
+    httpStatus: 200,
+    startedAtMs: Date.now(),
+    elapsedMs: 10,
+    pageTitle: "Fixture",
+    faviconUrl: null,
+    faviconData: null,
+    serverHeader: null,
+    assetCount: 0,
+    assetChecksCount: 0,
+    redirectChain: [],
+    securityHeaders: [],
+    tls: null,
+    thirdPartyScripts: [],
+    securityTxt: null,
+    sitemap: null,
+    components,
+    assetChecks: [],
+    wpEvidence: [],
+    notes: [],
+  };
+}
+
+describe("label keyakinan", () => {
+  test("banner PHP/nginx maksimal kemungkinan, library banner kuat terkonfirmasi", async () => {
+    mockFetch((url) => {
+      if (url.includes("api.osv.dev")) {
+        return Response.json({
+          vulns: [
+            {
+              id: "GHSA-test",
+              aliases: ["CVE-2020-11023"],
+              summary: "XSS",
+              severity: [{ type: "CVSS_V3", score: "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N" }],
+              affected: [
+                {
+                  package: { name: "jquery", ecosystem: "npm" },
+                  ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "3.5.0" }] }],
+                },
+              ],
+              references: [{ type: "WEB", url: "https://example.com/advisory" }],
+            },
+          ],
+        });
+      }
+      if (url.includes("wpvulnerability.net")) {
+        return Response.json({
+          error: 0,
+          data: {
+            vulnerability: [
+              {
+                name: "Contoh CVE banner",
+                operator: { max_version: "9.9.9", max_operator: "lt" },
+                source: [{ id: "CVE-2024-0001", link: "https://example.com/cve" }],
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("endoflife.date")) return Response.json([]);
+      if (url.includes("api.first.org")) return Response.json({ data: [] });
+      return new Response("not found", { status: 404 });
+    });
+    const result = await stageMatchCves(
+      partialWith([
+        {
+          name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "kuat",
+          evidence: "Banner versi di file /jquery-1.12.4.min.js", npmPackage: "jquery",
+          note: null, checkedCve: false,
+        },
+        {
+          name: "PHP", kind: "runtime", version: "8.1.2", versionConfidence: "sedang",
+          evidence: "Header X-Powered-By: PHP/8.1.2", npmPackage: null,
+          note: null, checkedCve: false,
+        },
+        {
+          name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang",
+          evidence: "Header Server: nginx/1.24.0", npmPackage: null,
+          note: null, checkedCve: false,
+        },
+      ]),
+      new Map([["CVE-2020-11023", "2025-01-23"]]),
+    );
+    const jquery = result.findings.find((f) => f.component === "jQuery");
+    expect(jquery?.confidence).toBe("terkonfirmasi");
+    expect(jquery?.kev).toBe(true);
+    const bannerFindings = result.findings.filter((f) => f.component !== "jQuery");
+    expect(bannerFindings.length).toBeGreaterThan(0);
+    for (const f of bannerFindings) expect(f.confidence).toBe("kemungkinan");
+  });
+});
+
+describe("anti-SSRF", () => {
+  test("parseTarget menolak localhost dan IP privat", () => {
+    for (const bad of ["localhost", "127.0.0.1", "192.168.1.1", "10.0.0.5", "169.254.169.254", "foo.local", "bar.internal"]) {
+      expect(() => parseTarget(bad)).toThrow();
+    }
+    expect(parseTarget("example.com").hostname).toBe("example.com");
+  });
+
+  test("safeFetch menolak host yang resolve ke IP privat", async () => {
+    mockFetch(() => new Response("should not be fetched"));
+    await expect(
+      safeFetch(new URL("https://rebind.example.com/"), privateResolver, {
+        maxBytes: 1024,
+        timeoutMs: 2000,
+      }),
+    ).rejects.toThrow();
+  });
+});
+
+describe("retensi laporan temporary", () => {
+  test("laporan lewat 24 jam kedaluwarsa, yang segar tidak", () => {
+    const now = 1_800_000_000_000;
+    const day = 24 * 60 * 60 * 1000;
+    expect(isReportExpired(now - day - 1, now - day - 1, day, now)).toBe(true);
+    expect(isReportExpired(now - 1000, now - 1000, day, now)).toBe(false);
+    expect(isReportExpired(null, now - day - 1, day, now)).toBe(true);
+    expect(isReportExpired(now - day - 1, now - day - 1, 0, now)).toBe(false);
+  });
+});
+
+describe("rate limit", () => {
+  test("sliding window menolak lewat batas dan pulih setelah jendela", () => {
+    const limiter = new SlidingWindowLimiter(2, 60_000);
+    const t0 = 1_800_000_000_000;
+    expect(limiter.allow("1.2.3.4", t0)).toBe(true);
+    expect(limiter.allow("1.2.3.4", t0 + 1000)).toBe(true);
+    expect(limiter.allow("1.2.3.4", t0 + 2000)).toBe(false);
+    expect(limiter.allow("5.6.7.8", t0 + 2000)).toBe(true);
+    expect(limiter.allow("1.2.3.4", t0 + 61_000)).toBe(true);
+    limiter.refund("5.6.7.8");
+    expect(limiter.count("5.6.7.8", t0 + 2000)).toBe(0);
+  });
+});
