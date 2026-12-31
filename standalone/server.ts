@@ -79,6 +79,31 @@ CREATE TABLE IF NOT EXISTS kev_cache (
   cve_ids_json TEXT NOT NULL,
   fetched_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner_challenges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT NOT NULL,
+  owner_token_hash TEXT NOT NULL,
+  challenge_token_hash TEXT NOT NULL UNIQUE,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_attempt_at INTEGER,
+  consumed_at INTEGER,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS owner_challenges_owner_domain_idx ON owner_challenges (owner_token_hash, domain);
+CREATE INDEX IF NOT EXISTS owner_challenges_domain_created_idx ON owner_challenges (domain, created_at);
+CREATE TABLE IF NOT EXISTS verified_domains (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  domain TEXT NOT NULL,
+  owner_token_hash TEXT NOT NULL,
+  method TEXT NOT NULL,
+  verified_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_deep_scan_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS verified_domains_owner_domain_unique ON verified_domains (owner_token_hash, domain);
+CREATE INDEX IF NOT EXISTS verified_domains_domain_idx ON verified_domains (domain);
 `);
 
 const db = drizzle(sqlite, { schema });
@@ -93,8 +118,15 @@ function cleanupExpiredReports(): number {
     .run(cutoff);
   return Number(info.changes ?? 0);
 }
+function cleanupExpiredChallenges(): void {
+  sqlite.query("DELETE FROM owner_challenges WHERE expires_at < ?").run(Date.now());
+}
 cleanupExpiredReports();
-setInterval(cleanupExpiredReports, 10 * 60 * 1000).unref?.();
+cleanupExpiredChallenges();
+setInterval(() => {
+  cleanupExpiredReports();
+  cleanupExpiredChallenges();
+}, 10 * 60 * 1000).unref?.();
 const actions = createActions({ db, resolveDns, tlsProbe });
 
 // ---------- Perlindungan abuse publik ----------
@@ -102,6 +134,7 @@ const actions = createActions({ db, resolveDns, tlsProbe });
 const HOUR_MS = 60 * 60 * 1000;
 const scanLimiter = new SlidingWindowLimiter(RATE_LIMIT_PER_HOUR, HOUR_MS);
 const actionLimiter = new SlidingWindowLimiter(240, 60 * 1000);
+const ownerVerifyLimiter = new SlidingWindowLimiter(30, HOUR_MS);
 let activeScans = 0;
 const scanSlots = new Map<number, number>(); // scanId -> waktu ambil slot
 const cachedScanIds = new Set<number>();
@@ -151,13 +184,18 @@ async function findCachedScan(input: string) {
     .limit(50);
   const now = Date.now();
   return (
-    rows.find(
-      (row) =>
-        row.resultJson &&
-        row.finishedAt &&
-        now - row.finishedAt.getTime() < SCAN_CACHE_TTL_MS &&
-        targetKey(row.finalUrl ?? row.target) === key,
-    ) ?? null
+    rows.find((row) => {
+      if (!row.resultJson || !row.finishedAt) return false;
+      if (now - row.finishedAt.getTime() >= SCAN_CACHE_TTL_MS) return false;
+      if (targetKey(row.finalUrl ?? row.target) !== key) return false;
+      try {
+        const parsed = JSON.parse(row.resultJson) as Partial<ScanResult>;
+        if (parsed.deepScan || parsed.ownerVerified) return false;
+      } catch {
+        return false;
+      }
+      return true;
+    }) ?? null
   );
 }
 
@@ -199,10 +237,24 @@ async function dispatch(
     return { status: 429, body: { ok: false, error: "Terlalu banyak permintaan. Tunggu sebentar." } };
   }
 
+  // Tantangan/pemeriksaan bukti pemilik: 30/jam/IP.
+  if (
+    (name === "createOwnerChallenge" || name === "checkOwnerVerification") &&
+    !ownerVerifyLimiter.allow(ip)
+  ) {
+    return {
+      status: 429,
+      body: { ok: false, error: "Terlalu banyak permintaan verifikasi pemilik dari alamat ini. Coba lagi nanti." },
+    };
+  }
+
   if (name === "scanStart") {
     const target = String(parsed.target ?? "");
+    // Scan dalam pemilik tidak pernah dijawab cache: verifikasi token
+    // di handler wajib jalan setiap kali.
+    const deepRequested = Boolean(parsed.requireOwnerVerified || parsed.verifiedOwnerToken);
     // Cache dulu: domain yang baru discan tidak memakan kuota scan.
-    const cached = await findCachedScan(target);
+    const cached = deepRequested ? null : await findCachedScan(target);
     if (cached?.resultJson) {
       const result = normalizeResult(JSON.parse(cached.resultJson) as ScanResult);
       const ownerToken = newToken();
