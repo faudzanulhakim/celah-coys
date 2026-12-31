@@ -3,10 +3,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   CELAH_USER_AGENT,
   computeSurfaceScore,
+  detectBundleComponents,
   detectCdnWaf,
   fileProofMatches,
   metaProofMatches,
   parseCookies,
+  parseCtEntries,
   parseEmailAuth,
   parseOwnerDomain,
   parseTarget,
@@ -371,5 +373,69 @@ describe("bukti kepemilikan mode pemilik (tanpa jaringan)", () => {
 
   test("user agent panduan WAF adalah UA mandiri persis", () => {
     expect(CELAH_USER_AGENT).toBe("CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)");
+  });
+});
+
+describe("parse CT log crt.sh (tanpa jaringan)", () => {
+  test("dedupe, wildcard/email/apex/domain lain dibuang, hanya subdomain sah", () => {
+    const names = parseCtEntries(
+      [
+        { name_value: "www.example.com\napi.example.com", common_name: "example.com" },
+        { name_value: "WWW.Example.COM.\n*.example.com\nadmin@example.com" },
+        { name_value: "www.other.com\nexample.com.evil.com\nnotexample.com" },
+        { name_value: "bad_name.example.com\n-deep.example.com\ndeep.api.example.com" },
+        { name_value: "", common_name: "blog.example.com" },
+        {},
+      ],
+      "example.com",
+    );
+    expect(names).toEqual([
+      "www.example.com",
+      "api.example.com",
+      "blog.example.com",
+      "deep.api.example.com",
+    ]);
+  });
+
+  test("domain target lain tidak ikut terbawa", () => {
+    expect(
+      parseCtEntries([{ name_value: "www.example.co.id\nwww.example.com" }], "example.co.id"),
+    ).toEqual(["www.example.co.id"]);
+    expect(parseCtEntries([], "example.com")).toEqual([]);
+  });
+});
+
+describe("analisis bundle JS (tanpa jaringan, bukan render)", () => {
+  test("React: versi terbaca dari pasangan version+rendererPackageName", () => {
+    const found = detectBundleComponents(
+      `var x={version:"18.3.1",rendererPackageName:"react-dom",reconcilerVersion:"18.3.1"};`,
+      "/assets/index-abc.js",
+    );
+    const react = found.find((c) => c.name === "React");
+    expect(react?.version).toBe("18.3.1");
+    expect(react?.versionConfidence).toBe("kuat");
+    expect(react?.evidence).toContain("Analisis bundle");
+  });
+
+  test("Angular: versi terbaca dari pasangan ng-version di bundle Ivy", () => {
+    const found = detectBundleComponents(
+      `ɵɵdefineComponent({type:A});host.setAttribute("ng-version","17.3.0");`,
+      "/main.js",
+    );
+    const angular = found.find((c) => c.name === "Angular");
+    expect(angular?.version).toBe("17.3.0");
+    expect(angular?.versionConfidence).toBe("kuat");
+  });
+
+  test("marker tanpa versi: terdeteksi tapi versi tidak diklaim", () => {
+    const found = detectBundleComponents(`Symbol.for("react.element")`, "/app.js");
+    const react = found.find((c) => c.name === "React");
+    expect(react).toBeDefined();
+    expect(react?.version).toBeNull();
+    expect(react?.versionConfidence).toBe("tidak diketahui");
+  });
+
+  test("substring nama vendor polos tidak jadi deteksi", () => {
+    expect(detectBundleComponents("react angular vue jquery bootstrap", "/app.js")).toEqual([]);
   });
 });
