@@ -1,16 +1,31 @@
-import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
-import { desc, eq } from "drizzle-orm";
+// Lapisan layanan CELAH: transport-agnostic. Server mandiri
+// (standalone/server.ts) menyuntikkan database SQLite, resolver DNS, dan
+// probe TLS; handler di sini tidak tahu apa-apa soal HTTP atau runtime host.
+import { z } from "zod";
+import { and, asc, desc, eq } from "drizzle-orm";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
-import { privileged } from "@space/privileged";
 import {
   ScanError,
   fetchKev,
+  rematchStoredStack,
+  sendWebhookAlert,
   stageCheckAssets,
   stageFetchHomepage,
   stageMatchCves,
+  validateWebhookUrl,
+  type Finding,
   type PartialScan,
   type ScanResult,
+  type TlsInfo,
 } from "./scanner";
+
+export interface ServiceDeps {
+  db: BunSQLiteDatabase<typeof schema>;
+  resolveDns: (hostname: string) => Promise<string[]>;
+  tlsProbe: (hostname: string) => Promise<TlsInfo | null>;
+}
+type Deps = ServiceDeps;
 
 const componentSchema = z.object({
   name: z.string(),
@@ -21,9 +36,12 @@ const componentSchema = z.object({
   npmPackage: z.string().nullable(),
   note: z.string().nullable(),
   checkedCve: z.boolean(),
+  slug: z.string().nullable().optional(),
+  eol: z.string().nullable().optional(),
 });
 
 const findingSchema = z.object({
+  id: z.string(),
   component: z.string(),
   version: z.string(),
   cveId: z.string(),
@@ -71,6 +89,17 @@ const resultSchema = z.object({
   thirdPartyScripts: z.array(
     z.object({ host: z.string(), count: z.number(), sriCount: z.number(), example: z.string() }),
   ),
+  securityTxt: z
+    .object({
+      present: z.boolean(),
+      url: z.string().nullable(),
+      contact: z.string().nullable(),
+      expires: z.string().nullable(),
+    })
+    .nullable(),
+  sitemap: z
+    .object({ present: z.boolean(), url: z.string().nullable(), pagesChecked: z.array(z.string()) })
+    .nullable(),
   verdict: z.enum(["bahaya", "kemungkinan", "aman", "belum"]),
   findings: z.array(findingSchema),
   components: z.array(componentSchema),
@@ -79,24 +108,21 @@ const resultSchema = z.object({
   epssChecked: z.boolean(),
 });
 
-const scanSummarySchema = z.object({
-  id: z.number(),
-  target: z.string(),
-  verdict: z.enum(["bahaya", "kemungkinan", "aman", "belum"]).nullable(),
-  dangerCount: z.number(),
-  possibleCount: z.number(),
-  kevCount: z.number(),
-  componentCount: z.number(),
-  faviconUrl: z.string().nullable(),
-  createdAt: z.string(),
-});
 
-function dnsResolver(ctx: Ctx) {
-  return async (hostname: string): Promise<string[]> => {
-    const res = await ctx.executePrivileged(privileged.dnsLookup, { hostname });
-    if (res.error) throw new Error(res.error);
-    return res.addresses;
-  };
+// Token link laporan: 32 byte acak kriptografis (64 hex). Laporan hanya
+// bisa dibuka lewat token ini atau dari riwayat lokal; tidak ada daftar publik.
+function newShareToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function ensureShareToken(deps: Deps, row: typeof schema.scans.$inferSelect): Promise<string> {
+  if (row.shareToken) return row.shareToken;
+  const token = newShareToken();
+  const db = deps.db;
+  await db.update(schema.scans).set({ shareToken: token }).where(eq(schema.scans.id, row.id));
+  return token;
 }
 
 function errorMessage(e: unknown): string {
@@ -104,8 +130,8 @@ function errorMessage(e: unknown): string {
   return "Scan gagal karena kesalahan tak terduga. Coba lagi.";
 }
 
-async function loadPartial(ctx: Ctx, scanId: number): Promise<{ row: typeof schema.scans.$inferSelect; partial: PartialScan }> {
-  const db = ctx.db<typeof schema>();
+async function loadPartial(deps: Deps, scanId: number): Promise<{ row: typeof schema.scans.$inferSelect; partial: PartialScan }> {
+  const db = deps.db;
   const [row] = await db.select().from(schema.scans).where(eq(schema.scans.id, scanId));
   if (!row || !row.partialJson) throw new ScanError("Sesi scan tidak ditemukan. Mulai scan baru.");
   return { row, partial: JSON.parse(row.partialJson) as PartialScan };
@@ -117,8 +143,8 @@ function parseKevCache(json: string): Map<string, string | null> {
   return new Map(Object.entries(parsed as Record<string, string | null>));
 }
 
-async function kevCached(ctx: Ctx): Promise<Map<string, string | null> | null> {
-  const db = ctx.db<typeof schema>();
+async function kevCached(deps: Deps): Promise<Map<string, string | null> | null> {
+  const db = deps.db;
   const [cached] = await db.select().from(schema.kevCache).where(eq(schema.kevCache.id, 1));
   const fresh = cached && Date.now() - cached.fetchedAt.getTime() < 24 * 60 * 60 * 1000;
   // Cache format lama (array ID tanpa tanggal) diperbarui agar tanggal KEV terisi.
@@ -140,7 +166,7 @@ async function kevCached(ctx: Ctx): Promise<Map<string, string | null> | null> {
 }
 
 // Laporan lama (sebelum detail diperluas) dilengkapi nilai kosong yang jujur.
-function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "target" | "finalUrl" | "httpStatus" | "scannedAt" | "verdict" | "findings" | "components" | "notes" | "kevChecked" | "epssChecked">): ScanResult {
+export function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "target" | "finalUrl" | "httpStatus" | "scannedAt" | "verdict" | "findings" | "components" | "notes" | "kevChecked" | "epssChecked">): ScanResult {
   return {
     durationMs: null,
     pageTitle: null,
@@ -151,13 +177,17 @@ function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "target" | 
     securityHeaders: [],
     tls: null,
     thirdPartyScripts: [],
+    securityTxt: null,
+    sitemap: null,
     ...raw,
+    components: raw.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
     // Favicon laporan lama berupa URL remote tidak dirender lagi.
     faviconUrl: raw.faviconUrl && !/^https?:\/\//i.test(raw.faviconUrl) ? raw.faviconUrl : null,
     findings: raw.findings.map((f) => {
       const partial = f as Partial<typeof f> & typeof f;
       return {
         ...partial,
+        id: partial.id ?? `${partial.component}|${partial.cveId}`,
         cvssVector: partial.cvssVector ?? null,
         affectedRange: partial.affectedRange ?? null,
         references: partial.references ?? [],
@@ -168,41 +198,327 @@ function normalizeResult(raw: Partial<ScanResult> & Pick<ScanResult, "target" | 
   };
 }
 
-export const Actions = {
+// ---------- Pantauan domain tanpa login ----------
+
+const tokenSchema = z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/);
+const webhookSchema = z.string().trim().max(600).nullable().optional();
+const MAX_MONITORS_PER_OWNER = 10;
+const MANUAL_CHECK_COOLDOWN_MS = 15 * 60 * 1000;
+const REFRESH_MIN_AGE_MS = 12 * 60 * 60 * 1000;
+
+interface MonitorBaseline {
+  result: ScanResult;
+  findingIds: string[];
+  kevIds: string[];
+}
+interface AlertFinding {
+  cveId: string;
+  component: string;
+  version: string;
+  cvss: number | null;
+  epss: number | null;
+  kev: boolean;
+  confidence: string;
+  fixedVersion: string | null;
+  reason: "baru" | "baru-kev";
+}
+interface MonitorAlert {
+  at: string;
+  findings: AlertFinding[];
+  reportShareToken: string | null;
+  webhookStatus: "terkirim" | "gagal" | "tanpa-webhook";
+  webhookError: string | null;
+  webhookRetries: number;
+  payload: Record<string, unknown>;
+}
+
+const alertFindingSchema = z.object({
+  cveId: z.string(),
+  component: z.string(),
+  version: z.string(),
+  cvss: z.number().nullable(),
+  epss: z.number().nullable(),
+  kev: z.boolean(),
+  confidence: z.string(),
+  fixedVersion: z.string().nullable(),
+  reason: z.enum(["baru", "baru-kev"]),
+});
+const monitorSummarySchema = z.object({
+  id: z.number(),
+  target: z.string(),
+  verdict: z.enum(["bahaya", "kemungkinan", "aman", "belum"]).nullable(),
+  baselineFindingCount: z.number(),
+  componentCount: z.number(),
+  versionedCount: z.number(),
+  totalNewCount: z.number(),
+  webhookHost: z.string().nullable(),
+  createdAt: z.string(),
+  lastCheckedAt: z.string().nullable(),
+  lastAlert: z
+    .object({
+      at: z.string(),
+      findings: z.array(alertFindingSchema),
+      reportShareToken: z.string().nullable(),
+      webhookStatus: z.enum(["terkirim", "gagal", "tanpa-webhook"]),
+      webhookError: z.string().nullable(),
+    })
+    .nullable(),
+});
+type MonitorSummary = z.infer<typeof monitorSummarySchema>;
+type MonitorRow = typeof schema.monitors.$inferSelect;
+
+function parseBaseline(row: MonitorRow): MonitorBaseline {
+  return JSON.parse(row.baselineJson) as MonitorBaseline;
+}
+function parseAlert(row: MonitorRow): MonitorAlert | null {
+  if (!row.lastAlertJson) return null;
+  try {
+    return JSON.parse(row.lastAlertJson) as MonitorAlert;
+  } catch {
+    return null;
+  }
+}
+function monitorSummary(row: MonitorRow): MonitorSummary {
+  const baseline = parseBaseline(row);
+  const alert = parseAlert(row);
+  let webhookHost: string | null = null;
+  if (row.webhookUrl) {
+    try {
+      webhookHost = new URL(row.webhookUrl).hostname;
+    } catch {
+      webhookHost = "tersimpan";
+    }
+  }
+  return {
+    id: row.id,
+    target: row.target,
+    verdict: row.lastVerdict,
+    baselineFindingCount: baseline.findingIds.length,
+    componentCount: baseline.result.components.length,
+    versionedCount: baseline.result.components.filter((c) => c.version).length,
+    totalNewCount: row.totalNewCount,
+    webhookHost,
+    createdAt: row.createdAt.toISOString(),
+    lastCheckedAt: row.lastCheckedAt ? row.lastCheckedAt.toISOString() : null,
+    lastAlert: alert
+      ? {
+          at: alert.at,
+          findings: alert.findings,
+          reportShareToken: alert.reportShareToken,
+          webhookStatus: alert.webhookStatus,
+          webhookError: alert.webhookError,
+        }
+      : null,
+  };
+}
+
+function alertPayload(target: string, findings: AlertFinding[], reportShareToken: string | null): Record<string, unknown> {
+  // Token pemilik tidak pernah masuk payload. Yang dikirim hanya token
+  // laporan read-only agar penerima bisa membuka laporan alert-nya.
+  return {
+    event: "celah.cve_baru",
+    domain: target,
+    checked_at: new Date().toISOString(),
+    new_cve_count: findings.length,
+    new_findings: findings.map((f) => ({
+      cve: f.cveId,
+      component: f.component,
+      version: f.version,
+      cvss: f.cvss,
+      epss: f.epss,
+      kev: f.kev,
+      confidence: f.confidence,
+      fixed_version: f.fixedVersion,
+      reason: f.reason === "baru-kev" ? "baru masuk CISA KEV" : "CVE baru cocok dengan stack tersimpan",
+    })),
+    report_token: reportShareToken,
+    report_path: reportShareToken ? `?laporan=${reportShareToken}` : null,
+  };
+}
+
+interface CheckOutcome {
+  newFindings: AlertFinding[];
+  webhookStatus: "terkirim" | "gagal" | "tanpa-webhook" | "tidak-ada-baru";
+  webhookError: string | null;
+  incomplete: boolean;
+  reportShareToken: string | null;
+  checkedAt: string;
+}
+
+// Satu pemeriksaan pantauan: cocokkan ulang stack tersimpan ke sumber
+// advisory (tanpa menyentuh target), bandingkan dengan baseline, alert
+// hanya bila ada CVE baru atau CVE lama baru masuk KEV. Diam bila tidak
+// ada yang baru — tidak ada spam webhook.
+async function performMonitorCheck(deps: Deps, row: MonitorRow, manual: boolean): Promise<CheckOutcome> {
+  const db = deps.db;
+  const baseline = parseBaseline(row);
+  const kev = await kevCached(deps);
+  const rematched = await rematchStoredStack(baseline.result, kev);
+  const incomplete =
+    kev === null || rematched.notes.some((n) => n.includes("hasil bisa belum lengkap"));
+  const knownIds = new Set(baseline.findingIds);
+  const knownKev = new Set(baseline.kevIds);
+  const newFindings: AlertFinding[] = rematched.findings
+    .filter((f: Finding) => !knownIds.has(f.id) || (f.kev && !knownKev.has(f.id)))
+    .map((f: Finding) => ({
+      cveId: f.cveId,
+      component: f.component,
+      version: f.version,
+      cvss: f.cvss,
+      epss: f.epss,
+      kev: f.kev,
+      confidence: f.confidence,
+      fixedVersion: f.fixedVersion,
+      reason: knownIds.has(f.id) ? ("baru-kev" as const) : ("baru" as const),
+    }));
+  const now = new Date();
+  const checkedAt = now.toISOString();
+  let alert = parseAlert(row);
+  let webhookStatus: CheckOutcome["webhookStatus"] = "tidak-ada-baru";
+  let webhookError: string | null = null;
+  let reportShareToken: string | null = null;
+  let totalNewCount = row.totalNewCount;
+
+  if (newFindings.length > 0) {
+    // Laporan alert baru dengan token link read-only sendiri.
+    reportShareToken = newShareToken();
+    await db.insert(schema.scans).values({
+      target: rematched.target,
+      finalUrl: rematched.finalUrl,
+      status: "done",
+      stage: "selesai",
+      verdict: rematched.verdict,
+      dangerCount: rematched.findings.filter((f) => f.confidence === "terkonfirmasi").length,
+      possibleCount: rematched.findings.filter((f) => f.confidence === "kemungkinan").length,
+      shareToken: reportShareToken,
+      ownerToken: newShareToken(),
+      resultJson: JSON.stringify(rematched),
+      finishedAt: now,
+    });
+    const payload = alertPayload(row.target, newFindings, reportShareToken);
+    if (row.webhookUrl) {
+      const sent = await sendWebhookAlert(row.webhookUrl, payload, deps.resolveDns);
+      webhookStatus = sent.ok ? "terkirim" : "gagal";
+      webhookError = sent.error;
+    } else {
+      webhookStatus = "tanpa-webhook";
+    }
+    alert = {
+      at: checkedAt,
+      findings: newFindings,
+      reportShareToken,
+      webhookStatus,
+      webhookError,
+      webhookRetries: 0,
+      payload,
+    };
+    totalNewCount += newFindings.length;
+  } else if (
+    alert &&
+    alert.webhookStatus === "gagal" &&
+    alert.webhookRetries < 5 &&
+    row.webhookUrl
+  ) {
+    // Kiriman webhook alert sebelumnya gagal: coba lagi sekali per
+    // pemeriksaan, payload yang sama, tanpa mengarang alert baru.
+    const sent = await sendWebhookAlert(row.webhookUrl, alert.payload, deps.resolveDns);
+    alert = {
+      ...alert,
+      webhookStatus: sent.ok ? "terkirim" : "gagal",
+      webhookError: sent.error,
+      webhookRetries: alert.webhookRetries + 1,
+    };
+    webhookStatus = sent.ok ? "terkirim" : "gagal";
+    webhookError = sent.error;
+  }
+
+  // Baseline hanya maju bila pemeriksaan lengkap atau ada temuan baru
+  // nyata; kegagalan sumber tidak boleh menghapus temuan yang dikenal.
+  const nextBaseline: MonitorBaseline =
+    !incomplete || newFindings.length > 0
+      ? {
+          result: rematched,
+          findingIds: [...new Set([...baseline.findingIds, ...rematched.findings.map((f) => f.id)])],
+          kevIds: [
+            ...new Set([
+              ...baseline.kevIds,
+              ...rematched.findings.filter((f) => f.kev).map((f) => f.id),
+            ]),
+          ],
+        }
+      : baseline;
+
+  await db
+    .update(schema.monitors)
+    .set({
+      baselineJson: JSON.stringify(nextBaseline),
+      lastVerdict: rematched.verdict,
+      totalNewCount,
+      lastAlertJson: alert ? JSON.stringify(alert) : null,
+      lastCheckedAt: now,
+      lastManualCheckAt: manual ? now : row.lastManualCheckAt,
+      updatedAt: now,
+    })
+    .where(eq(schema.monitors.id, row.id));
+  
+  return { newFindings, webhookStatus, webhookError, incomplete, reportShareToken, checkedAt };
+}
+
+async function loadOwnedMonitor(deps: Deps, ownerToken: string, monitorId: number): Promise<MonitorRow> {
+  const db = deps.db;
+  const [row] = await db
+    .select()
+    .from(schema.monitors)
+    .where(and(eq(schema.monitors.id, monitorId), eq(schema.monitors.ownerToken, ownerToken)));
+  if (!row) throw new ScanError("Pantauan tidak ditemukan untuk token pemilik itu. Token salah atau pantauan sudah berhenti.");
+  return row;
+}
+
+
+// Helper tipe: request zod menentukan tipe args handler, response zod
+// menentukan tipe hasil, tanpa runtime host apa pun.
+function defineAction<Req, Res>(def: {
+  description: string;
+  request: z.ZodType<Req>;
+  response: z.ZodType<Res>;
+  handler: (args: Req) => Promise<Res>;
+}) {
+  return def;
+}
+
+export function createActions(deps: ServiceDeps) {
+  return {
   scanStart: defineAction({
     description: "Tahap 1 scan CELAH: validasi target publik, ambil halaman utama, fingerprint stack yang terekspos.",
-    privileged: [privileged.dnsLookup, privileged.tlsProbe],
     request: z.object({ target: z.string().trim().min(1, "Isi domain atau URL dulu.").max(300) }),
     response: z.object({
       ok: z.boolean(),
       scanId: z.number().nullable(),
+      ownerToken: z.string().nullable(),
       error: z.string().nullable(),
       finalUrl: z.string().nullable(),
       componentCount: z.number(),
     }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    async handler(args) {
+      const db = deps.db;
       try {
-        const partial = await stageFetchHomepage(args.target, dnsResolver(ctx));
+        const partial = await stageFetchHomepage(args.target, deps.resolveDns);
         if (partial.faviconData) {
-          try {
-            const bytes = Uint8Array.from(atob(partial.faviconData.base64), (ch) => ch.charCodeAt(0));
-            const key = `favicon/${partial.target}-${Date.now()}`;
-            await ctx.blobs.put(key, bytes, { contentType: partial.faviconData.contentType });
-            partial.faviconUrl = await ctx.blobs.getUrl(key);
-          } catch { partial.faviconUrl = null; }
+          // Favicon disimpan inline sebagai data URL di laporan; tidak ada
+          // penyimpanan blob eksternal di versi mandiri.
+          partial.faviconUrl = `data:${partial.faviconData.contentType};base64,${partial.faviconData.base64}`;
           partial.faviconData = null;
         }
         const final = new URL(partial.finalUrl);
         if (final.protocol === "https:") {
           try {
-            const probe = await ctx.executePrivileged(privileged.tlsProbe, { hostname: final.hostname });
-            partial.tls = probe.tls;
-            if (!probe.tls) partial.notes.push("Sertifikat TLS tidak bisa diambil saat scan ini.");
+            partial.tls = await deps.tlsProbe(final.hostname);
+            if (!partial.tls) partial.notes.push("Sertifikat TLS tidak bisa diambil saat scan ini.");
           } catch {
             partial.notes.push("Sertifikat TLS tidak bisa diambil saat scan ini.");
           }
         }
+        const ownerToken = newShareToken();
         const [row] = await db
           .insert(schema.scans)
           .values({
@@ -210,27 +526,34 @@ export const Actions = {
             finalUrl: partial.finalUrl,
             status: "running",
             stage: "aset",
+            shareToken: newShareToken(),
+            ownerToken,
             partialJson: JSON.stringify(partial),
           })
           .returning();
         if (!row) throw new Error("insert scan gagal");
-        return { ok: true, scanId: row.id, error: null, finalUrl: partial.finalUrl, componentCount: partial.components.length };
+        return { ok: true, scanId: row.id, ownerToken, error: null, finalUrl: partial.finalUrl, componentCount: partial.components.length };
       } catch (e) {
-        return { ok: false, scanId: null, error: errorMessage(e), finalUrl: null, componentCount: 0 };
+        return { ok: false, scanId: null, ownerToken: null, error: errorMessage(e), finalUrl: null, componentCount: 0 };
       }
     },
   }),
 
   scanAssets: defineAction({
-    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, readme plugin, dan header theme WordPress.",
-    privileged: [privileged.dnsLookup],
-    request: z.object({ scanId: z.number().int().positive() }),
+    description: "Tahap 2 scan CELAH: kuatkan bukti versi dari banner file JS, readme plugin/theme/core WordPress, security.txt, dan beberapa halaman sitemap publik.",
+    request: z.object({
+      scanId: z.number().int().positive(),
+      ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
+    }),
     response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    async handler(args) {
+      const db = deps.db;
       try {
-        const { partial } = await loadPartial(ctx, args.scanId);
-        const updated = await stageCheckAssets(partial, dnsResolver(ctx));
+        const { row, partial } = await loadPartial(deps, args.scanId);
+        if (!row.ownerToken || row.ownerToken !== args.ownerToken) {
+          throw new ScanError("Sesi scan tidak valid. Mulai scan baru.");
+        }
+        const updated = await stageCheckAssets(partial, deps.resolveDns);
         await db
           .update(schema.scans)
           .set({ stage: "cve", partialJson: JSON.stringify(updated) })
@@ -243,18 +566,25 @@ export const Actions = {
   }),
 
   scanFinish: defineAction({
-    description: "Tahap 3 scan CELAH: cocokkan komponen berversi ke CVE OSV, perkaya KEV dan EPSS, simpan laporan.",
-    request: z.object({ scanId: z.number().int().positive() }),
+    description: "Tahap 3 scan CELAH: cocokkan komponen berversi ke CVE OSV dan advisory WPVulnerability (WordPress/PHP/nginx/Apache), perkaya KEV dan EPSS, simpan laporan.",
+    request: z.object({
+      scanId: z.number().int().positive(),
+      ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
+    }),
     response: z.object({
       ok: z.boolean(),
       error: z.string().nullable(),
       result: resultSchema.nullable(),
+      shareToken: z.string().nullable(),
     }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
+    async handler(args) {
+      const db = deps.db;
       try {
-        const { partial } = await loadPartial(ctx, args.scanId);
-        const kev = await kevCached(ctx);
+        const { row, partial } = await loadPartial(deps, args.scanId);
+        if (!row.ownerToken || row.ownerToken !== args.ownerToken) {
+          throw new ScanError("Sesi scan tidak valid. Mulai scan baru.");
+        }
+        const kev = await kevCached(deps);
         const result: ScanResult = await stageMatchCves(partial, kev);
         await db
           .update(schema.scans)
@@ -269,75 +599,302 @@ export const Actions = {
             finishedAt: new Date(),
           })
           .where(eq(schema.scans.id, args.scanId));
-        ctx.invalidateQueries();
-        return { ok: true, error: null, result };
+        
+        const shareToken = await ensureShareToken(deps, row);
+        return { ok: true, error: null, result, shareToken };
       } catch (e) {
-        return { ok: false, error: errorMessage(e), result: null };
+        return { ok: false, error: errorMessage(e), result: null, shareToken: null };
       }
     },
   }),
 
-  listScans: defineAction({
-    description: "Daftar riwayat scan CELAH terakhir beserta vonisnya.",
-    request: z.object({ limit: z.number().int().positive().max(50).default(15) }),
-    response: z.object({ scans: z.array(scanSummarySchema) }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const rows = await db
+  getScanByToken: defineAction({
+    description: "Buka satu laporan CELAH lewat token link berbagi acak, tanpa login. Token salah atau tidak ada mengembalikan null tanpa membocorkan laporan lain.",
+    request: z.object({ token: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/) }),
+    response: z.object({
+      result: resultSchema.nullable(),
+      shareToken: z.string().nullable(),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      const [row] = await db
         .select()
         .from(schema.scans)
-        .where(eq(schema.scans.status, "done"))
-        .orderBy(desc(schema.scans.id))
-        .limit(args.limit);
+        .where(eq(schema.scans.shareToken, args.token));
+      if (!row?.resultJson || row.status !== "done") {
+        return { result: null, shareToken: null };
+      }
       return {
-        scans: rows.map((r) => {
-          let kevCount = 0;
-          let componentCount = 0;
-          let faviconUrl: string | null = null;
-          try {
-            const parsed = r.resultJson ? (JSON.parse(r.resultJson) as Partial<ScanResult>) : null;
-            kevCount = parsed?.findings?.filter((f) => f.kev).length ?? 0;
-            componentCount = parsed?.components?.length ?? 0;
-            // Favicon laporan lama berupa URL remote tidak dirender lagi.
-            faviconUrl = parsed?.faviconUrl && !/^https?:\/\//i.test(parsed.faviconUrl) ? parsed.faviconUrl : null;
-          } catch { /* ringkasan tetap tampil tanpa hitungan detail */ }
-          return {
-            id: r.id,
-            target: r.target,
-            verdict: r.verdict,
-            dangerCount: r.dangerCount,
-            possibleCount: r.possibleCount,
-            kevCount,
-            componentCount,
-            faviconUrl,
-            createdAt: r.createdAt.toISOString(),
-          };
-        }),
+        result: normalizeResult(JSON.parse(row.resultJson) as ScanResult),
+        shareToken: row.shareToken,
       };
     },
   }),
 
-  getScan: defineAction({
-    description: "Ambil laporan lengkap satu scan CELAH dari riwayat.",
-    request: z.object({ scanId: z.number().int().positive() }),
-    response: z.object({ result: resultSchema.nullable() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      const [row] = await db.select().from(schema.scans).where(eq(schema.scans.id, args.scanId));
-      if (!row?.resultJson) return { result: null };
-      return { result: normalizeResult(JSON.parse(row.resultJson) as ScanResult) };
-    },
-  }),
-
   deleteScan: defineAction({
-    description: "Hapus satu laporan scan CELAH dari riwayat.",
-    request: z.object({ scanId: z.number().int().positive() }),
+    description: "Hapus satu laporan scan CELAH; hanya pemegang token pemilik (bukan token link berbagi) yang bisa menghapusnya.",
+    request: z.object({ ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/) }),
     response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args) {
-      const db = ctx.db<typeof schema>();
-      await db.delete(schema.scans).where(eq(schema.scans.id, args.scanId));
-      ctx.invalidateQueries();
+    async handler(args) {
+      const db = deps.db;
+      await db.delete(schema.scans).where(eq(schema.scans.ownerToken, args.ownerToken));
+      
       return { ok: true };
     },
   }),
-} satisfies ActionsModule;
+
+  createMonitor: defineAction({
+    description: "Mulai pantau domain dari laporan scan ber-token tanpa login: simpan stack dan temuan sebagai baseline, webhook alert opsional, kembalikan token pemilik rahasia.",
+    request: z.object({
+      shareToken: tokenSchema,
+      ownerToken: tokenSchema.nullable().optional(),
+      webhookUrl: webhookSchema,
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      existed: z.boolean(),
+      ownerToken: z.string().nullable(),
+      monitor: monitorSummarySchema.nullable(),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      try {
+        const [scan] = await db
+          .select()
+          .from(schema.scans)
+          .where(eq(schema.scans.shareToken, args.shareToken));
+        if (!scan?.resultJson || scan.status !== "done") {
+          throw new ScanError("Laporan scan tidak ditemukan. Scan dulu, lalu pantau dari laporannya.");
+        }
+        const result = normalizeResult(JSON.parse(scan.resultJson) as ScanResult);
+        const webhookUrl = args.webhookUrl?.trim() ? args.webhookUrl.trim() : null;
+        if (webhookUrl) await validateWebhookUrl(webhookUrl, deps.resolveDns);
+        const ownerToken = args.ownerToken ?? newShareToken();
+        const existing = await db
+          .select()
+          .from(schema.monitors)
+          .where(eq(schema.monitors.ownerToken, ownerToken));
+        const duplicate = existing.find((m) => m.target === result.target);
+        if (duplicate) {
+          let row = duplicate;
+          if (webhookUrl && webhookUrl !== duplicate.webhookUrl) {
+            const [updated] = await db
+              .update(schema.monitors)
+              .set({ webhookUrl, updatedAt: new Date() })
+              .where(eq(schema.monitors.id, duplicate.id))
+              .returning();
+            if (updated) row = updated;
+          }
+          return { ok: true, error: null, existed: true, ownerToken, monitor: monitorSummary(row) };
+        }
+        if (existing.length >= MAX_MONITORS_PER_OWNER) {
+          throw new ScanError(`Batas ${MAX_MONITORS_PER_OWNER} domain per token pemilik tercapai. Berhenti memantau salah satu dulu.`);
+        }
+        const baseline: MonitorBaseline = {
+          result,
+          findingIds: result.findings.map((f) => f.id),
+          kevIds: result.findings.filter((f) => f.kev).map((f) => f.id),
+        };
+        const now = new Date();
+        const [row] = await db
+          .insert(schema.monitors)
+          .values({
+            target: result.target,
+            ownerToken,
+            webhookUrl,
+            baselineJson: JSON.stringify(baseline),
+            lastVerdict: result.verdict,
+            totalNewCount: 0,
+            lastCheckedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+        if (!row) throw new Error("insert monitor gagal");
+        
+        return { ok: true, error: null, existed: false, ownerToken, monitor: monitorSummary(row) };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e), existed: false, ownerToken: null, monitor: null };
+      }
+    },
+  }),
+
+  listMonitors: defineAction({
+    description: "Daftar domain pantauan milik satu token pemilik rahasia, tanpa login; token lain tidak melihat apa pun.",
+    request: z.object({ ownerToken: tokenSchema }),
+    response: z.object({ monitors: z.array(monitorSummarySchema) }),
+    async handler(args) {
+      const db = deps.db;
+      const rows = await db
+        .select()
+        .from(schema.monitors)
+        .where(eq(schema.monitors.ownerToken, args.ownerToken))
+        .orderBy(desc(schema.monitors.createdAt));
+      return { monitors: rows.map(monitorSummary) };
+    },
+  }),
+
+  updateMonitorWebhook: defineAction({
+    description: "Ubah atau hapus webhook alert satu pantauan; wajib token pemilik, webhook baru wajib HTTPS publik tervalidasi anti-SSRF.",
+    request: z.object({ ownerToken: tokenSchema, monitorId: z.number().int().positive(), webhookUrl: webhookSchema }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      monitor: monitorSummarySchema.nullable(),
+    }),
+    async handler(args) {
+      const db = deps.db;
+      try {
+        const row = await loadOwnedMonitor(deps, args.ownerToken, args.monitorId);
+        const webhookUrl = args.webhookUrl?.trim() ? args.webhookUrl.trim() : null;
+        if (webhookUrl) await validateWebhookUrl(webhookUrl, deps.resolveDns);
+        const [updated] = await db
+          .update(schema.monitors)
+          .set({ webhookUrl, updatedAt: new Date() })
+          .where(eq(schema.monitors.id, row.id))
+          .returning();
+        
+        return { ok: true, error: null, monitor: updated ? monitorSummary(updated) : null };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e), monitor: null };
+      }
+    },
+  }),
+
+  deleteMonitor: defineAction({
+    description: "Berhenti memantau satu domain; wajib token pemilik pantauan itu.",
+    request: z.object({ ownerToken: tokenSchema, monitorId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+    async handler(args) {
+      const db = deps.db;
+      try {
+        const row = await loadOwnedMonitor(deps, args.ownerToken, args.monitorId);
+        await db.delete(schema.monitors).where(eq(schema.monitors.id, row.id));
+        
+        return { ok: true, error: null };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e) };
+      }
+    },
+  }),
+
+  checkMonitorNow: defineAction({
+    description: "Periksa satu pantauan sekarang: cocokkan ulang stack tersimpan ke advisory, alert webhook hanya bila ada CVE baru; wajib token pemilik dan dibatasi cooldown.",
+    request: z.object({ ownerToken: tokenSchema, monitorId: z.number().int().positive() }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      newFindings: z.array(alertFindingSchema),
+      webhookStatus: z.enum(["terkirim", "gagal", "tanpa-webhook", "tidak-ada-baru"]).nullable(),
+      webhookError: z.string().nullable(),
+      incomplete: z.boolean(),
+      reportShareToken: z.string().nullable(),
+      checkedAt: z.string().nullable(),
+      monitor: monitorSummarySchema.nullable(),
+    }),
+    async handler(args) {
+      try {
+        const row = await loadOwnedMonitor(deps, args.ownerToken, args.monitorId);
+        if (row.lastManualCheckAt && Date.now() - row.lastManualCheckAt.getTime() < MANUAL_CHECK_COOLDOWN_MS) {
+          const waitMin = Math.ceil((MANUAL_CHECK_COOLDOWN_MS - (Date.now() - row.lastManualCheckAt.getTime())) / 60000);
+          throw new ScanError(`Pemeriksaan manual dibatasi. Coba lagi dalam ±${waitMin} menit; pemeriksaan berkala harian tetap jalan.`);
+        }
+        const outcome = await performMonitorCheck(deps, row, true);
+        const fresh = await loadOwnedMonitor(deps, args.ownerToken, args.monitorId);
+        return {
+          ok: true,
+          error: null,
+          newFindings: outcome.newFindings,
+          webhookStatus: outcome.webhookStatus,
+          webhookError: outcome.webhookError,
+          incomplete: outcome.incomplete,
+          reportShareToken: outcome.reportShareToken,
+          checkedAt: outcome.checkedAt,
+          monitor: monitorSummary(fresh),
+        };
+      } catch (e) {
+        return {
+          ok: false,
+          error: errorMessage(e),
+          newFindings: [],
+          webhookStatus: null,
+          webhookError: null,
+          incomplete: false,
+          reportShareToken: null,
+          checkedAt: null,
+          monitor: null,
+        };
+      }
+    },
+  }),
+
+  testMonitorWebhook: defineAction({
+    description: "Kirim satu payload uji ke webhook pantauan milik sendiri agar pemilik bisa membuktikan kanal alert-nya bekerja; wajib token pemilik.",
+    request: z.object({ ownerToken: tokenSchema, monitorId: z.number().int().positive() }),
+    response: z.object({ ok: z.boolean(), error: z.string().nullable(), status: z.number().nullable() }),
+    async handler(args) {
+      try {
+        const row = await loadOwnedMonitor(deps, args.ownerToken, args.monitorId);
+        if (!row.webhookUrl) throw new ScanError("Pantauan ini belum punya webhook. Isi webhook dulu.");
+        const sent = await sendWebhookAlert(
+          row.webhookUrl,
+          {
+            event: "celah.webhook_uji",
+            domain: row.target,
+            checked_at: new Date().toISOString(),
+            message: "Uji webhook CELAH: kanal alert pantauan domain ini terhubung. Alert CVE baru akan datang dengan event celah.cve_baru.",
+          },
+          deps.resolveDns,
+        );
+        return { ok: sent.ok, error: sent.error, status: sent.status };
+      } catch (e) {
+        return { ok: false, error: errorMessage(e), status: null };
+      }
+    },
+  }),
+
+  refreshMonitors: defineAction({
+    description: "Pemeriksaan berkala harian semua pantauan: cocokkan ulang stack tersimpan ke advisory dan kirim webhook hanya bila ada CVE baru; pantauan yang baru diperiksa dilewati.",
+    request: z.object({}),
+    response: z.object({
+      checked: z.number(),
+      skipped: z.number(),
+      alerts: z.number(),
+      newCveCount: z.number(),
+    }),
+    async handler() {
+      const db = deps.db;
+      const rows = await db
+        .select()
+        .from(schema.monitors)
+        .orderBy(asc(schema.monitors.lastCheckedAt))
+        .limit(50);
+      let checked = 0;
+      let skipped = 0;
+      let alerts = 0;
+      let newCveCount = 0;
+      for (const row of rows) {
+        if (row.lastCheckedAt && Date.now() - row.lastCheckedAt.getTime() < REFRESH_MIN_AGE_MS) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          const outcome = await performMonitorCheck(deps, row, false);
+          checked += 1;
+          if (outcome.newFindings.length > 0) {
+            alerts += 1;
+            newCveCount += outcome.newFindings.length;
+          }
+        } catch {
+          skipped += 1;
+        }
+      }
+      return { checked, skipped, alerts, newCveCount };
+    },
+  }),
+  };
+}
+
+export type Actions = ReturnType<typeof createActions>;
+export type ActionName = keyof Actions;

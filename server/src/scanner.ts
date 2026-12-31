@@ -13,9 +13,14 @@ export interface Component {
   npmPackage: string | null;
   note: string | null;
   checkedCve: boolean;
+  // Slug WordPress.org untuk plugin/theme; dipakai pencocokan advisory.
+  slug?: string | null;
+  // Keterangan end-of-life / status dukungan dari sumber advisory, bila ada.
+  eol?: string | null;
 }
 
 export interface Finding {
+  id: string;
   component: string;
   version: string;
   cveId: string;
@@ -57,6 +62,19 @@ export interface ThirdPartyScript {
   example: string;
 }
 
+export interface SecurityTxt {
+  present: boolean;
+  url: string | null;
+  contact: string | null;
+  expires: string | null;
+}
+
+export interface SitemapInfo {
+  present: boolean;
+  url: string | null;
+  pagesChecked: string[];
+}
+
 export interface ScanResult {
   target: string;
   finalUrl: string;
@@ -72,6 +90,8 @@ export interface ScanResult {
   securityHeaders: SecurityHeader[];
   tls: TlsInfo | null;
   thirdPartyScripts: ThirdPartyScript[];
+  securityTxt: SecurityTxt | null;
+  sitemap: SitemapInfo | null;
   verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
   findings: Finding[];
   components: Component[];
@@ -96,20 +116,23 @@ export interface PartialScan {
   securityHeaders: SecurityHeader[];
   tls: TlsInfo | null;
   thirdPartyScripts: ThirdPartyScript[];
+  securityTxt: SecurityTxt | null;
+  sitemap: SitemapInfo | null;
   components: Component[];
   assetChecks: AssetCheck[];
+  wpEvidence: { version: string; source: string }[];
   notes: string[];
 }
 
 export interface AssetCheck {
-  type: "js-banner" | "css-banner" | "wp-readme" | "wp-theme-css" | "wp-json";
+  type: "js-banner" | "css-banner" | "wp-readme" | "wp-theme-css" | "wp-json" | "wp-core-readme" | "wp-feed";
   url: string;
   componentName: string;
 }
 
 export class ScanError extends Error {}
 
-const UA = "CELAH prototype";
+const UA = "CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)";
 const VERSION_RX = /\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?/;
 
 // ---------- Validasi target (anti-SSRF) ----------
@@ -134,9 +157,13 @@ function isPrivateIpv4(ip: string, allowProxyPlaceholder: boolean): boolean {
   if (a === 198 && b === 51 && c === 100) return true;
   if (a === 203 && b === 0 && c === 113) return true;
   if (a >= 224) return true;
-  // 198.18.0.0/15: placeholder DNS proxy egress di lingkungan runtime;
-  // bukan target privat nyata, tapi IP literal di rentang ini tetap ditolak.
-  if (a === 198 && (b === 18 || b === 19)) return !allowProxyPlaceholder;
+  // 198.18.0.0/15 adalah rentang benchmarking, bukan publik: ditolak.
+  // Pengecualian hanya bila operator menyalakan
+  // CELAH_ALLOW_PROXY_PLACEHOLDER=1 di lingkungan yang DNS-nya memang
+  // memberi placeholder proxy egress (bukan untuk deploy publik biasa).
+  if (a === 198 && (b === 18 || b === 19)) {
+    return !(allowProxyPlaceholder && process.env.CELAH_ALLOW_PROXY_PLACEHOLDER === "1");
+  }
   if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
   return false;
 }
@@ -410,7 +437,7 @@ function libMatchesPath(def: LibDef, pathLower: string): { token: string; versio
   return null;
 }
 
-const NO_CVE_NOTE = (name: string) => `Pencocokan CVE ${name} belum tersedia di prototype ini.`;
+const NO_CVE_NOTE = (name: string) => `Sumber advisory CVE ${name} belum tersedia di CELAH; belum terverifikasi, bukan aman.`;
 const NO_VERSION_NOTE = "Versi tidak terekspos dari permukaan publik; CVE tidak diklaim.";
 
 function upsertComponent(list: Component[], comp: Component): void {
@@ -424,9 +451,13 @@ function upsertComponent(list: Component[], comp: Component): void {
     (c.versionConfidence === "kuat" ? 4 : c.versionConfidence === "sedang" ? 2 : 0) + (c.version ? 1 : 0);
   if (rank(comp) > rank(existing)) {
     const npmPackage = comp.npmPackage ?? existing.npmPackage;
-    Object.assign(existing, comp, { npmPackage });
-  } else if (!existing.npmPackage && comp.npmPackage) {
-    existing.npmPackage = comp.npmPackage;
+    const slug = comp.slug ?? existing.slug ?? null;
+    const eol = comp.eol ?? existing.eol ?? null;
+    Object.assign(existing, comp, { npmPackage, slug, eol });
+  } else {
+    if (!existing.npmPackage && comp.npmPackage) existing.npmPackage = comp.npmPackage;
+    if (!existing.slug && comp.slug) existing.slug = comp.slug;
+    if (!existing.eol && comp.eol) existing.eol = comp.eol;
   }
 }
 
@@ -444,7 +475,52 @@ const SECURITY_HEADERS = [
   "x-frame-options",
   "referrer-policy",
   "permissions-policy",
+  "cross-origin-opener-policy",
+  "cross-origin-embedder-policy",
 ] as const;
+
+// Marker khas di HTML: atribut/global yang hanya ditulis framework itu.
+// Substring pendek/nama vendor polos tidak dipakai; semua pola di bawah
+// adalah string khas yang panjang.
+const HTML_MARKERS: {
+  rx: RegExp; name: string; kind: Component["kind"]; npm: string | null;
+  evidence: string; versionGroup?: boolean;
+}[] = [
+  { rx: /ng-version=["'](\d+\.\d+\.\d+)["']/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut ng-version pada elemen root Angular", versionGroup: true },
+  { rx: /_nghost-[a-z0-9-]+/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut _nghost- khas Angular di DOM" },
+  { rx: /\bng-app=/, name: "AngularJS", kind: "framework", npm: "angular", evidence: "Atribut ng-app khas AngularJS" },
+  { rx: /data-reactroot|data-reactid=/, name: "React", kind: "framework", npm: "react", evidence: "Atribut data-reactroot/data-reactid khas React" },
+  { rx: /data-v-app/, name: "Vue", kind: "framework", npm: "vue", evidence: "Atribut data-v-app khas mount Vue 3" },
+  { rx: /window\.__NUXT__|__NUXT__\s*=|data-n-head/, name: "Nuxt", kind: "framework", npm: "nuxt", evidence: "Global __NUXT__/data-n-head khas Nuxt" },
+  { rx: /__NEXT_DATA__|self\.__next_f/, name: "Next.js", kind: "framework", npm: "next", evidence: "Global __NEXT_DATA__/__next_f khas Next.js" },
+  { rx: /data-sveltekit/, name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit", evidence: "Atribut data-sveltekit khas SvelteKit" },
+  { rx: /data-svelte-h/, name: "Svelte", kind: "framework", npm: "svelte", evidence: "Atribut data-svelte-h khas Svelte" },
+  { rx: /<astro-island|data-astro-cid/, name: "Astro", kind: "framework", npm: "astro", evidence: "Elemen <astro-island>/data-astro-cid khas Astro" },
+  { rx: /id=["']___gatsby["']/, name: "Gatsby", kind: "framework", npm: "gatsby", evidence: "Elemen #___gatsby khas Gatsby" },
+  { rx: /__remixContext|__remixManifest/, name: "Remix", kind: "framework", npm: "@remix-run/react", evidence: "Global __remixContext khas Remix" },
+  { rx: /class=["'][^"']*\bember-(view|application)\b/, name: "Ember", kind: "framework", npm: "ember-source", evidence: "Class ember-view/ember-application khas Ember" },
+  { rx: /\bx-data=/, name: "Alpine.js", kind: "framework", npm: "alpinejs", evidence: "Atribut x-data khas Alpine.js" },
+  { rx: /\bhx-(get|post|put|patch|delete|trigger)=/, name: "HTMX", kind: "framework", npm: "htmx.org", evidence: "Atribut hx-* khas HTMX" },
+  { rx: /q:version=["'](\d+\.\d+\.\d+)["']/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:version pada container Qwik", versionGroup: true },
+  { rx: /q:container/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:container khas Qwik" },
+  { rx: /_\$HY\s*=/, name: "Solid", kind: "framework", npm: "solid-js", evidence: "Global _$HY khas hidrasi Solid" },
+  { rx: /__REDUX_DEVTOOLS/, name: "Redux", kind: "library", npm: "redux", evidence: "Global __REDUX_DEVTOOLS khas Redux" },
+  { rx: /--tw-(translate|rotate|scale|shadow|ring|backdrop)-/, name: "Tailwind CSS", kind: "library", npm: "tailwindcss", evidence: "Variabel CSS --tw-* khas output Tailwind CSS" },
+  { rx: /class=["'][^"']*\bfa-(solid|regular|brands)\s+fa-/, name: "Font Awesome", kind: "library", npm: "@fortawesome/fontawesome-free", evidence: "Class ikon fa-solid/fa-brands khas Font Awesome" },
+  { rx: /webpackChunk|__webpack_require__|webpackJsonp/, name: "Webpack", kind: "build", npm: null, evidence: "Global webpackChunk/__webpack_require__ khas bundle Webpack" },
+  { rx: /parcelRequire/, name: "Parcel", kind: "build", npm: null, evidence: "Global parcelRequire khas bundle Parcel" },
+  { rx: /\/@vite\/client/, name: "Vite", kind: "build", npm: null, evidence: "Client HMR /@vite/client khas Vite" },
+  { rx: /drupalSettings|data-drupal-selector/, name: "Drupal", kind: "cms", npm: null, evidence: "drupalSettings/data-drupal-selector khas Drupal" },
+  { rx: /[?&]option=com_[a-z]+/, name: "Joomla", kind: "cms", npm: null, evidence: "Parameter option=com_* khas Joomla" },
+  { rx: /Mage\.Cookies|Magento_[A-Za-z]+/, name: "Magento", kind: "cms", npm: null, evidence: "Global Mage.Cookies/modul Magento_* khas Magento" },
+  { rx: /Shopify\.theme|myshopify\.com/, name: "Shopify", kind: "cms", npm: null, evidence: "Global Shopify.theme/domain myshopify.com khas Shopify" },
+  { rx: /name=["']csrfmiddlewaretoken["']/, name: "Django", kind: "framework", npm: null, evidence: "Field csrfmiddlewaretoken khas Django" },
+  { rx: /name=["']csrf-param["']\s+content=["']authenticity_token["']/, name: "Ruby on Rails", kind: "framework", npm: null, evidence: "Meta csrf-param authenticity_token khas Ruby on Rails" },
+  { rx: /name=["']__VIEWSTATE["']/, name: "ASP.NET", kind: "framework", npm: null, evidence: "Field __VIEWSTATE khas ASP.NET Web Forms" },
+  { rx: /class=["'][^"']*\bsf-toolbar\b|\/_wdt\//, name: "Symfony", kind: "framework", npm: null, evidence: "Toolbar profiler sf-toolbar/_wdt khas Symfony" },
+  { rx: /YII_CSRF_TOKEN|\/yii\.js(\?|["'])/, name: "Yii", kind: "framework", npm: null, evidence: "Token YII_CSRF_TOKEN/aset yii.js khas Yii" },
+  { rx: /id=["']__docusaurus["']/, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core", evidence: "Elemen #__docusaurus khas Docusaurus" },
+];
 
 export async function stageFetchHomepage(targetInput: string, resolve: DnsResolver): Promise<PartialScan> {
   const startedAtMs = Date.now();
@@ -484,28 +560,44 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   }
   const securityHeaders: SecurityHeader[] = SECURITY_HEADERS.map((name) => {
     const value = page.headers.get(name);
+    if (name === "x-frame-options" && !value) {
+      // frame-ancestors di CSP adalah pengganti modern X-Frame-Options.
+      const fa = page.headers.get("content-security-policy")?.match(/frame-ancestors[^;]*/i)?.[0];
+      if (fa) return { name, present: true, value: `${fa.trim()} (dari CSP)`.slice(0, 220) };
+    }
     return { name, present: value !== null, value: value ? value.slice(0, 220) : null };
   });
   const components: Component[] = [];
   const assetChecks: AssetCheck[] = [];
   const notes: string[] = [];
+  const wpEvidence: PartialScan["wpEvidence"] = [];
 
   // Header server / runtime
   const server = page.headers.get("server");
   if (server && !/^cloudflare$/i.test(server.trim())) {
     const m = server.match(/^([A-Za-z][\w.-]*?)(?:\/(\d+\.\d+(?:\.\d+)?))?(?:\s|$)/);
-    const name = m?.[1] ?? server;
+    const rawName = (m?.[1] ?? server).toLowerCase();
     const version = m?.[2] ?? null;
+    // Nama kanonis server yang dikenal; nginx/Apache dicocokkan advisory-nya
+    // (WPVulnerability), IIS/LiteSpeed/OpenResty belum ada sumbernya.
+    const canonical: Record<string, string> = {
+      nginx: "Nginx", apache: "Apache", "microsoft-iis": "Microsoft IIS",
+      litespeed: "LiteSpeed", openresty: "OpenResty",
+    };
+    const name = canonical[rawName] ?? prettySlug(rawName);
+    const matchable = rawName === "nginx" || rawName === "apache";
     upsertComponent(components, {
-      name: prettySlug(name.toLowerCase()),
+      name,
       kind: "server",
       version,
       versionConfidence: version ? "sedang" : "tidak diketahui",
       evidence: `Header Server: ${server}`,
       npmPackage: null,
-      note: version
-        ? "Versi dari banner server saja; patch backport distro bisa membuat CVE tidak berlaku, jadi tidak diklaim terkonfirmasi."
-        : "Banner tidak menyebut versi.",
+      note: !version
+        ? "Banner tidak menyebut versi."
+        : matchable
+          ? "Versi dari banner server saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi."
+          : `Sumber advisory CVE ${name} belum tersedia di CELAH; banner saja tidak cukup untuk vonis, belum terverifikasi.`,
       checkedCve: false,
     });
   }
@@ -540,7 +632,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         versionConfidence: "sedang",
         evidence: `Header X-Powered-By: ${poweredBy}`,
         npmPackage: null,
-        note: "Versi dari header saja; pencocokan CVE PHP belum tersedia di prototype ini.",
+        note: "Versi dari header saja; patch backport distro bisa membuat CVE tidak berlaku, jadi maksimal Kemungkinan, tidak pernah Terkonfirmasi.",
         checkedCve: false,
       });
     } else if (known) {
@@ -557,7 +649,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       });
     } else {
       upsertComponent(components, {
-        name: poweredBy.split("/")[0] ?? poweredBy,
+        name: poweredBy.split(/[<(/]/)[0]?.trim() || poweredBy,
         kind: "runtime",
         version: poweredBy.match(VERSION_RX)?.[0] ?? null,
         versionConfidence: "sedang",
@@ -668,7 +760,10 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     const known = knownGen.find((k) => k.rx.test(generator.trim()));
     const genVersion = generator.match(/\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/)?.[0] ?? null;
     if (known) {
-      if (known.name === "WordPress") wordpressSeen = true;
+      if (known.name === "WordPress") {
+        wordpressSeen = true;
+        if (genVersion) wpEvidence.push({ version: genVersion, source: "meta generator" });
+      }
       upsertComponent(components, {
         name: known.name,
         kind: known.kind,
@@ -676,7 +771,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         versionConfidence: genVersion ? "sedang" : "tidak diketahui",
         evidence: `Meta generator: ${generator}`,
         npmPackage: known.npm,
-        note: genVersion && !known.npm ? NO_CVE_NOTE(known.name) : genVersion ? null : NO_VERSION_NOTE,
+        note: genVersion && !known.npm && known.name !== "WordPress" ? NO_CVE_NOTE(known.name) : genVersion ? null : NO_VERSION_NOTE,
         checkedCve: false,
       });
     } else {
@@ -741,6 +836,9 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     if (path.includes("/wp-includes/") || path.includes("/wp-content/")) {
       wordpressSeen = true;
       if (verClean && path.includes("/wp-includes/")) {
+        if (!wpEvidence.some((e) => e.source === "query versi aset inti")) {
+          wpEvidence.push({ version: verClean, source: "query versi aset inti" });
+        }
         upsertComponent(components, {
           name: "WordPress",
           kind: "cms",
@@ -748,7 +846,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
           versionConfidence: "sedang",
           evidence: `Query versi aset inti: ${path}?ver=${verClean}`,
           npmPackage: null,
-          note: "Pencocokan CVE WordPress belum tersedia di prototype ini.",
+          note: null,
           checkedCve: false,
         });
       }
@@ -840,49 +938,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     }
   }
 
-  // Marker khas di HTML: atribut/global yang hanya ditulis framework itu.
-  // Substring pendek/nama vendor polos tidak dipakai; semua pola di bawah
-  // adalah string khas yang panjang.
-  const htmlMarkers: {
-    rx: RegExp; name: string; kind: Component["kind"]; npm: string | null;
-    evidence: string; versionGroup?: boolean;
-  }[] = [
-    { rx: /ng-version=["'](\d+\.\d+\.\d+)["']/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut ng-version pada elemen root Angular", versionGroup: true },
-    { rx: /_nghost-[a-z0-9-]+/, name: "Angular", kind: "framework", npm: "@angular/core", evidence: "Atribut _nghost- khas Angular di DOM" },
-    { rx: /\bng-app=/, name: "AngularJS", kind: "framework", npm: "angular", evidence: "Atribut ng-app khas AngularJS" },
-    { rx: /data-reactroot|data-reactid=/, name: "React", kind: "framework", npm: "react", evidence: "Atribut data-reactroot/data-reactid khas React" },
-    { rx: /data-v-app/, name: "Vue", kind: "framework", npm: "vue", evidence: "Atribut data-v-app khas mount Vue 3" },
-    { rx: /window\.__NUXT__|__NUXT__\s*=|data-n-head/, name: "Nuxt", kind: "framework", npm: "nuxt", evidence: "Global __NUXT__/data-n-head khas Nuxt" },
-    { rx: /__NEXT_DATA__|self\.__next_f/, name: "Next.js", kind: "framework", npm: "next", evidence: "Global __NEXT_DATA__/__next_f khas Next.js" },
-    { rx: /data-sveltekit/, name: "SvelteKit", kind: "framework", npm: "@sveltejs/kit", evidence: "Atribut data-sveltekit khas SvelteKit" },
-    { rx: /data-svelte-h/, name: "Svelte", kind: "framework", npm: "svelte", evidence: "Atribut data-svelte-h khas Svelte" },
-    { rx: /<astro-island|data-astro-cid/, name: "Astro", kind: "framework", npm: "astro", evidence: "Elemen <astro-island>/data-astro-cid khas Astro" },
-    { rx: /id=["']___gatsby["']/, name: "Gatsby", kind: "framework", npm: "gatsby", evidence: "Elemen #___gatsby khas Gatsby" },
-    { rx: /__remixContext|__remixManifest/, name: "Remix", kind: "framework", npm: "@remix-run/react", evidence: "Global __remixContext khas Remix" },
-    { rx: /class=["'][^"']*\bember-(view|application)\b/, name: "Ember", kind: "framework", npm: "ember-source", evidence: "Class ember-view/ember-application khas Ember" },
-    { rx: /\bx-data=/, name: "Alpine.js", kind: "framework", npm: "alpinejs", evidence: "Atribut x-data khas Alpine.js" },
-    { rx: /\bhx-(get|post|put|patch|delete|trigger)=/, name: "HTMX", kind: "framework", npm: "htmx.org", evidence: "Atribut hx-* khas HTMX" },
-    { rx: /q:version=["'](\d+\.\d+\.\d+)["']/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:version pada container Qwik", versionGroup: true },
-    { rx: /q:container/, name: "Qwik", kind: "framework", npm: "@builder.io/qwik", evidence: "Atribut q:container khas Qwik" },
-    { rx: /_\$HY\s*=/, name: "Solid", kind: "framework", npm: "solid-js", evidence: "Global _$HY khas hidrasi Solid" },
-    { rx: /__REDUX_DEVTOOLS/, name: "Redux", kind: "library", npm: "redux", evidence: "Global __REDUX_DEVTOOLS khas Redux" },
-    { rx: /--tw-(translate|rotate|scale|shadow|ring|backdrop)-/, name: "Tailwind CSS", kind: "library", npm: "tailwindcss", evidence: "Variabel CSS --tw-* khas output Tailwind CSS" },
-    { rx: /class=["'][^"']*\bfa-(solid|regular|brands)\s+fa-/, name: "Font Awesome", kind: "library", npm: "@fortawesome/fontawesome-free", evidence: "Class ikon fa-solid/fa-brands khas Font Awesome" },
-    { rx: /webpackChunk|__webpack_require__|webpackJsonp/, name: "Webpack", kind: "build", npm: null, evidence: "Global webpackChunk/__webpack_require__ khas bundle Webpack" },
-    { rx: /parcelRequire/, name: "Parcel", kind: "build", npm: null, evidence: "Global parcelRequire khas bundle Parcel" },
-    { rx: /\/@vite\/client/, name: "Vite", kind: "build", npm: null, evidence: "Client HMR /@vite/client khas Vite" },
-    { rx: /drupalSettings|data-drupal-selector/, name: "Drupal", kind: "cms", npm: null, evidence: "drupalSettings/data-drupal-selector khas Drupal" },
-    { rx: /[?&]option=com_[a-z]+/, name: "Joomla", kind: "cms", npm: null, evidence: "Parameter option=com_* khas Joomla" },
-    { rx: /Mage\.Cookies|Magento_[A-Za-z]+/, name: "Magento", kind: "cms", npm: null, evidence: "Global Mage.Cookies/modul Magento_* khas Magento" },
-    { rx: /Shopify\.theme|myshopify\.com/, name: "Shopify", kind: "cms", npm: null, evidence: "Global Shopify.theme/domain myshopify.com khas Shopify" },
-    { rx: /name=["']csrfmiddlewaretoken["']/, name: "Django", kind: "framework", npm: null, evidence: "Field csrfmiddlewaretoken khas Django" },
-    { rx: /name=["']csrf-param["']\s+content=["']authenticity_token["']/, name: "Ruby on Rails", kind: "framework", npm: null, evidence: "Meta csrf-param authenticity_token khas Ruby on Rails" },
-    { rx: /name=["']__VIEWSTATE["']/, name: "ASP.NET", kind: "framework", npm: null, evidence: "Field __VIEWSTATE khas ASP.NET Web Forms" },
-    { rx: /class=["'][^"']*\bsf-toolbar\b|\/_wdt\//, name: "Symfony", kind: "framework", npm: null, evidence: "Toolbar profiler sf-toolbar/_wdt khas Symfony" },
-    { rx: /YII_CSRF_TOKEN|\/yii\.js(\?|["'])/, name: "Yii", kind: "framework", npm: null, evidence: "Token YII_CSRF_TOKEN/aset yii.js khas Yii" },
-    { rx: /id=["']__docusaurus["']/, name: "Docusaurus", kind: "framework", npm: "@docusaurus/core", evidence: "Elemen #__docusaurus khas Docusaurus" },
-  ];
-  for (const marker of htmlMarkers) {
+  for (const marker of HTML_MARKERS) {
     const m = html.match(marker.rx);
     if (!m) continue;
     const version = marker.versionGroup ? (m[1] ?? null) : null;
@@ -931,7 +987,16 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
       note: "Versi core tidak terekspos; CVE tidak diklaim.",
       checkedCve: false,
     });
-    assetChecks.push({ type: "wp-json", url: new URL("/wp-json/", finalUrl).toString(), componentName: "WordPress" });
+  }
+  if (wordpressSeen) {
+    // readme.html publik menguatkan versi core; RSS generator dan /wp-json/
+    // hanya bila versi belum terbaca sama sekali.
+    assetChecks.push({ type: "wp-core-readme", url: new URL("/readme.html", finalUrl).toString(), componentName: "WordPress" });
+    const wpComp = components.find((c) => c.name === "WordPress");
+    if (!wpComp?.version) {
+      assetChecks.push({ type: "wp-feed", url: new URL("/feed/", finalUrl).toString(), componentName: "WordPress" });
+      assetChecks.push({ type: "wp-json", url: new URL("/wp-json/", finalUrl).toString(), componentName: "WordPress" });
+    }
   }
 
   for (const [slug, ver] of [...wpPlugins.entries()].slice(0, 12)) {
@@ -944,8 +1009,9 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         ? `Aset /wp-content/plugins/${slug}/ dengan ?ver=${ver}`
         : `Aset /wp-content/plugins/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
-      note: "Pencocokan CVE plugin WordPress belum tersedia di prototype ini.",
+      note: ver ? null : "Versi plugin tidak terbaca; CVE tidak diklaim.",
       checkedCve: false,
+      slug,
     });
     assetChecks.push({
       type: "wp-readme",
@@ -963,8 +1029,9 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
         ? `Aset /wp-content/themes/${slug}/ dengan ?ver=${ver}`
         : `Aset /wp-content/themes/${slug}/ tanpa versi terbaca`,
       npmPackage: null,
-      note: "Pencocokan CVE theme WordPress belum tersedia di prototype ini.",
+      note: ver ? null : "Versi theme tidak terbaca; CVE tidak diklaim.",
       checkedCve: false,
+      slug,
     });
     assetChecks.push({
       type: "wp-theme-css",
@@ -994,7 +1061,7 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
   // Prioritas bukti tahap 2: banner JS/CSS (menentukan CVE) dulu, lalu
   // readme/header WordPress; total dibatasi agar scan tetap cepat.
   const checkRank = (a: AssetCheck) =>
-    a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" ? 3 : 2;
+    a.type === "js-banner" ? 0 : a.type === "css-banner" ? 1 : a.type === "wp-json" || a.type === "wp-feed" ? 3 : 2;
   const trimmedChecks = [...assetChecks].sort((a, b) => checkRank(a) - checkRank(b)).slice(0, 24);
   return {
     target: target.hostname,
@@ -1014,17 +1081,18 @@ export async function stageFetchHomepage(targetInput: string, resolve: DnsResolv
     thirdPartyScripts: [...thirdParty.entries()].map(([host, info]) => ({
       host, count: info.count, sriCount: info.sri, example: info.example,
     })),
+    securityTxt: null,
+    sitemap: null,
     components,
     assetChecks: trimmedChecks,
+    wpEvidence,
     notes,
   };
 }
 
-// ---------- Fingerprint tahap 2: bukti versi dari aset ----------
+// ---------- Fingerprint tahap 2: bukti versi dari aset + scan lebih dalam ----------
 
-export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolver): Promise<PartialScan> {
-  const started = Date.now();
-  const checks = partial.assetChecks;
+async function runAssetChecks(partial: PartialScan, checks: AssetCheck[], resolve: DnsResolver): Promise<void> {
   await Promise.all(
     checks.map(async (check) => {
       const comp = partial.components.find((c) => c.name === check.componentName);
@@ -1071,6 +1139,7 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
             comp.version = m[1];
             comp.versionConfidence = "kuat";
             comp.evidence = `${url.pathname} → Stable tag: ${m[1]}`;
+            comp.note = null;
           }
         } else if (check.type === "wp-theme-css" && comp) {
           const m = res.body.slice(0, 8192).match(/^\s*Version:\s*(\d+\.\d+(?:\.\d+)?)/im);
@@ -1078,9 +1147,38 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
             comp.version = m[1];
             comp.versionConfidence = "kuat";
             comp.evidence = `Header ${url.pathname} → Version: ${m[1]}`;
+            comp.note = null;
+          }
+        } else if (check.type === "wp-core-readme" && comp) {
+          // readme.html bawaan WordPress mengumumkan versi core persis.
+          const m = res.body.slice(0, 65_536).match(/Version\s+(\d+\.\d+(?:\.\d+)?)/);
+          if (m?.[1] && /wordpress/i.test(res.body.slice(0, 65_536))) {
+            partial.wpEvidence.push({ version: m[1], source: "readme.html" });
+            if (!comp.version) {
+              comp.version = m[1];
+              comp.versionConfidence = "kuat";
+              comp.evidence = `/readme.html publik → Version ${m[1]}`;
+              comp.note = null;
+            } else if (comp.version === m[1]) {
+              comp.versionConfidence = "kuat";
+              comp.evidence = `${comp.evidence}; dikuatkan /readme.html → Version ${m[1]}`;
+            } else {
+              comp.note = `readme.html menyebut versi ${m[1]}, berbeda dari bukti lain (${comp.version}); versi belum dikuatkan.`;
+            }
+          }
+        } else if (check.type === "wp-feed" && comp) {
+          const m = res.body.slice(0, 131_072).match(/<generator>[^<]*[?&]v=(\d+\.\d+(?:\.\d+)?)/i);
+          if (m?.[1]) {
+            partial.wpEvidence.push({ version: m[1], source: "RSS generator" });
+            if (!comp.version) {
+              comp.version = m[1];
+              comp.versionConfidence = "sedang";
+              comp.evidence = `RSS /feed/ generator → WordPress ${m[1]}`;
+              comp.note = null;
+            }
           }
         } else if (check.type === "wp-json" && comp) {
-          if (res.body.includes('"namespaces"')) {
+          if (res.body.includes('"namespaces"') && !comp.version) {
             comp.evidence = "Endpoint publik /wp-json/ merespons; versi core tidak diumumkan di sana";
           }
         }
@@ -1089,7 +1187,267 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
       }
     }),
   );
+}
+
+// Fingerprint tambahan dari satu halaman publik lain (dari sitemap).
+// Hanya komponen/versi baru yang digabung; bukti menyebut halamannya.
+function fingerprintExtraPage(
+  partial: PartialScan,
+  html: string,
+  pageUrl: URL,
+): AssetCheck[] {
+  const prefix = `Halaman sitemap ${pageUrl.pathname} · `;
+  const checks: AssetCheck[] = [];
+  const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1]
+    ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']/i)?.[1];
+  if (generator && /^WordPress\b/i.test(generator.trim())) {
+    const v = generator.match(/\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?/)?.[0];
+    if (v) partial.wpEvidence.push({ version: v, source: "meta generator halaman sitemap" });
+  }
+  const wpPlugins = new Map<string, string | null>();
+  const wpThemes = new Map<string, string | null>();
+  const tagRx = /<(script|link)\b[^>]*>/gi;
+  let tagMatch: RegExpExecArray | null;
+  let seen = 0;
+  while ((tagMatch = tagRx.exec(html)) !== null && seen < 300) {
+    const tag = tagMatch[0];
+    const ref = tag.match(/\b(?:src|href)=["']([^"']+)["']/i)?.[1];
+    if (!ref || ref.startsWith("data:") || ref.startsWith("blob:")) continue;
+    let asset: URL;
+    try { asset = new URL(ref, pageUrl); } catch { continue; }
+    seen += 1;
+    const path = asset.pathname;
+    const ver = asset.searchParams.get("ver");
+    const verClean = ver && /^\d+\.\d+(\.\d+)?$/.test(ver) ? ver : null;
+    const plugin = path.match(/\/wp-content\/plugins\/([a-z0-9][a-z0-9-_]*)\//i);
+    if (plugin?.[1]) {
+      const slug = plugin[1].toLowerCase();
+      if (!wpPlugins.has(slug) || (verClean && !wpPlugins.get(slug))) wpPlugins.set(slug, verClean);
+      continue;
+    }
+    const theme = path.match(/\/wp-content\/themes\/([a-z0-9][a-z0-9-_]*)\//i);
+    if (theme?.[1]) {
+      const slug = theme[1].toLowerCase();
+      if (!wpThemes.has(slug) || (verClean && !wpThemes.get(slug))) wpThemes.set(slug, verClean);
+      continue;
+    }
+    if (path.includes("/wp-includes/") && verClean) {
+      if (!partial.wpEvidence.some((e) => e.source === "query versi aset inti halaman sitemap")) {
+        partial.wpEvidence.push({ version: verClean, source: "query versi aset inti halaman sitemap" });
+      }
+      upsertComponent(partial.components, {
+        name: "WordPress", kind: "cms", version: verClean, versionConfidence: "sedang",
+        evidence: `${prefix}query versi aset inti: ${path}?ver=${verClean}`,
+        npmPackage: null, note: null, checkedCve: false,
+      });
+      continue;
+    }
+    const isCss = tagMatch[1]!.toLowerCase() === "link" && /\.css($|\?)/i.test(path);
+    if (tagMatch[1]!.toLowerCase() !== "script" && !isCss) continue;
+    const pathLower = path.toLowerCase();
+    for (const lib of LIB_DEFS) {
+      if (isCss && !lib.cssOk) continue;
+      const m = libMatchesPath(lib, pathLower);
+      if (!m) continue;
+      const version = m.version ?? verClean;
+      upsertComponent(partial.components, {
+        name: lib.name, kind: lib.kind, version,
+        versionConfidence: version ? "sedang" : "tidak diketahui",
+        evidence: `${prefix}${isCss ? "stylesheet" : "script"} dimuat: ${asset.toString()}`,
+        npmPackage: lib.npm,
+        note: version ? "Versi dari nama/path file; dikuatkan dari banner file bila terbaca." : NO_VERSION_NOTE,
+        checkedCve: false,
+      });
+      const queued = checks.some((a) => a.type === "js-banner" && a.componentName === lib.name);
+      if (!queued && lib.bannerRx && checks.filter((a) => a.type === "js-banner").length < 6) {
+        checks.push({ type: "js-banner", url: asset.toString(), componentName: lib.name });
+      }
+      break;
+    }
+  }
+  for (const marker of HTML_MARKERS) {
+    const m = html.match(marker.rx);
+    if (!m) continue;
+    const version = marker.versionGroup ? (m[1] ?? null) : null;
+    upsertComponent(partial.components, {
+      name: marker.name, kind: marker.kind, version,
+      versionConfidence: version ? "kuat" : "tidak diketahui",
+      evidence: version ? `${prefix}${marker.evidence}: ${m[0]}` : `${prefix}${marker.evidence}`,
+      npmPackage: marker.npm,
+      note: version ? null : NO_VERSION_NOTE,
+      checkedCve: false,
+    });
+  }
+  for (const [slug, ver] of [...wpPlugins.entries()].slice(0, 8)) {
+    const name = `Plugin ${prettySlug(slug)}`;
+    const isNew = !partial.components.some((c) => c.name === name && c.kind === "plugin");
+    upsertComponent(partial.components, {
+      name, kind: "plugin", version: ver,
+      versionConfidence: ver ? "sedang" : "tidak diketahui",
+      evidence: ver ? `${prefix}aset /wp-content/plugins/${slug}/ dengan ?ver=${ver}` : `${prefix}aset /wp-content/plugins/${slug}/ tanpa versi terbaca`,
+      npmPackage: null,
+      note: ver ? null : "Versi plugin tidak terbaca; CVE tidak diklaim.",
+      checkedCve: false, slug,
+    });
+    if (isNew) {
+      checks.push({ type: "wp-readme", url: new URL(`/wp-content/plugins/${slug}/readme.txt`, pageUrl).toString(), componentName: name });
+    }
+  }
+  for (const [slug, ver] of [...wpThemes.entries()].slice(0, 3)) {
+    const name = `Theme ${prettySlug(slug)}`;
+    const isNew = !partial.components.some((c) => c.name === name && c.kind === "theme");
+    upsertComponent(partial.components, {
+      name, kind: "theme", version: ver,
+      versionConfidence: ver ? "sedang" : "tidak diketahui",
+      evidence: ver ? `${prefix}aset /wp-content/themes/${slug}/ dengan ?ver=${ver}` : `${prefix}aset /wp-content/themes/${slug}/ tanpa versi terbaca`,
+      npmPackage: null,
+      note: ver ? null : "Versi theme tidak terbaca; CVE tidak diklaim.",
+      checkedCve: false, slug,
+    });
+    if (isNew) {
+      checks.push({ type: "wp-theme-css", url: new URL(`/wp-content/themes/${slug}/style.css`, pageUrl).toString(), componentName: name });
+    }
+  }
+  return checks;
+}
+
+// Scan lebih dalam tapi sopan: security.txt + beberapa halaman dari
+// sitemap publik. Tanpa brute force, tanpa enumerasi direktori, tanpa
+// menebak path admin. Semua lewat safeFetch anti-SSRF yang sama.
+async function stageDeeper(partial: PartialScan, resolve: DnsResolver): Promise<void> {
+  const finalUrl = new URL(partial.finalUrl);
+  let extraFetches = 0;
+
+  // security.txt dan sitemap berjalan paralel; keduanya hanya membaca
+  // permukaan publik dan menggabung komponen lewat upsert yang sama.
+  const securityTask = (async () => {
+  // security.txt: lokasi standar RFC 9116, lalu lokasi lama.
+  partial.securityTxt = { present: false, url: null, contact: null, expires: null };
+  for (const path of ["/.well-known/security.txt", "/security.txt"]) {
+    try {
+      extraFetches += 1;
+      const res = await safeFetch(new URL(path, finalUrl), resolve, { maxBytes: 65_536, timeoutMs: 8_000, maxRedirects: 3 });
+      if (res.status >= 400) continue;
+      // SPA fallback bisa membalas HTML 200; security.txt asli berisi field.
+      const contact = res.body.match(/^Contact:\s*(.+)$/im)?.[1]?.trim().slice(0, 200) ?? null;
+      const expires = res.body.match(/^Expires:\s*(.+)$/im)?.[1]?.trim().slice(0, 60) ?? null;
+      if (!contact && !expires) continue;
+      partial.securityTxt = { present: true, url: res.url, contact, expires };
+      break;
+    } catch { /* coba lokasi berikutnya */ }
+  }
+
+  })();
+  const sitemapTask = (async () => {
+  // Sitemap: /sitemap.xml, atau yang diumumkan robots.txt.
+  partial.sitemap = { present: false, url: null, pagesChecked: [] };
+  const locsOf = (xml: string) =>
+    [...xml.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/gi)].map((m) => m[1]!.replace(/&amp;/g, "&"));
+  let sitemapUrl: URL | null = new URL("/sitemap.xml", finalUrl);
+  let pageLocs: string[] = [];
+  try {
+    extraFetches += 1;
+    const res = await safeFetch(sitemapUrl, resolve, { maxBytes: 524_288, timeoutMs: 8_000, maxRedirects: 3 });
+    if (res.status < 400 && /<(urlset|sitemapindex)[\s>]/i.test(res.body)) {
+      pageLocs = locsOf(res.body);
+      if (/<sitemapindex[\s>]/i.test(res.body)) {
+        // Sitemap index: ikuti maksimal 2 sitemap anak se-host.
+        const children = pageLocs
+          .map((u) => { try { return new URL(u); } catch { return null; } })
+          .filter((u): u is URL => u !== null && u.hostname === finalUrl.hostname)
+          .slice(0, 2);
+        pageLocs = [];
+        extraFetches += children.length;
+        await Promise.all(children.map(async (child) => {
+          try {
+            const cres = await safeFetch(child, resolve, { maxBytes: 524_288, timeoutMs: 8_000, maxRedirects: 3 });
+            if (cres.status < 400) pageLocs.push(...locsOf(cres.body));
+          } catch { /* sitemap anak gagal: lanjut dengan yang ada */ }
+        }));
+      }
+    } else {
+      sitemapUrl = null;
+    }
+  } catch {
+    sitemapUrl = null;
+  }
+  if (!sitemapUrl) {
+    // robots.txt boleh mengumumkan lokasi sitemap; itu undangan publik.
+    try {
+      extraFetches += 1;
+      const robots = await safeFetch(new URL("/robots.txt", finalUrl), resolve, { maxBytes: 131_072, timeoutMs: 8_000, maxRedirects: 3 });
+      const announced = robots.body.match(/^Sitemap:\s*(\S+)$/im)?.[1];
+      if (robots.status < 400 && announced) {
+        const u = new URL(announced, finalUrl);
+        if (u.hostname === finalUrl.hostname) {
+          extraFetches += 1;
+          const res = await safeFetch(u, resolve, { maxBytes: 524_288, timeoutMs: 8_000, maxRedirects: 3 });
+          if (res.status < 400 && /<urlset[\s>]/i.test(res.body)) {
+            sitemapUrl = u;
+            pageLocs = locsOf(res.body);
+          }
+        }
+      }
+    } catch { /* tanpa sitemap bukan kesalahan */ }
+  }
+  if (sitemapUrl) {
+    partial.sitemap = { present: true, url: sitemapUrl.toString(), pagesChecked: [] };
+    const home = finalUrl.toString().replace(/\/$/, "");
+    const candidates: URL[] = [];
+    const seenPaths = new Set<string>();
+    for (const loc of pageLocs) {
+      let u: URL;
+      try { u = new URL(loc); } catch { continue; }
+      if (u.hostname !== finalUrl.hostname) continue;
+      if (u.toString().replace(/\/$/, "") === home) continue;
+      if (/\.(xml|jpg|jpeg|png|gif|webp|svg|pdf|css|js|json|txt|zip|mp4)$/i.test(u.pathname)) continue;
+      if (seenPaths.has(u.pathname)) continue;
+      seenPaths.add(u.pathname);
+      candidates.push(u);
+    }
+    // Maksimal 4 halaman, tersebar dari daftar agar tidak hanya satu rubrik.
+    const picks: URL[] = [];
+    if (candidates.length > 0) {
+      const step = Math.max(1, Math.floor(candidates.length / 4));
+      for (let i = 0; i < candidates.length && picks.length < 4; i += step) picks.push(candidates[i]!);
+    }
+    extraFetches += picks.length;
+    await Promise.all(picks.map(async (page) => {
+      try {
+        const res = await safeFetch(page, resolve, { maxBytes: 786_432, timeoutMs: 8_000, maxRedirects: 3 });
+        if (res.status >= 400) return;
+        const contentType = res.headers.get("content-type") ?? "";
+        if (contentType && !/text\/html|application\/xhtml/i.test(contentType)) return;
+        partial.sitemap!.pagesChecked.push(new URL(res.url).pathname);
+        const checks = fingerprintExtraPage(partial, res.body, new URL(res.url));
+        if (checks.length > 0) {
+          extraFetches += checks.length;
+          await runAssetChecks(partial, checks.slice(0, 10), resolve);
+        }
+      } catch { /* halaman sitemap gagal: lewati */ }
+    }));
+  }
+  })();
+  await Promise.all([securityTask, sitemapTask]);
+  partial.assetChecksCount = (partial.assetChecksCount ?? 0) + extraFetches;
+}
+
+export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolver): Promise<PartialScan> {
+  const started = Date.now();
+  partial.wpEvidence = partial.wpEvidence ?? [];
+  await runAssetChecks(partial, partial.assetChecks, resolve);
   partial.assetChecks = [];
+  await stageDeeper(partial, resolve);
+  // Dua sumber bukti publik berbeda yang menyebut versi WordPress sama
+  // menguatkan keyakinan versi core menjadi kuat.
+  const wp = partial.components.find((c) => c.name === "WordPress" && c.kind === "cms");
+  if (wp?.version && wp.versionConfidence === "sedang") {
+    const sources = [...new Set(partial.wpEvidence.filter((e) => e.version === wp.version).map((e) => e.source))];
+    if (sources.length >= 2) {
+      wp.versionConfidence = "kuat";
+      wp.evidence = `${wp.evidence}; versi sama dari ${sources.join(" + ")}`;
+    }
+  }
   partial.elapsedMs = (partial.elapsedMs ?? 0) + (Date.now() - started);
   return partial;
 }
@@ -1200,6 +1558,278 @@ async function fetchEpss(cveIds: string[]): Promise<Map<string, { epss: number; 
   return out;
 }
 
+// ---------- Pencocokan advisory WordPress/PHP/server (WPVulnerability) ----------
+// Sumber: API publik gratis tanpa kunci https://www.wpvulnerability.net/
+// (core per versi persis, plugin/theme per slug dengan rentang operator,
+// PHP/Apache/nginx per cabang). OSV tidak menutupi ekosistem ini (query
+// nyata mengembalikan kosong) dan NVD CPE terlalu longgar (94 hasil untuk
+// WordPress versi terkini), jadi keduanya tidak dipakai di sini.
+
+interface WpvSource {
+  id?: string;
+  name?: string;
+  link?: string;
+  description?: string | null;
+  date?: string;
+}
+interface WpvOperator {
+  min_version?: string | null;
+  min_operator?: string | null;
+  max_version?: string | null;
+  max_operator?: string | null;
+  unfixed?: string | number | null;
+}
+interface WpvVuln {
+  uuid: string;
+  name?: string | null;
+  operator?: WpvOperator | null;
+  source?: WpvSource[];
+  impact?: { cvss3?: { vector?: string; score?: string; severity?: string } } | unknown[];
+}
+interface WpvData {
+  name?: string | null;
+  vulnerability?: WpvVuln[] | null;
+  date_end?: string | null;
+  closed?: string | number | null;
+  closed_reason?: string | null;
+}
+
+async function fetchJsonCapped(url: string, maxBytes: number): Promise<unknown> {
+  const res = await fetch(url, {
+    headers: { "user-agent": UA, accept: "application/json" },
+    signal: AbortSignal.timeout(12_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} dari ${new URL(url).hostname}`);
+  const { body } = await readCapped(res, maxBytes);
+  return JSON.parse(body) as unknown;
+}
+
+async function fetchWpv(path: string): Promise<WpvData | null> {
+  const data = (await fetchJsonCapped(`https://www.wpvulnerability.net/${path}`, 4_000_000)) as {
+    error?: number;
+    data?: WpvData | null;
+  };
+  if (data.error !== 0 || !data.data) return null;
+  return data.data;
+}
+
+function compareVersions(a: string, b: string): number {
+  const pa = a.split(/[.-]/).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+  const pb = b.split(/[.-]/).map((x) => (/^\d+$/.test(x) ? Number(x) : 0));
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+function operatorMatches(version: string, op: WpvOperator | null | undefined): boolean {
+  if (!op) return true;
+  if (op.min_version) {
+    const c = compareVersions(version, op.min_version);
+    if (op.min_operator === "gt" ? c <= 0 : c < 0) return false;
+  }
+  if (op.max_version) {
+    const c = compareVersions(version, op.max_version);
+    if (op.max_operator === "lt" ? c >= 0 : c > 0) return false;
+  }
+  return true;
+}
+
+function operatorRangeText(op: WpvOperator | null | undefined): string | null {
+  if (!op) return null;
+  const parts: string[] = [];
+  if (op.min_version) parts.push(`${op.min_operator === "gt" ? ">" : ">="} ${op.min_version}`);
+  if (op.max_version) parts.push(`${op.max_operator === "lt" ? "<" : "<="} ${op.max_version}`);
+  if (String(op.unfixed) === "1") parts.push("belum ada perbaikan");
+  return parts.length ? parts.join(", ") : null;
+}
+
+function wpvFindings(
+  comp: Component,
+  vulns: WpvVuln[],
+  confidence: Finding["confidence"],
+  kev: Map<string, string | null> | null,
+): Finding[] {
+  // Satu advisory bisa muncul beberapa kali (per sumber); gabung per uuid.
+  const byUuid = new Map<string, WpvVuln & { source: WpvSource[] }>();
+  for (const v of vulns) {
+    const existing = byUuid.get(v.uuid);
+    if (existing) existing.source.push(...(v.source ?? []));
+    else byUuid.set(v.uuid, { ...v, source: [...(v.source ?? [])] });
+  }
+  const out: Finding[] = [];
+  for (const vuln of byUuid.values()) {
+    const cveSource = vuln.source.find((s) => s.id?.startsWith("CVE-"));
+    const euvdSource = vuln.source.find((s) => s.id?.startsWith("EUVD-"));
+    const cveId = cveSource?.id ?? euvdSource?.id ?? "Advisory (tanpa CVE)";
+    const described = [...vuln.source]
+      .filter((s) => s.description)
+      .sort((a, b) => (b.description?.length ?? 0) - (a.description?.length ?? 0))[0];
+    const rawSummary = (cveSource?.description ?? described?.description ?? vuln.name ?? "Detail dampak tidak disediakan sumber data.")
+      .replace(/^\[en\]\s*/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const summary = rawSummary.length > 340 ? `${rawSummary.slice(0, 337)}…` : rawSummary;
+    const impact = !Array.isArray(vuln.impact) ? vuln.impact?.cvss3 : undefined;
+    const cvss = impact?.score ? Number(impact.score) : null;
+    const nameRange = vuln.source
+      .map((s) => s.name?.match(/(<=|<)\s*(\d+\.\d+(?:\.\d+)?)/))
+      .find((m) => m?.[2]);
+    const seenRef = new Set<string>();
+    const references = vuln.source
+      .filter((s): s is WpvSource & { link: string } => Boolean(s.link && /^https?:\/\//i.test(s.link)))
+      .filter((s) => (seenRef.has(s.link) ? false : (seenRef.add(s.link), true)))
+      .slice(0, 6)
+      .map((s) => ({
+        type: s.link.includes("cve.org") ? "CVE" : s.link.includes("wordfence") ? "Wordfence" : s.link.includes("patchstack") ? "Patchstack" : "Advisory",
+        url: s.link,
+      }));
+    out.push({
+      id: vuln.uuid,
+      component: comp.name,
+      version: comp.version!,
+      cveId,
+      severityLabel: severityWord(cvss, impact?.severity),
+      cvss: cvss !== null && Number.isFinite(cvss) ? cvss : null,
+      cvssVector: impact?.vector ?? null,
+      summary,
+      fixedVersion:
+        vuln.operator?.max_version && vuln.operator.max_operator === "lt" ? vuln.operator.max_version : null,
+      affectedRange:
+        operatorRangeText(vuln.operator) ??
+        (nameRange ? `${nameRange[1]} ${nameRange[2]}` : `terdampak pada versi ${comp.version} (advisory WPVulnerability)`),
+      references,
+      kev: kev ? kev.has(cveId) : false,
+      kevDateAdded: kev?.get(cveId) ?? null,
+      epss: null,
+      epssPercentile: null,
+      confidence,
+      evidence: comp.evidence,
+    });
+  }
+  return out;
+}
+
+interface EolCycle {
+  cycle: string;
+  eol?: string | boolean;
+  support?: string | boolean;
+  latest?: string;
+}
+
+async function fetchEolCycles(product: string): Promise<EolCycle[]> {
+  const data = await fetchJsonCapped(`https://endoflife.date/api/${product}.json`, 524_288);
+  return Array.isArray(data) ? (data as EolCycle[]) : [];
+}
+
+const todayIso = () => new Date().toISOString().slice(0, 10);
+
+async function matchWordPressCore(
+  comp: Component,
+  kev: Map<string, string | null> | null,
+  findings: Finding[],
+): Promise<void> {
+  const version = comp.version!;
+  if (/-(alpha|beta|rc)/i.test(version)) {
+    comp.note = `Versi ${version} adalah prerelease; advisory rilis stabil tidak diterapkan, belum terverifikasi.`;
+    return;
+  }
+  // Status resmi WordPress.org per versi: latest/outdated/insecure.
+  let stableStatus: string | null = null;
+  try {
+    const stable = (await fetchJsonCapped("https://api.wordpress.org/core/stable-check/1.0/", 262_144)) as Record<string, string>;
+    stableStatus = stable[version] ?? null;
+  } catch { /* status resmi tidak wajib untuk pencocokan advisory */ }
+  const eolParts: string[] = [];
+  if (stableStatus === "insecure") {
+    eolParts.push(`WordPress.org menandai ${version} insecure — ada kerentanan yang belum tertambal di versi ini.`);
+  } else if (stableStatus === "outdated") {
+    eolParts.push(`WordPress.org menandai ${version} outdated — ada rilis lebih baru.`);
+  }
+  try {
+    const cycle = version.split(".").slice(0, 2).join(".");
+    const found = (await fetchEolCycles("wordpress")).find((c) => c.cycle === cycle);
+    if (found && typeof found.support === "string" && found.support < todayIso()) {
+      eolParts.push(`Siklus ${cycle} selesai dukungan fitur ${found.support} (endoflife.date); keamanan cabang bergantung backport.`);
+    }
+  } catch { /* endoflife opsional */ }
+  if (eolParts.length) comp.eol = eolParts.join(" ");
+
+  const data = await fetchWpv(`core/${encodeURIComponent(version)}/`);
+  if (!data) throw new Error("WPVulnerability core tidak merespons");
+  if (Array.isArray(data.vulnerability) && data.vulnerability.length > 0) {
+    comp.checkedCve = true;
+    findings.push(
+      ...wpvFindings(comp, data.vulnerability, comp.versionConfidence === "kuat" ? "terkonfirmasi" : "kemungkinan", kev),
+    );
+  } else if (stableStatus === "latest" || stableStatus === "outdated") {
+    comp.checkedCve = true;
+  } else if (stableStatus === "insecure") {
+    comp.note = "WordPress.org menandai versi ini insecure, tetapi daftar advisory-nya tidak tersedia; belum terverifikasi.";
+  } else {
+    comp.note = `Versi WordPress ${version} tidak dikenal sumber advisory; belum terverifikasi, bukan aman.`;
+  }
+}
+
+async function matchWpPluginTheme(
+  comp: Component,
+  kev: Map<string, string | null> | null,
+  findings: Finding[],
+): Promise<void> {
+  const kindPath = comp.kind === "plugin" ? "plugin" : "theme";
+  const data = await fetchWpv(`${kindPath}/${encodeURIComponent(comp.slug!)}/`);
+  if (!data) throw new Error("WPVulnerability plugin/theme tidak merespons");
+  if (!data.name) {
+    comp.note = `Slug ${comp.slug} tidak ada di database WPVulnerability (mungkin custom/premium); belum terverifikasi, bukan aman.`;
+    return;
+  }
+  comp.checkedCve = true;
+  if (String(data.closed) === "1") {
+    comp.eol = `${comp.kind === "plugin" ? "Plugin" : "Theme"} ini ditutup di WordPress.org${data.closed_reason ? `: ${data.closed_reason}` : ""}.`;
+  }
+  const matching = (data.vulnerability ?? []).filter((v) => operatorMatches(comp.version!, v.operator));
+  findings.push(
+    ...wpvFindings(comp, matching, comp.versionConfidence === "kuat" ? "terkonfirmasi" : "kemungkinan", kev),
+  );
+}
+
+async function matchSoftwareBanner(
+  comp: Component,
+  endpoint: "php" | "nginx" | "apache",
+  kev: Map<string, string | null> | null,
+  findings: Finding[],
+): Promise<void> {
+  const version = comp.version!;
+  if (!/^\d+\.\d+\.\d+$/.test(version)) {
+    comp.note = `Versi patch ${comp.name} tidak terekspos (${version}); rentang CVE tidak bisa dicocokkan persis, belum terverifikasi.`;
+    return;
+  }
+  const data = await fetchWpv(`${endpoint}/${encodeURIComponent(version)}/`);
+  if (!data) {
+    comp.note = `Cabang ${comp.name} ${version} tidak dikenal sumber advisory; belum terverifikasi, bukan aman.`;
+    return;
+  }
+  comp.checkedCve = true;
+  const branch = version.split(".").slice(0, 2).join(".");
+  if (endpoint === "php") {
+    try {
+      const found = (await fetchEolCycles("php")).find((c) => c.cycle === branch);
+      if (found && typeof found.eol === "string" && found.eol < todayIso()) {
+        comp.eol = `PHP ${branch} end-of-life sejak ${found.eol} (endoflife.date) — tidak ada patch keamanan resmi lagi.`;
+      } else if (found && typeof found.support === "string" && found.support < todayIso() && typeof found.eol === "string") {
+        comp.eol = `PHP ${branch} hanya menerima patch keamanan sampai ${found.eol} (endoflife.date).`;
+      }
+    } catch { /* endoflife opsional */ }
+  }
+  if (!comp.eol && data.date_end && data.date_end < todayIso()) {
+    comp.eol = `${comp.name} ${branch} end-of-life sejak ${data.date_end} (WPVulnerability).`;
+  }
+  const matching = (data.vulnerability ?? []).filter((v) => operatorMatches(version, v.operator));
+  // Banner/header saja tidak pernah Terkonfirmasi: backport distro.
+  findings.push(...wpvFindings(comp, matching, "kemungkinan", kev));
+}
+
 export async function stageMatchCves(
   partial: PartialScan,
   kev: Map<string, string | null> | null,
@@ -1259,6 +1889,7 @@ export async function stageMatchCves(
             .slice(0, 6)
             .map((r) => ({ type: r.type ?? "WEB", url: r.url }));
           findings.push({
+            id: `${comp.name}|${cveId}`,
             component: comp.name,
             version: comp.version!,
             cveId,
@@ -1284,8 +1915,32 @@ export async function stageMatchCves(
   );
   if (osvFailed) notes.push("Sebagian pencocokan CVE ke OSV gagal; hasil bisa belum lengkap. Coba scan ulang.");
 
+  // WordPress core/plugin/theme, PHP, nginx, Apache via WPVulnerability.
+  let wpvFailed = false;
+  const wpvTasks: Promise<void>[] = [];
+  for (const comp of partial.components) {
+    if (!comp.version) continue;
+    const run = (fn: () => Promise<void>) =>
+      wpvTasks.push(fn().catch(() => { wpvFailed = true; }));
+    if (comp.name === "WordPress" && comp.kind === "cms") {
+      run(() => matchWordPressCore(comp, kev, findings));
+    } else if ((comp.kind === "plugin" || comp.kind === "theme") && comp.slug) {
+      run(() => matchWpPluginTheme(comp, kev, findings));
+    } else if (comp.name === "PHP" && comp.kind === "runtime") {
+      run(() => matchSoftwareBanner(comp, "php", kev, findings));
+    } else if (comp.name === "Nginx" && comp.kind === "server") {
+      run(() => matchSoftwareBanner(comp, "nginx", kev, findings));
+    } else if (comp.name === "Apache" && comp.kind === "server") {
+      run(() => matchSoftwareBanner(comp, "apache", kev, findings));
+    }
+  }
+  await Promise.all(wpvTasks);
+  if (wpvFailed) {
+    notes.push("Sebagian pencocokan advisory WordPress/PHP/server ke WPVulnerability gagal; hasil bisa belum lengkap. Coba scan ulang.");
+  }
+
   // Dedupe per komponen+CVE (alias bisa dobel dari beberapa advisory)
-  const deduped = [...new Map(findings.map((f) => [`${f.component}|${f.cveId}`, f])).values()];
+  const deduped = [...new Map(findings.map((f) => [f.id, f])).values()];
 
   let epssChecked = false;
   try {
@@ -1318,13 +1973,17 @@ export async function stageMatchCves(
     (a, b) => kindRank[a.kind] - kindRank[b.kind] || a.name.localeCompare(b.name),
   );
 
-  const uncheckedVersioned = partial.components.some((c) => c.version && !c.checkedCve);
+  // Aman hanya bila semua komponen inti berhasil dicocokkan CVE-nya.
+  // Script pihak ketiga dan build tool tidak punya vonis CVE sendiri;
+  // server di balik CDN, theme tanpa versi, dsb. menahan vonis di Belum.
+  const coreKinds: Component["kind"][] = ["server", "runtime", "cms", "plugin", "theme", "framework", "library"];
+  const uncheckedCore = partial.components.some((c) => coreKinds.includes(c.kind) && !c.checkedCve);
   const anyChecked = partial.components.some((c) => c.checkedCve);
   const verdict = deduped.some((f) => f.confidence === "terkonfirmasi")
     ? "bahaya"
     : deduped.length > 0
       ? "kemungkinan"
-      : uncheckedVersioned || !anyChecked
+      : uncheckedCore || !anyChecked
         ? "belum"
         : "aman";
 
@@ -1343,11 +2002,120 @@ export async function stageMatchCves(
     securityHeaders: partial.securityHeaders ?? [],
     tls: partial.tls ?? null,
     thirdPartyScripts: partial.thirdPartyScripts ?? [],
+    securityTxt: partial.securityTxt ?? null,
+    sitemap: partial.sitemap ?? null,
     verdict,
     findings: deduped,
-    components: partial.components,
+    components: partial.components.map((c) => ({ ...c, slug: c.slug ?? null, eol: c.eol ?? null })),
     notes,
     kevChecked: kev !== null,
     epssChecked,
   };
+}
+
+// ---------- Pantauan: cocokkan ulang stack tersimpan & webhook alert ----------
+
+// Pemeriksaan pantauan tidak menyentuh target sama sekali: komponen
+// berversi dari baseline dicocokkan ulang ke OSV/WPVulnerability/KEV/EPSS.
+// checkedCve direset agar kegagalan sumber tidak mewarisi status lama.
+export async function rematchStoredStack(
+  baseline: ScanResult,
+  kev: Map<string, string | null> | null,
+): Promise<ScanResult> {
+  const partial: PartialScan = {
+    target: baseline.target,
+    finalUrl: baseline.finalUrl,
+    httpStatus: baseline.httpStatus,
+    startedAtMs: Date.now(),
+    elapsedMs: 0,
+    pageTitle: baseline.pageTitle,
+    faviconUrl: baseline.faviconUrl,
+    faviconData: null,
+    serverHeader: baseline.serverHeader,
+    assetCount: baseline.assetCount,
+    assetChecksCount: baseline.assetChecksCount,
+    redirectChain: baseline.redirectChain,
+    securityHeaders: baseline.securityHeaders,
+    tls: baseline.tls,
+    thirdPartyScripts: baseline.thirdPartyScripts,
+    securityTxt: baseline.securityTxt,
+    sitemap: baseline.sitemap,
+    components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
+    assetChecks: [],
+    wpEvidence: [],
+    notes: [
+      ...baseline.notes.filter((n) => !n.startsWith("Pemeriksaan pantauan")),
+      `Pemeriksaan pantauan ${new Date().toISOString().slice(0, 10)}: CVE dicocokkan ulang untuk stack tersimpan dari scan terakhir, tanpa scan ulang ke target. Perubahan stack di situs perlu scan manual.`,
+    ],
+  };
+  return stageMatchCves(partial, kev);
+}
+
+// Webhook alert milik pemilik: wajib HTTPS publik, lolos validasi
+// anti-SSRF yang sama dengan target scan. Redirect tidak diikuti agar
+// webhook tidak bisa memantulkan POST ke alamat non-publik.
+export async function validateWebhookUrl(input: string, resolve: DnsResolver): Promise<URL> {
+  const raw = input.trim();
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ScanError("URL webhook tidak valid. Tempel URL webhook HTTPS lengkap dari Telegram/Discord/Slack milikmu.");
+  }
+  if (url.protocol !== "https:") {
+    throw new ScanError("Webhook harus HTTPS. URL http ditolak.");
+  }
+  if (url.username || url.password) {
+    throw new ScanError("URL webhook dengan kredensial tidak diterima.");
+  }
+  const host = url.hostname.toLowerCase();
+  const blockedSuffix = [".localhost", ".local", ".internal", ".lan", ".home", ".corp", ".intranet"];
+  if (!host || host === "localhost" || blockedSuffix.some((s) => host.endsWith(s))) {
+    throw new ScanError("Host webhook adalah target non-publik, ditolak.");
+  }
+  const isIpLiteral = ipv4Parts(host) !== null || host.includes(":");
+  if (isIpLiteral) {
+    if (isPrivateIp(host, false)) {
+      throw new ScanError("Alamat webhook non-publik, ditolak demi keamanan.");
+    }
+  } else if (!host.includes(".")) {
+    throw new ScanError("Host webhook bukan domain publik (tidak ada titik).");
+  }
+  await assertPublicHost(url, resolve);
+  return url;
+}
+
+export async function sendWebhookAlert(
+  webhookUrl: string,
+  payload: Record<string, unknown>,
+  resolve: DnsResolver,
+): Promise<{ ok: boolean; status: number | null; error: string | null }> {
+  try {
+    const url = await validateWebhookUrl(webhookUrl, resolve);
+    const res = await fetch(url.toString(), {
+      method: "POST",
+      redirect: "manual",
+      headers: { "content-type": "application/json", "user-agent": UA },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    await res.body?.cancel().catch(() => undefined);
+    // Resolusi ulang setelah kirim: deteksi rebinding seperti safeFetch.
+    await assertPublicHost(url, resolve);
+    if (res.status >= 200 && res.status < 300) return { ok: true, status: res.status, error: null };
+    return {
+      ok: false,
+      status: res.status,
+      error:
+        res.status >= 300 && res.status < 400
+          ? "Webhook menjawab redirect; redirect tidak diikuti demi keamanan."
+          : `Webhook menjawab HTTP ${res.status}.`,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      status: null,
+      error: e instanceof ScanError ? e.message : "Webhook tidak bisa dihubungi (timeout atau koneksi ditolak).",
+    };
+  }
 }
