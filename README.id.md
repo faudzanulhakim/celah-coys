@@ -15,12 +15,22 @@ tersimpan di localStorage browser.
 
 ## Fitur
 
-- **Scan tanpa login** — isi domain publik, satu tombol Scan, tiga tahap
+- **Scan tanpa login** — isi domain publik, satu tombol Scan, empat tahap
   pemeriksaan dengan progres yang terlihat.
 - **Fingerprint luas** — ±119 pola deteksi framework, library, CMS
   (termasuk plugin/theme WordPress), runtime, server, dan build tool,
   hanya dari bukti yang bisa diperiksa: nama file berversi, banner file,
   meta generator, marker HTML khas, path aset, header/cookie khas.
+- **Analisis bundle JS (bukan render browser)** — bundle JS se-host yang
+  dirujuk halaman (plus script inline besar dan source map publik)
+  dibaca untuk pola khas framework/library SPA (React, Angular, Vue,
+  …). JavaScript target tidak pernah dijalankan, dan versi hanya
+  diklaim bila terbaca dari bundle.
+- **Permukaan subdomain dari CT log** — nama subdomain hanya dari
+  sertifikat publik di Certificate Transparency log crt.sh (cache 24
+  jam, tanpa tebakan/enumerasi); 20 teratas dicek permukaan ringannya.
+  Kegagalan crt.sh tidak menggagalkan laporan utama, dan CVE subdomain
+  hanya terbukti lewat scan penuh per subdomain.
 - **Pencocokan CVE** — OSV untuk paket npm dan advisory WPVulnerability
   untuk WordPress/PHP/nginx/Apache, diperkaya status eksploitasi aktif
   CISA KEV dan probabilitas eksploitasi FIRST EPSS.

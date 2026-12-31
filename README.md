@@ -15,13 +15,23 @@ Your choice is stored in your browser's localStorage.
 
 ## Features
 
-- **No-login scan** — enter a public domain, one Scan button, three
+- **No-login scan** — enter a public domain, one Scan button, four
   inspection stages with visible progress.
 - **Broad fingerprinting** — ~119 detection patterns for frameworks,
   libraries, CMSs (including WordPress plugins/themes), runtimes,
   servers, and build tools, from checkable evidence only: versioned
   file names, file banners, generator meta, distinctive HTML markers,
   asset paths, distinctive headers/cookies.
+- **JS bundle analysis (not a browser render)** — same-host JS bundles
+  referenced by the page (plus large inline scripts and public source
+  maps) are read for distinctive SPA framework/library patterns
+  (React, Angular, Vue, …). The target's JavaScript is never executed,
+  and a version is only claimed when it is read from the bundle.
+- **Subdomain surface from the CT log** — subdomain names come only
+  from public certificates in the crt.sh Certificate Transparency log
+  (cached 24 hours, no guessing or enumeration); the top 20 get a
+  light surface check. A crt.sh failure never fails the main report,
+  and subdomain CVEs are only proven by a full scan per subdomain.
 - **CVE matching** — OSV for npm packages and WPVulnerability
   advisories for WordPress/PHP/nginx/Apache, enriched with CISA KEV
   active-exploitation status and FIRST EPSS exploitation probability.
