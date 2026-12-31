@@ -1,0 +1,25 @@
+services:
+  celah:
+    build: .
+    image: celah:latest
+    container_name: celah
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      DATA_DIR: "/data"
+      # Scan nyata per IP per jam (0 = tanpa batas, tidak disarankan publik)
+      RATE_LIMIT_PER_HOUR: "${RATE_LIMIT_PER_HOUR:-10}"
+      # Scan bersamaan maksimum di seluruh server
+      MAX_CONCURRENT_SCANS: "${MAX_CONCURRENT_SCANS:-3}"
+      # Cache hasil scan domain yang sama (ms); 0 = matikan
+      SCAN_CACHE_TTL_MS: "${SCAN_CACHE_TTL_MS:-3600000}"
+      # Set 1 hanya bila di belakang reverse proxy tepercaya (Caddy/Nginx)
+      TRUST_PROXY: "${TRUST_PROXY:-0}"
+    volumes:
+      - celah-data:/data
+
+volumes:
+  celah-data:

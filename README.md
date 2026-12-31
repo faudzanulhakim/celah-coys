@@ -1,28 +1,238 @@
 # CELAH
 
-Temukan celah CVE di domain publikmu, lengkap dengan buktinya.
+[English](README.md) · [Bahasa Indonesia](README.id.md)
 
-CELAH adalah prototype web yang memindai domain publik, mem-fingerprint teknologi web dan versi yang terekspos, lalu menampilkan CVE yang cocok beserta bukti versinya.
+**Find the CVE cracks in your public domain, evidence included.**
 
-## Fitur prototype
+CELAH is an open-source, no-login web app that scans a public domain,
+fingerprints the exposed technologies and versions, and shows the
+matching CVEs together with the version evidence. Anyone can use a
+public instance or self-host one in minutes.
 
-- Input domain publik dan satu tombol Scan
-- Fingerprint server, framework, CMS/plugin, dan library JavaScript
-- Pencocokan CVE melalui OSV, diperkaya status KEV dan EPSS
-- Label keyakinan: terkonfirmasi, kemungkinan, atau belum terverifikasi
-- Detail CVSS, EPSS, KEV, rentang terdampak, referensi, dan langkah perbaikan
-- Permukaan publik: header keamanan, redirect, dan script pihak ketiga
-- Riwayat scan, salin ringkasan, dan unduh JSON
-- Target non-publik seperti localhost dan alamat privat ditolak
+The UI is bilingual (Indonesian/English): it defaults to your browser
+language, and the ID | EN toggle in the header switches it manually.
+Your choice is stored in your browser's localStorage.
 
-## Catatan runtime
+## Features
 
-Prototype ini dibangun sebagai Muse Space. Source client dan server actions disertakan apa adanya; menjalankan di luar runtime Muse Space memerlukan adaptasi lapisan `@hatch/space-sdk` dan penyimpanan datanya.
+- **No-login scan** — enter a public domain, one Scan button, three
+  inspection stages with visible progress.
+- **Broad fingerprinting** — ~119 detection patterns for frameworks,
+  libraries, CMSs (including WordPress plugins/themes), runtimes,
+  servers, and build tools, from checkable evidence only: versioned
+  file names, file banners, generator meta, distinctive HTML markers,
+  asset paths, distinctive headers/cookies.
+- **CVE matching** — OSV for npm packages and WPVulnerability
+  advisories for WordPress/PHP/nginx/Apache, enriched with CISA KEV
+  active-exploitation status and FIRST EPSS exploitation probability.
+- **Honest confidence labels** — Confirmed affected, Likely affected,
+  Unverified, Not affected, End-of-life. A server banner never becomes
+  a confirmed CVE (distro backports), and a component without version
+  evidence is claimed neither vulnerable nor safe.
+- **Detailed report** — verdict, a crack branch per finding scaled by
+  CVSS/EPSS/KEV, exact version evidence, affected range, fixed
+  version, references, security headers, TLS, redirects, third-party
+  scripts + SRI, `security.txt`, and the sitemap pages checked.
+- **Tokenized report links** — reports are shared via a random token,
+  with no public listing. Copy a summary, download JSON, export PDF,
+  and get an SVG badge.
+- **No-login domain monitoring** — save the stack as a baseline with a
+  secret owner token; CELAH periodically re-checks advisory sources
+  and sends a webhook only when a new CVE matches.
+- **Dynamic badge** — an SVG status badge from the latest scan per
+  domain or per report token, ready for a README/website.
+- **Public API** — a full scan in one endpoint for CI/CD and
+  integrations, plus a CLI (see below).
+- **Built-in anti-abuse** — per-IP rate limit, concurrent-scan cap,
+  result cache, layered anti-SSRF (see [SECURITY.md](SECURITY.md)).
 
-## Batasan yang diketahui
+## Privacy: history and report retention
 
-- Pencocokan CVE WordPress, PHP, dan server belum tercakup; hasil ditandai belum terverifikasi, bukan aman.
-- Mode pemilik terverifikasi, monitoring, dan alert belum dibangun.
-- Perlindungan DNS rebinding pada safeFetch sudah dimitigasi, tetapi belum dipin penuh.
+- **History lives only in your browser.** Scan history is stored in
+  localStorage in the browser that ran the scan. There is no shared
+  history list — other visitors cannot see your scans, and clearing
+  browser storage clears your history.
+- **Server reports are temporary.** A report stored on the server is
+  deleted automatically after 24 hours by default
+  (`REPORT_RETENTION_HOURS=24`; set `0` to disable). A shared report
+  link stops working once its report is deleted, so download the
+  JSON/PDF if you need a lasting copy.
+- Reports are only reachable through their random token; there is no
+  way to list or guess other people's reports.
 
-Lihat `BLUEPRINT.md` untuk arah produk dan `DESIGN.md` untuk sistem visual.
+## Running it
+
+### Docker (recommended)
+
+```bash
+git clone https://github.com/faudzanulhakim/celah-coys.git
+cd celah-coys
+docker compose up -d --build
+```
+
+Open `http://localhost:3000`. SQLite data lives in the `celah-data`
+volume. Change the port with `PORT=8080 docker compose up -d`.
+
+### Locally with Bun
+
+Requires [Bun](https://bun.sh) 1.3+.
+
+```bash
+bun install
+bun run build
+bun run start        # http://localhost:3000
+```
+
+Development: `bun run dev` (builds the client once, watches the
+server). Typecheck: `bun run typecheck`.
+
+## Deploying on a VPS + reverse proxy
+
+Run the container, then terminate TLS in Caddy/Nginx:
+
+```bash
+TRUST_PROXY=1 docker compose up -d --build
+```
+
+Caddy example:
+
+```caddyfile
+celah.example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+Nginx example:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name celah.example.com;
+    # ssl_certificate ...; ssl_certificate_key ...;
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+Set `TRUST_PROXY=1` only when that proxy is the sole entry point, so
+the per-IP rate limit reads `X-Forwarded-For` correctly. For a public
+instance, run CELAH on a network with no access to internal services —
+read the connection-pinning limits in [SECURITY.md](SECURITY.md).
+
+## Configuration
+
+See [.env.example](.env.example). The main ones:
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `3000` | HTTP port |
+| `HOST` | `0.0.0.0` | Bind address |
+| `DATA_DIR` | `./data` | SQLite directory |
+| `RATE_LIMIT_PER_HOUR` | `10` | Real scans per IP per hour (`0` = unlimited) |
+| `MAX_CONCURRENT_SCANS` | `3` | Global maximum concurrent scans |
+| `SCAN_CACHE_TTL_MS` | `3600000` | Same-domain scan result cache (`0` = off) |
+| `TRUST_PROXY` | `0` | Trust `X-Forwarded-For` from the reverse proxy |
+| `MONITOR_REFRESH_MS` | `3600000` | Monitoring check interval (`0` = off) |
+| `REPORT_RETENTION_HOURS` | `24` | Hours before a server report is auto-deleted (`0` = off) |
+
+## API
+
+```bash
+# Full scan (three stages on the server)
+curl -X POST https://celah.example.com/api/scan \
+  -H 'content-type: application/json' \
+  -d '{"target":"example.com"}'
+
+# Open a tokenized report
+curl https://celah.example.com/api/report/<token>
+
+# Health check
+curl https://celah.example.com/healthz
+```
+
+The scan response contains `result` (verdict, findings, components,
+evidence) and `shareToken` for the report link. The same rate limit
+and cache as the UI apply.
+
+## CLI
+
+`cli/celah.ts` is a thin client for a CELAH server, built for CI/CD
+gates:
+
+```bash
+# Scan against a CELAH server (default: $CELAH_API or http://localhost:3000)
+bun cli/celah.ts scan example.com --api https://celah.example.com
+
+# Full JSON report
+bun cli/celah.ts scan example.com --json
+
+# Fail the build on actively exploited (KEV) findings, or on any CVE
+bun cli/celah.ts scan example.com --fail-on-kev
+bun cli/celah.ts scan example.com --fail-on-cve
+```
+
+Exit codes: `0` ok, `1` threshold exceeded (`--fail-on-kev` /
+`--fail-on-cve`), `2` usage or network error.
+
+CI example (GitHub Actions), gating a deploy on KEV findings:
+
+```yaml
+- name: CELAH scan
+  run: bun cli/celah.ts scan example.com --api https://celah.example.com --fail-on-kev
+```
+
+## Badge
+
+Status badge from a domain's latest scan:
+
+```markdown
+[![CELAH](https://celah.example.com/badge/example.com.svg)](https://celah.example.com)
+```
+
+Or a badge bound to one tokenized report:
+
+```markdown
+[![CELAH](https://celah.example.com/badge/token/<token>.svg)](https://celah.example.com/?laporan=<token>)
+```
+
+A domain that has never been scanned shows an "Unverified" badge, not
+a claim of safety.
+
+## Honest limitations
+
+- CELAH only reads the polite public surface: the homepage, referenced
+  assets, a few sitemap pages, `security.txt`, and known identity
+  paths. No brute force, no directory enumeration, no exploit
+  payloads, no credentials.
+- Non-public targets (localhost, private addresses, internal
+  suffixes) are always rejected.
+- Components whose version is not exposed, or an origin layer behind a
+  CDN/WAF, are marked **Unverified** — not safe.
+- Pinning fetches to the validated IP is not available in the Bun
+  runtime yet; mitigations and deploy recommendations are in
+  [SECURITY.md](SECURITY.md).
+- CVE data comes from OSV, WPVulnerability, CISA KEV, and FIRST EPSS;
+  its freshness follows those sources.
+
+## Contributing
+
+Issues and pull requests are welcome. Non-negotiable principles:
+
+1. **Evidence before claims** — versions and CVEs only from checkable
+   evidence; new detection patterns must be distinctive and
+   anti-false-positive.
+2. **Empty means empty** — no invented findings, versions, or scores.
+3. **Polite to the target** — no brute force, payloads, or enumeration.
+4. Run `bun run typecheck` and prove detection changes with a real
+   scan against a public domain before opening a PR.
+
+See `BLUEPRINT.md` for product direction and `DESIGN.md` for the
+visual system.
+
+## License
+
+[MIT](LICENSE)
