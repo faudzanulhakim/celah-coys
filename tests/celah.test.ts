@@ -1,4 +1,4 @@
-// Test CELAH tanpa jaringan: fixture HTML lokal + mock fetch advisory.
+// CELAH tests without network: local HTML fixtures + mocked advisory fetch.
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   CELAH_USER_AGENT,
@@ -24,6 +24,7 @@ import {
   safeFetch,
   stageFetchHomepage,
   stageMatchCves,
+  tx,
   txtProofMatches,
   versionFromQuery,
   type Component,
@@ -58,8 +59,8 @@ const FIXTURE_HTML = `<!doctype html><html><head><title>Fixture</title>
 <button hx-get="/partial">x</button>
 </body></html>`;
 
-describe("deteksi framework/library dari fixture", () => {
-  test("marker HTML + path aset terdeteksi dengan bukti", async () => {
+describe("framework/library detection from fixtures", () => {
+  test("HTML markers + asset paths detected with evidence", async () => {
     mockFetch(
       () =>
         new Response(FIXTURE_HTML, {
@@ -79,16 +80,16 @@ describe("deteksi framework/library dari fixture", () => {
     expect(byName.get("HTMX")).toBeDefined();
     expect(byName.get("jQuery")?.version).toBe("1.12.4");
     expect(byName.get("Bootstrap")?.version).toBe("3.4.1");
-    // Banner server/header: versi sedang, tidak pernah kuat.
-    expect(byName.get("Nginx")?.versionConfidence).toBe("sedang");
-    expect(byName.get("PHP")?.versionConfidence).toBe("sedang");
-    for (const c of partial.components) expect(c.evidence.length).toBeGreaterThan(0);
+    // Server/header banners: medium confidence, never strong.
+    expect(byName.get("Nginx")?.versionConfidence).toBe("medium");
+    expect(byName.get("PHP")?.versionConfidence).toBe("medium");
+    for (const c of partial.components) expect(c.evidence.en.length).toBeGreaterThan(0);
   });
 
-  test("halaman polos tidak mengarang komponen", async () => {
+  test("a plain page invents no components", async () => {
     mockFetch(
       () =>
-        new Response("<html><head><title>Plain</title></head><body>halo</body></html>", {
+        new Response("<html><head><title>Plain</title></head><body>hello</body></html>", {
           status: 200,
           headers: { "content-type": "text/html" },
         }),
@@ -131,8 +132,8 @@ function partialWith(components: PartialScan["components"]): PartialScan {
   };
 }
 
-describe("label keyakinan", () => {
-  test("banner PHP/nginx maksimal kemungkinan, library banner kuat terkonfirmasi", async () => {
+describe("confidence labels", () => {
+  test("PHP/nginx banners at most possible, strong library banner confirmed", async () => {
     mockFetch((url) => {
       if (url.includes("api.osv.dev")) {
         return Response.json({
@@ -159,7 +160,7 @@ describe("label keyakinan", () => {
           data: {
             vulnerability: [
               {
-                name: "Contoh CVE banner",
+                name: "Example banner CVE",
                 operator: { max_version: "9.9.9", max_operator: "lt" },
                 source: [{ id: "CVE-2024-0001", link: "https://example.com/cve" }],
               },
@@ -175,41 +176,41 @@ describe("label keyakinan", () => {
     const result = await stageMatchCves(
       partialWith([
         {
-          name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "kuat",
-          evidence: "Banner versi di file /jquery-1.12.4.min.js", npmPackage: "jquery",
+          name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "strong",
+          evidence: tx("Banner versi di berkas /jquery-1.12.4.min.js", "Version banner in file /jquery-1.12.4.min.js"), npmPackage: "jquery",
           note: null, checkedCve: false,
         },
         {
-          name: "PHP", kind: "runtime", version: "8.1.2", versionConfidence: "sedang",
-          evidence: "Header X-Powered-By: PHP/8.1.2", npmPackage: null,
+          name: "PHP", kind: "runtime", version: "8.1.2", versionConfidence: "medium",
+          evidence: tx("Header X-Powered-By: PHP/8.1.2", "X-Powered-By header: PHP/8.1.2"), npmPackage: null,
           note: null, checkedCve: false,
         },
         {
-          name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang",
-          evidence: "Header Server: nginx/1.24.0", npmPackage: null,
+          name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "medium",
+          evidence: tx("Header Server: nginx/1.24.0", "Server header: nginx/1.24.0"), npmPackage: null,
           note: null, checkedCve: false,
         },
       ]),
       new Map([["CVE-2020-11023", "2025-01-23"]]),
     );
     const jquery = result.findings.find((f) => f.component === "jQuery");
-    expect(jquery?.confidence).toBe("terkonfirmasi");
+    expect(jquery?.confidence).toBe("confirmed");
     expect(jquery?.kev).toBe(true);
     const bannerFindings = result.findings.filter((f) => f.component !== "jQuery");
     expect(bannerFindings.length).toBeGreaterThan(0);
-    for (const f of bannerFindings) expect(f.confidence).toBe("kemungkinan");
+    for (const f of bannerFindings) expect(f.confidence).toBe("possible");
   });
 });
 
 describe("anti-SSRF", () => {
-  test("parseTarget menolak localhost dan IP privat", () => {
+  test("parseTarget rejects localhost and private IPs", () => {
     for (const bad of ["localhost", "127.0.0.1", "192.168.1.1", "10.0.0.5", "169.254.169.254", "foo.local", "bar.internal"]) {
       expect(() => parseTarget(bad)).toThrow();
     }
     expect(parseTarget("example.com").hostname).toBe("example.com");
   });
 
-  test("safeFetch menolak host yang resolve ke IP privat", async () => {
+  test("safeFetch rejects hosts resolving to private IPs", async () => {
     mockFetch(() => new Response("should not be fetched"));
     await expect(
       safeFetch(new URL("https://rebind.example.com/"), privateResolver, {
@@ -220,8 +221,8 @@ describe("anti-SSRF", () => {
   });
 });
 
-describe("retensi laporan temporary", () => {
-  test("laporan lewat 24 jam kedaluwarsa, yang segar tidak", () => {
+describe("temporary report retention", () => {
+  test("reports older than 24 hours expire, fresh ones do not", () => {
     const now = 1_800_000_000_000;
     const day = 24 * 60 * 60 * 1000;
     expect(isReportExpired(now - day - 1, now - day - 1, day, now)).toBe(true);
@@ -232,7 +233,7 @@ describe("retensi laporan temporary", () => {
 });
 
 describe("rate limit", () => {
-  test("sliding window menolak lewat batas dan pulih setelah jendela", () => {
+  test("sliding window rejects over the limit and recovers after the window", () => {
     const limiter = new SlidingWindowLimiter(2, 60_000);
     const t0 = 1_800_000_000_000;
     expect(limiter.allow("1.2.3.4", t0)).toBe(true);
@@ -245,8 +246,8 @@ describe("rate limit", () => {
   });
 });
 
-describe("helper permukaan baru (tanpa jaringan)", () => {
-  test("parseEmailAuth membaca SPF -all dan DMARC reject pct", () => {
+describe("surface helpers (no network)", () => {
+  test("parseEmailAuth reads SPF -all and DMARC reject pct", () => {
     const auth = parseEmailAuth(
       ["google-site-verification=abc", "v=spf1 include:_spf.example.com -all"],
       ["v=DMARC1; p=reject; pct=50; rua=mailto:dmarc@example.com"],
@@ -260,7 +261,7 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
     expect(none.dmarcPolicy).toBeNull();
   });
 
-  test("detectCdnWaf dari header dan CNAME, tanpa mengarang", () => {
+  test("detectCdnWaf from headers and CNAME, without inventing", () => {
     const cf = detectCdnWaf(new Headers({ "cf-ray": "abc-SIN", server: "cloudflare" }));
     expect(cf.map((c) => c.name)).toEqual(["Cloudflare"]);
     const viaCname = detectCdnWaf(new Headers(), ["d123.cloudfront.net"]);
@@ -268,7 +269,7 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
     expect(detectCdnWaf(new Headers({ server: "nginx/1.24.0" }))).toEqual([]);
   });
 
-  test("versionFromQuery: ver x.y diterima, v pendek ditolak", () => {
+  test("versionFromQuery: ver x.y accepted, short v rejected", () => {
     expect(versionFromQuery(new URL("https://example.com/a.js?ver=3.4.1"))).toBe("3.4.1");
     expect(versionFromQuery(new URL("https://example.com/a.js?version=1.2"))).toBe("1.2");
     expect(versionFromQuery(new URL("https://example.com/a.js?v=1.2.3"))).toBe("1.2.3");
@@ -276,19 +277,19 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
     expect(versionFromQuery(new URL("https://example.com/a.js?v=1.2"))).toBeNull();
   });
 
-  test("parseCookies membaca flag tanpa menyimpan nilai", () => {
+  test("parseCookies reads flags without storing values", () => {
     const cookies = parseCookies([
-      "session=rahasia; Secure; HttpOnly; SameSite=Lax; Path=/",
+      "session=secretvalue; Secure; HttpOnly; SameSite=Lax; Path=/",
       "pref=dark; Path=/",
     ]);
     expect(cookies).toEqual([
       { name: "session", secure: true, httpOnly: true, sameSite: "Lax" },
       { name: "pref", secure: false, httpOnly: false, sameSite: null },
     ]);
-    expect(JSON.stringify(cookies)).not.toContain("rahasia");
+    expect(JSON.stringify(cookies)).not.toContain("secretvalue");
   });
 
-  test("computeSurfaceScore: kuat vs lemah, item tak diketahui tidak dihitung", () => {
+  test("computeSurfaceScore: strong vs weak, unknown items excluded", () => {
     const strong = partialWith([]);
     strong.securityHeaders = Array.from({ length: 8 }, (_, i) => ({
       name: `h${i}`, present: true, value: "x",
@@ -305,12 +306,12 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
       dnssec: true, dnssecNote: null,
     };
     strong.cookies = [{ name: "s", secure: true, httpOnly: true, sameSite: "Lax" }];
-    strong.cors = { checked: true, problem: false, allowOrigin: null, allowCredentials: false, note: "ok" };
+    strong.cors = { checked: true, problem: false, allowOrigin: null, allowCredentials: false, note: tx("ok", "ok") };
     strong.mixedContent = { count: 0, examples: [] };
     strong.securityTxt = { present: true, url: "https://example.com/.well-known/security.txt", contact: "mailto:a@example.com", expires: null };
     const strongScore = computeSurfaceScore(strong);
     expect(strongScore.score).toBe(100);
-    expect(strongScore.label).toBe("Kuat");
+    expect(strongScore.label).toEqual({ id: "Kuat", en: "Strong" });
 
     const weak = partialWith([]);
     weak.finalUrl = "http://example.com/";
@@ -318,17 +319,17 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
       name: `h${i}`, present: false, value: null,
     }));
     weak.dns = { ...strong.dns, spf: null, spfAll: null, dmarc: null, dmarcPolicy: null, dnssec: false };
-    weak.cors = { checked: true, problem: true, allowOrigin: "*", allowCredentials: true, note: "buruk" };
+    weak.cors = { checked: true, problem: true, allowOrigin: "*", allowCredentials: true, note: tx("buruk", "bad") };
     weak.mixedContent = { count: 2, examples: ["http://example.com/a.js"] };
     weak.securityTxt = { present: false, url: null, contact: null, expires: null };
     const weakScore = computeSurfaceScore(weak);
     expect(weakScore.score).toBeLessThan(40);
-    expect(weakScore.label).toBe("Lemah");
-    // Cookie tak teramati = tidak diketahui, tidak ikut penyebut.
-    expect(weakScore.items.find((i) => i.key === "cookie")?.status).toBe("tidak diketahui");
+    expect(weakScore.label).toEqual({ id: "Lemah", en: "Weak" });
+    // Unobserved cookies = unknown, excluded from the denominator.
+    expect(weakScore.items.find((i) => i.key === "cookie")?.status).toBe("unknown");
   });
 
-  test("laporan parsial 403 dari fixture, bukan error total", async () => {
+  test("partial 403 report from fixture, not a total error", async () => {
     mockFetch(
       () =>
         new Response("Forbidden", {
@@ -339,7 +340,7 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
     const partial = await stageFetchHomepage("blocked.example.com", publicResolver);
     expect(partial.partialReport).toBe(true);
     expect(partial.httpStatus).toBe(403);
-    expect(partial.partialReason).toContain("403");
+    expect(partial.partialReason?.en).toContain("403");
     expect(partial.cdnWaf.map((c) => c.name)).toContain("Cloudflare");
     const score = computeSurfaceScore(partial);
     expect(score.score).toBeGreaterThanOrEqual(0);
@@ -347,27 +348,27 @@ describe("helper permukaan baru (tanpa jaringan)", () => {
   });
 });
 
-describe("bukti kepemilikan mode pemilik (tanpa jaringan)", () => {
+describe("owner-mode ownership proof (no network)", () => {
   const token = "a".repeat(64);
 
-  test("DNS TXT: hanya celah-verify=<token persis> yang cocok", () => {
+  test("DNS TXT: only exact celah-verify=<token> matches", () => {
     expect(txtProofMatches([`celah-verify=${token}`], token)).toBe(true);
     expect(txtProofMatches([`  celah-verify=${token.toUpperCase()}  `], token)).toBe(true);
     expect(txtProofMatches(["v=spf1 -all", `celah-verify=${"b".repeat(64)}`], token)).toBe(false);
-    expect(txtProofMatches([`celah-verify=${token} ekstra`], token)).toBe(false);
+    expect(txtProofMatches([`celah-verify=${token} extra`], token)).toBe(false);
     expect(txtProofMatches([], token)).toBe(false);
   });
 
-  test("file well-known: token saja atau celah-verify=<token> per baris", () => {
+  test("well-known file: bare token or celah-verify=<token> per line", () => {
     expect(fileProofMatches(`${token}\n`, token)).toBe(true);
     expect(fileProofMatches(`celah-verify=${token}`, token)).toBe(true);
-    expect(fileProofMatches(`baris lain\n${token}\n`, token)).toBe(true);
-    expect(fileProofMatches(`token saya ${token}`, token)).toBe(false);
+    expect(fileProofMatches(`other line\n${token}\n`, token)).toBe(true);
+    expect(fileProofMatches(`my token ${token}`, token)).toBe(false);
     expect(fileProofMatches("b".repeat(64), token)).toBe(false);
     expect(fileProofMatches("", token)).toBe(false);
   });
 
-  test("meta tag: name celah-verify + content token persis", () => {
+  test("meta tag: celah-verify name + exact token content", () => {
     expect(metaProofMatches(`<meta name="celah-verify" content="${token}">`, token)).toBe(true);
     expect(metaProofMatches(`<meta content='${token}' name='celah-verify'>`, token)).toBe(true);
     expect(metaProofMatches(`<meta name="celah-verify" content="${"b".repeat(64)}">`, token)).toBe(false);
@@ -375,7 +376,7 @@ describe("bukti kepemilikan mode pemilik (tanpa jaringan)", () => {
     expect(metaProofMatches(`<p>${token}</p>`, token)).toBe(false);
   });
 
-  test("parseOwnerDomain: domain saja, bukan IP/port/localhost", () => {
+  test("parseOwnerDomain: domains only, not IP/port/localhost", () => {
     expect(parseOwnerDomain("example.com")).toBe("example.com");
     expect(parseOwnerDomain("https://www.Example.com/path")).toBe("www.example.com");
     expect(() => parseOwnerDomain("93.184.216.34")).toThrow();
@@ -384,13 +385,13 @@ describe("bukti kepemilikan mode pemilik (tanpa jaringan)", () => {
     expect(() => parseOwnerDomain("192.168.1.1")).toThrow();
   });
 
-  test("user agent panduan WAF adalah UA mandiri persis", () => {
+  test("WAF guidance user agent is exactly the standalone UA", () => {
     expect(CELAH_USER_AGENT).toBe("CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)");
   });
 });
 
-describe("parse CT log crt.sh (tanpa jaringan)", () => {
-  test("dedupe, wildcard/email/apex/domain lain dibuang, hanya subdomain sah", () => {
+describe("crt.sh CT log parsing (no network)", () => {
+  test("dedupe; wildcard/email/apex/other domains dropped, only valid subdomains", () => {
     const names = parseCtEntries(
       [
         { name_value: "www.example.com\napi.example.com", common_name: "example.com" },
@@ -410,7 +411,7 @@ describe("parse CT log crt.sh (tanpa jaringan)", () => {
     ]);
   });
 
-  test("domain target lain tidak ikut terbawa", () => {
+  test("other target domains are not carried over", () => {
     expect(
       parseCtEntries([{ name_value: "www.example.co.id\nwww.example.com" }], "example.co.id"),
     ).toEqual(["www.example.co.id"]);
@@ -418,49 +419,49 @@ describe("parse CT log crt.sh (tanpa jaringan)", () => {
   });
 });
 
-describe("analisis bundle JS (tanpa jaringan, bukan render)", () => {
-  test("React: versi terbaca dari pasangan version+rendererPackageName", () => {
+describe("JS bundle analysis (no network, not rendering)", () => {
+  test("React: version read from the version+rendererPackageName pair", () => {
     const found = detectBundleComponents(
       `var x={version:"18.3.1",rendererPackageName:"react-dom",reconcilerVersion:"18.3.1"};`,
-      "/assets/index-abc.js",
+      tx("/assets/index-abc.js", "/assets/index-abc.js"),
     );
     const react = found.find((c) => c.name === "React");
     expect(react?.version).toBe("18.3.1");
-    expect(react?.versionConfidence).toBe("kuat");
-    expect(react?.evidence).toContain("Analisis bundle");
+    expect(react?.versionConfidence).toBe("strong");
+    expect(react?.evidence.en).toContain("Bundle analysis");
   });
 
-  test("Angular: versi terbaca dari pasangan ng-version di bundle Ivy", () => {
+  test("Angular: version read from the ng-version pair in an Ivy bundle", () => {
     const found = detectBundleComponents(
       `ɵɵdefineComponent({type:A});host.setAttribute("ng-version","17.3.0");`,
-      "/main.js",
+      tx("/main.js", "/main.js"),
     );
     const angular = found.find((c) => c.name === "Angular");
     expect(angular?.version).toBe("17.3.0");
-    expect(angular?.versionConfidence).toBe("kuat");
+    expect(angular?.versionConfidence).toBe("strong");
   });
 
-  test("marker tanpa versi: terdeteksi tapi versi tidak diklaim", () => {
-    const found = detectBundleComponents(`Symbol.for("react.element")`, "/app.js");
+  test("marker without version: detected but no version claimed", () => {
+    const found = detectBundleComponents(`Symbol.for("react.element")`, tx("/app.js", "/app.js"));
     const react = found.find((c) => c.name === "React");
     expect(react).toBeDefined();
     expect(react?.version).toBeNull();
-    expect(react?.versionConfidence).toBe("tidak diketahui");
+    expect(react?.versionConfidence).toBe("unknown");
   });
 
-  test("substring nama vendor polos tidak jadi deteksi", () => {
-    expect(detectBundleComponents("react angular vue jquery bootstrap", "/app.js")).toEqual([]);
+  test("bare vendor-name substrings do not become detections", () => {
+    expect(detectBundleComponents("react angular vue jquery bootstrap", tx("/app.js", "/app.js"))).toEqual([]);
   });
 });
 
-describe("GHSA/NVD + dedupe lintas sumber", () => {
+describe("GHSA/NVD + cross-source dedupe", () => {
   const comp = (over: Partial<Component>): Component => ({
-    name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang",
-    evidence: "Header Server: nginx/1.24.0", npmPackage: null, note: null,
+    name: "Nginx", kind: "server", version: "1.24.0", versionConfidence: "medium",
+    evidence: tx("Header Server: nginx/1.24.0", "Server header: nginx/1.24.0"), npmPackage: null, note: null,
     checkedCve: false, ...over,
   });
 
-  test("peta CPE hanya komponen terkurasi berversi", () => {
+  test("CPE map only for curated versioned components", () => {
     expect(cpeForComponent(comp({}))?.cpe).toBe("cpe:2.3:a:f5:nginx:1.24.0");
     expect(cpeForComponent(comp({ name: "Microsoft IIS", version: "10.0" }))?.product)
       .toBe("internet_information_services");
@@ -471,7 +472,7 @@ describe("GHSA/NVD + dedupe lintas sumber", () => {
     expect(cpeForComponent(comp({ name: "WordPress", kind: "cms", version: "7.3-alpha" }))).toBeNull();
   });
 
-  test("temuan NVD banner maksimal kemungkinan, rentang divalidasi ulang", () => {
+  test("NVD banner findings at most possible, ranges revalidated", () => {
     const vulns = [
       {
         cve: {
@@ -490,7 +491,7 @@ describe("GHSA/NVD + dedupe lintas sumber", () => {
       {
         cve: {
           id: "CVE-2024-2222",
-          descriptions: [{ lang: "en", value: "di luar rentang" }],
+          descriptions: [{ lang: "en", value: "out of range" }],
           configurations: [{ nodes: [{ cpeMatch: [{
             vulnerable: true,
             criteria: "cpe:2.3:a:f5:nginx:*:*:*:*:*:*:*:*",
@@ -501,7 +502,7 @@ describe("GHSA/NVD + dedupe lintas sumber", () => {
       {
         cve: {
           id: "CVE-2024-3333",
-          descriptions: [{ lang: "en", value: "produk lain" }],
+          descriptions: [{ lang: "en", value: "other product" }],
           configurations: [{ nodes: [{ cpeMatch: [{
             vulnerable: true,
             criteria: "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
@@ -511,55 +512,55 @@ describe("GHSA/NVD + dedupe lintas sumber", () => {
     ];
     const found = nvdFindings(comp({}), vulns as never, null);
     expect(found.map((f) => f.cveId)).toEqual(["CVE-2024-1111"]);
-    expect(found[0]?.confidence).toBe("kemungkinan");
+    expect(found[0]?.confidence).toBe("possible");
     expect(found[0]?.sources).toEqual(["NVD"]);
     expect(found[0]?.fixedVersion).toBe("1.25.0");
-    expect(found[0]?.affectedRange).toContain("< 1.25.0");
+    expect(found[0]?.affectedRange?.en).toContain("< 1.25.0");
   });
 
-  test("dedupe menggabung sumber/alias/referensi tanpa duplikat CVE", () => {
+  test("dedupe merges sources/aliases/references without CVE duplicates", () => {
     const base: Finding = {
       id: "uuid-wpv", component: "Nginx", version: "1.24.0", cveId: "CVE-2024-1111",
-      severityLabel: null, cvss: null, cvssVector: null, summary: "singkat",
+      severityLabel: null, cvss: null, cvssVector: null, summary: tx("singkat", "short"),
       fixedVersion: null, affectedRange: null,
       references: [{ type: "Advisory", url: "https://example.com/a" }],
       kev: false, kevDateAdded: null, epss: null, epssPercentile: null,
-      confidence: "kemungkinan", evidence: "banner", sources: ["WPVulnerability"],
+      confidence: "possible", evidence: tx("banner", "banner"), sources: ["WPVulnerability"],
     };
     const merged = dedupeFindings([
       base,
       { ...base, id: "Nginx|CVE-2024-1111", sources: ["NVD"], cvss: 7.5,
-        summary: "ringkasan NVD yang lebih panjang dari sumber pertama",
+        summary: tx("ringkasan NVD yang lebih panjang dari sumber pertama", "a longer NVD summary than the first source"),
         references: [{ type: "NVD", url: "https://nvd.nist.gov/x" }] },
       { ...base, id: "jQuery|CVE-2020-11023", component: "jQuery", cveId: "CVE-2020-11023",
-        confidence: "terkonfirmasi", sources: ["OSV", "GHSA"], aliases: ["GHSA-gxr4-xjj5-5px2"] },
+        confidence: "confirmed", sources: ["OSV", "GHSA"], aliases: ["GHSA-gxr4-xjj5-5px2"] },
     ]);
     expect(merged).toHaveLength(2);
     const nginx = merged.find((f) => f.component === "Nginx");
     expect(nginx?.sources).toEqual(["WPVulnerability", "NVD"]);
     expect(nginx?.cvss).toBe(7.5);
     expect(nginx?.references).toHaveLength(2);
-    expect(nginx?.confidence).toBe("kemungkinan");
+    expect(nginx?.confidence).toBe("possible");
     const jquery = merged.find((f) => f.component === "jQuery");
     expect(jquery?.aliases).toEqual(["GHSA-gxr4-xjj5-5px2"]);
   });
 });
 
-describe("guard render headless", () => {
-  test("request non-publik diblokir, publik dan data: lolos", async () => {
+describe("headless render guard", () => {
+  test("non-public requests blocked, public and data: pass", async () => {
     expect(await renderRequestAllowed("https://example.com/app.js", publicResolver)).toBe(true);
     expect(await renderRequestAllowed("https://rebind.example.com/", privateResolver)).toBe(false);
     expect(await renderRequestAllowed("http://127.0.0.1:3000/admin", publicResolver)).toBe(false);
     expect(await renderRequestAllowed("http://169.254.169.254/latest/meta-data/", publicResolver)).toBe(false);
     expect(await renderRequestAllowed("file:///etc/passwd", publicResolver)).toBe(false);
     expect(await renderRequestAllowed("https://foo.local/x", publicResolver)).toBe(false);
-    expect(await renderRequestAllowed("data:text/plain,halo", publicResolver)).toBe(true);
+    expect(await renderRequestAllowed("data:text/plain,hello", publicResolver)).toBe(true);
   });
 
-  test("probe DOM render: versi terbaca kuat, marker tanpa versi tidak diklaim", () => {
+  test("render DOM probe: read versions strong, versionless markers unclaimed", () => {
     const partial = partialWith([]);
     partial.render = {
-      method: "render-headless", rendered: true, requests: 10,
+      method: "headless-render", rendered: true, requests: 10,
       blockedRequests: 1, runtimeAssets: 0, note: null,
     };
     applyRenderProbe(partial, {
@@ -573,7 +574,7 @@ describe("guard render headless", () => {
     const byName = new Map(partial.components.map((c) => [c.name, c]));
     expect(byName.get("Angular")?.version).toBe("17.3.0");
     expect(byName.get("React")?.version).toBe("19.0.0");
-    expect(byName.get("React")?.evidence).toContain("Render headless");
+    expect(byName.get("React")?.evidence.en).toContain("Headless render");
     expect(byName.get("Next.js")?.version).toBeNull();
     expect(byName.get("jQuery")?.version).toBe("3.7.1");
     expect(partial.render?.runtimeAssets).toBe(2);
@@ -584,24 +585,24 @@ import {
   buildStackInventory, inventoryConfidenceText, inventoryStatusText,
 } from "../client/src/stackInventory";
 
-describe("inventaris stack (builder murni)", () => {
+describe("stack inventory (pure builder)", () => {
   const source = {
     components: [
-      { name: "Cloudflare", kind: "server", version: null, versionConfidence: "tidak diketahui", evidence: "header cf-ray", note: null, checkedCve: false },
-      { name: "nginx", kind: "server", version: "1.24.0", versionConfidence: "sedang", evidence: "header Server: nginx/1.24.0", note: null, checkedCve: true },
-      { name: "WordPress", kind: "cms", version: "6.5.2", versionConfidence: "kuat", evidence: "meta generator", note: null, checkedCve: true },
-      { name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "kuat", evidence: "berkas jquery-1.12.4.min.js", note: null, checkedCve: true },
-      { name: "React", kind: "framework", version: null, versionConfidence: "tidak diketahui", evidence: "root React di DOM", note: null, checkedCve: false },
+      { name: "Cloudflare", kind: "server", version: null, versionConfidence: "unknown", evidence: tx("header cf-ray", "cf-ray header"), note: null, checkedCve: false },
+      { name: "nginx", kind: "server", version: "1.24.0", versionConfidence: "medium", evidence: tx("header Server: nginx/1.24.0", "Server header: nginx/1.24.0"), note: null, checkedCve: true },
+      { name: "WordPress", kind: "cms", version: "6.5.2", versionConfidence: "strong", evidence: tx("meta generator", "generator meta tag"), note: null, checkedCve: true },
+      { name: "jQuery", kind: "library", version: "1.12.4", versionConfidence: "strong", evidence: tx("berkas jquery-1.12.4.min.js", "file jquery-1.12.4.min.js"), note: null, checkedCve: true },
+      { name: "React", kind: "framework", version: null, versionConfidence: "unknown", evidence: tx("root React di DOM", "React root in the DOM"), note: null, checkedCve: false },
     ],
     findings: [
-      { component: "jQuery", confidence: "terkonfirmasi" as const, kev: true },
-      { component: "jQuery", confidence: "terkonfirmasi" as const, kev: false },
-      { component: "nginx", confidence: "kemungkinan" as const, kev: false },
+      { component: "jQuery", confidence: "confirmed" as const, kev: true },
+      { component: "jQuery", confidence: "confirmed" as const, kev: false },
+      { component: "nginx", confidence: "possible" as const, kev: false },
     ],
-    cdnWaf: [{ name: "Cloudflare", evidence: "header cf-ray" }],
+    cdnWaf: [{ name: "Cloudflare", evidence: tx("header cf-ray", "cf-ray header") }],
   };
 
-  test("lapisan urut edge→server→framework→cms→library, edge tidak dobel", () => {
+  test("layers ordered edge→server→framework→cms→library, edge not doubled", () => {
     const inv = buildStackInventory(source);
     expect(inv.layers.map((l) => l.key)).toEqual(["edge", "server", "framework", "cms", "library"]);
     expect(inv.total).toBe(5);
@@ -612,22 +613,22 @@ describe("inventaris stack (builder murni)", () => {
     expect(server?.rows.map((r) => r.name)).toEqual(["nginx"]);
   });
 
-  test("status per baris dari temuan: bahaya/kemungkinan/aman/belum", () => {
+  test("per-row status from findings: danger/possible/safe/unverified", () => {
     const inv = buildStackInventory(source);
     const rows = new Map(inv.layers.flatMap((l) => l.rows).map((r) => [r.name, r]));
-    expect(rows.get("jQuery")?.status).toBe("bahaya");
+    expect(rows.get("jQuery")?.status).toBe("danger");
     expect(rows.get("jQuery")?.confirmedCount).toBe(2);
     expect(rows.get("jQuery")?.kevCount).toBe(1);
-    expect(rows.get("nginx")?.status).toBe("kemungkinan");
-    expect(rows.get("WordPress")?.status).toBe("aman");
-    expect(rows.get("React")?.status).toBe("belum");
-    expect(rows.get("Cloudflare")?.status).toBe("belum");
+    expect(rows.get("nginx")?.status).toBe("possible");
+    expect(rows.get("WordPress")?.status).toBe("safe");
+    expect(rows.get("React")?.status).toBe("unverified");
+    expect(rows.get("Cloudflare")?.status).toBe("unverified");
     expect(inventoryStatusText(rows.get("jQuery")!)).toContain("2 CVE terkonfirmasi");
     expect(inventoryStatusText(rows.get("WordPress")!)).toContain("bersih");
     expect(inventoryConfidenceText(rows.get("React")!)).toBe("versi tidak terekspos");
   });
 
-  test("label EN dan hasil kosong jujur", () => {
+  test("EN labels and honest empty result", () => {
     const inv = buildStackInventory(source, "en");
     expect(inv.layers.find((l) => l.key === "library")?.label).toBe("JS library");
     const jquery = inv.layers.flatMap((l) => l.rows).find((r) => r.name === "jQuery")!;
@@ -639,15 +640,15 @@ describe("inventaris stack (builder murni)", () => {
   });
 });
 
-describe("perluasan scanning maksimal (murni)", () => {
-  test("layanan pihak ketiga khas terdeteksi, vendor polos tidak", () => {
+describe("maximal scanning expansion (pure)", () => {
+  test("distinctive third-party services detected, bare vendors not", () => {
     const html = `
       <script src="https://www.googletagmanager.com/gtm.js?id=GTM-ABC123"></script>
       <script src="https://js.stripe.com/v3"></script>
       <script src="https://client.crisp.chat/l.js"></script>
       <link href="https://fonts.googleapis.com/css2?family=Inter" rel="stylesheet">
       <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
-      <p>Kami memakai Stripe dan Google untuk pembayaran.</p>`;
+      <p>We use Stripe and Google for payments.</p>`;
     const names = detectServices(html).map((c) => c.name);
     expect(names).toContain("Google Tag Manager");
     expect(names).toContain("Stripe");
@@ -657,7 +658,7 @@ describe("perluasan scanning maksimal (murni)", () => {
     expect(detectServices("<p>Stripe Google Intercom</p>")).toEqual([]);
   });
 
-  test("parser robots + manifest", () => {
+  test("robots + manifest parsers", () => {
     const robots = parseRobots(
       "User-agent: *\nDisallow: /admin/\nDisallow: /tmp/\nAllow: /\nCrawl-delay: 5\nSitemap: https://example.com/sitemap.xml\nSitemap: /news.xml",
       "https://example.com/",
@@ -671,35 +672,35 @@ describe("perluasan scanning maksimal (murni)", () => {
       "https://example.com/news.xml",
     ]);
     const manifest = parseManifest(
-      JSON.stringify({ name: "Contoh App", short_name: "Contoh", display: "standalone", icons: [{}, {}], theme_color: "#111111" }),
+      JSON.stringify({ name: "Example App", short_name: "Example", display: "standalone", icons: [{}, {}], theme_color: "#111111" }),
       "https://example.com/manifest.webmanifest",
     );
-    expect(manifest?.name).toBe("Contoh App");
+    expect(manifest?.name).toBe("Example App");
     expect(manifest?.iconCount).toBe(2);
-    expect(parseManifest("<html>bukan json</html>", "https://example.com/m.json")).toBeNull();
+    expect(parseManifest("<html>not json</html>", "https://example.com/m.json")).toBeNull();
     expect(parseManifest("{}", "https://example.com/m.json")).toBeNull();
   });
 
-  test("referensi API dicatat tanpa query token, metode dari panggilan", () => {
+  test("API references recorded without query tokens, method from the call", () => {
     const code = `
-      fetch("/api/users?token=rahasia");
+      fetch("/api/users?token=secretvalue");
       fetch("https://api.example.com/v1/orders", { method: "POST" });
       axios.delete("/api/items/3");
       const ws = new WebSocket("wss://example.com/socket");
       const gql = "/graphql";
-      fetch("/halaman-biasa");
+      fetch("/regular-page");
     `;
-    const refs = extractApiReferences(code, "https://example.com/", "bundle uji");
-    expect(refs).toContainEqual({ kind: "rest", method: "GET", url: "https://example.com/api/users", source: "bundle uji" });
-    expect(refs).toContainEqual({ kind: "rest", method: "POST", url: "https://api.example.com/v1/orders", source: "bundle uji" });
-    expect(refs).toContainEqual({ kind: "rest", method: "DELETE", url: "https://example.com/api/items/3", source: "bundle uji" });
+    const refs = extractApiReferences(code, "https://example.com/", tx("bundle uji", "test bundle"));
+    expect(refs).toContainEqual({ kind: "rest", method: "GET", url: "https://example.com/api/users", source: tx("bundle uji", "test bundle") });
+    expect(refs).toContainEqual({ kind: "rest", method: "POST", url: "https://api.example.com/v1/orders", source: tx("bundle uji", "test bundle") });
+    expect(refs).toContainEqual({ kind: "rest", method: "DELETE", url: "https://example.com/api/items/3", source: tx("bundle uji", "test bundle") });
     expect(refs.some((r) => r.kind === "websocket")).toBe(true);
     expect(refs.some((r) => r.kind === "graphql" && r.url.endsWith("/graphql"))).toBe(true);
-    expect(JSON.stringify(refs)).not.toContain("rahasia");
-    expect(refs.some((r) => r.url.includes("halaman-biasa"))).toBe(false);
+    expect(JSON.stringify(refs)).not.toContain("secretvalue");
+    expect(refs.some((r) => r.url.includes("regular-page"))).toBe(false);
   });
 
-  test("ranking subdomain menarik dari fakta publik", () => {
+  test("interesting subdomain ranking from public facts", () => {
     const admin = rankSubdomainInterest({
       name: "admin.example.com", checked: true, status: 200,
       title: "Admin Login", server: "nginx/1.24.0", cdnWaf: [],
@@ -712,5 +713,135 @@ describe("perluasan scanning maksimal (murni)", () => {
       title: null, server: null, cdnWaf: [], stack: [], note: null,
     });
     expect(plain.interesting).toBe(false);
+  });
+});
+
+import { STRINGS } from "../client/src/i18n";
+import { badgeStatusText, badgeSvg, buildReportPdf } from "../client/src/reportExport";
+
+// Distinctive Indonesian words that must never leak into English output.
+// Shared loanwords (domain, server, scan, CVE) are deliberately excluded.
+const INDONESIAN_WORDS =
+  /\b(tidak|belum|sudah|hanya|untuk|dengan|dari|pada|yang|versi|bukti|temuan|halaman|pemeriksaan|terdeteksi|kemungkinan|terkonfirmasi|bahaya|pemilik|pantauan|laporan|berkas|tautan|permintaan|kesalahan|dikenal|ditemukan|terbaca|memakai|tanpa|bisa|akan|juga|lebih|kurang|catatan|aman|kuat|lemah|perhatian|kedaluwarsa|verifikasi|riwayat|salin|unduh)\b/i;
+
+function flattenStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const v of value) flattenStrings(v, out);
+  else if (value && typeof value === "object")
+    for (const v of Object.values(value)) flattenStrings(v, out);
+  return out;
+}
+
+function keyShape(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(keyShape);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, keyShape(v)]),
+    );
+  return typeof value;
+}
+
+describe("i18n parity and English leak guard", () => {
+  test("ID and EN dictionaries have identical key shapes", () => {
+    expect(keyShape(STRINGS.en)).toEqual(keyShape(STRINGS.id));
+  });
+
+  test("no Indonesian words in the EN dictionary", () => {
+    for (const text of flattenStrings(STRINGS.en)) {
+      expect(text).not.toMatch(INDONESIAN_WORDS);
+    }
+  });
+
+  test("server fixture evidence/notes are bilingual, EN side clean", async () => {
+    mockFetch(
+      () =>
+        new Response(FIXTURE_HTML, {
+          status: 200,
+          headers: {
+            "content-type": "text/html",
+            server: "nginx/1.24.0",
+            "x-powered-by": "PHP/8.1.2",
+          },
+        }),
+    );
+    const partial = await stageFetchHomepage("fixture.example.com", publicResolver);
+    expect(partial.components.length).toBeGreaterThan(0);
+    for (const c of partial.components) {
+      expect(c.evidence.id.length).toBeGreaterThan(0);
+      expect(c.evidence.en.length).toBeGreaterThan(0);
+      expect(c.evidence.en).not.toMatch(INDONESIAN_WORDS);
+      if (c.note) expect(c.note.en).not.toMatch(INDONESIAN_WORDS);
+      if (c.eol) expect(c.eol.en).not.toMatch(INDONESIAN_WORDS);
+    }
+    for (const note of partial.notes) {
+      expect(note.en).not.toMatch(INDONESIAN_WORDS);
+    }
+    if (partial.partialReason) {
+      expect(partial.partialReason.en).not.toMatch(INDONESIAN_WORDS);
+    }
+    const score = computeSurfaceScore(partial);
+    expect(score.label.en).not.toMatch(INDONESIAN_WORDS);
+    for (const item of score.items) {
+      expect(item.label.en).not.toMatch(INDONESIAN_WORDS);
+      expect(item.detail.en).not.toMatch(INDONESIAN_WORDS);
+    }
+  });
+
+  test("EN badge and PDF contain no Indonesian; ID stays Indonesian", () => {
+    const result = {
+      target: "fixture.example.com",
+      finalUrl: "https://fixture.example.com/",
+      httpStatus: 200,
+      scannedAt: new Date().toISOString(),
+      durationMs: 100,
+      pageTitle: "Fixture",
+      serverHeader: "nginx/1.24.0",
+      assetCount: 2,
+      assetChecksCount: 2,
+      verdict: "danger" as const,
+      partialReport: false,
+      partialReason: null,
+      findings: [
+        {
+          component: "jQuery", version: "1.12.4", cveId: "CVE-2020-11023",
+          severityLabel: tx("Tinggi", "High"), cvss: 6.1, cvssVector: null,
+          summary: tx("Ringkasan temuan", "Finding summary"),
+          fixedVersion: "3.5.0",
+          affectedRange: tx("di bawah 3.5.0", "below 3.5.0"),
+          references: [], kev: true, kevDateAdded: "2025-01-23",
+          epss: 0.86, epssPercentile: 0.99, confidence: "confirmed" as const,
+          evidence: tx("Bukti versi dari berkas", "Version evidence from the file"),
+          sources: ["OSV", "GHSA"], aliases: ["GHSA-gxr4-xjj5-5px2"],
+        },
+      ],
+      components: [
+        {
+          name: "jQuery", kind: "library", version: "1.12.4",
+          versionConfidence: "strong",
+          evidence: tx("Bukti versi dari berkas", "Version evidence from the file"),
+          note: tx("Catatan komponen", "Component note"),
+          checkedCve: true, eol: null,
+        },
+      ],
+      notes: [tx("Catatan laporan", "Report note")],
+      securityHeaders: [], redirectChain: [], thirdPartyScripts: [],
+      tls: null, dns: null, cookies: [], cors: null, mixedContent: null,
+      cdnWaf: [], surfaceScore: null, securityTxt: null, sitemap: null,
+      bundleAnalysis: null, publicSurface: null, render: null,
+      subdomains: null, ownerVerified: null, deepScan: false,
+      faviconUrl: null, kevChecked: true, epssChecked: true,
+    };
+    expect(badgeStatusText(result as never, "en")).not.toMatch(INDONESIAN_WORDS);
+    expect(badgeSvg(result as never, "en")).not.toMatch(INDONESIAN_WORDS);
+    const pdfEn = new TextDecoder("latin1").decode(
+      buildReportPdf(result as never, null, "en"),
+    );
+    expect(pdfEn).toContain("Finding summary");
+    expect(pdfEn).not.toMatch(INDONESIAN_WORDS);
+    const pdfId = new TextDecoder("latin1").decode(
+      buildReportPdf(result as never, null, "id"),
+    );
+    expect(pdfId).toContain("Ringkasan temuan");
+    expect(badgeStatusText(result as never, "id")).toContain("Bahaya");
   });
 });
