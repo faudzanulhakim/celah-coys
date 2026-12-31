@@ -17,7 +17,7 @@ Your choice is stored in your browser's localStorage.
 
 - **No-login scan** — enter a public domain, one Scan button, four
   inspection stages with visible progress.
-- **Broad fingerprinting** — ~119 detection patterns for frameworks,
+- **Broad fingerprinting** — 300+ detection patterns for frameworks,
   libraries, CMSs (including WordPress plugins/themes), runtimes,
   servers, and build tools, from checkable evidence only: versioned
   file names, file banners, generator meta, distinctive HTML markers,
@@ -34,8 +34,9 @@ Your choice is stored in your browser's localStorage.
   rendering.
 - **Subdomain surface from the CT log** — subdomain names come only
   from public certificates in the crt.sh Certificate Transparency log
-  (cached 24 hours, no guessing or enumeration); the top 20 get a
-  light surface check. A crt.sh failure never fails the main report,
+  (cached 24 hours, no guessing or enumeration); the top 40 get a
+  light surface check, with interesting ones (live, versioned stack,
+  public admin/login titles) flagged first. A crt.sh failure never fails the main report,
   and subdomain CVEs are only proven by a full scan per subdomain.
 - **CVE matching** — OSV/GHSA for npm packages (GHSA aliases shown
   explicitly), WPVulnerability advisories for WordPress/PHP/nginx/Apache,
@@ -52,7 +53,11 @@ Your choice is stored in your browser's localStorage.
 - **Detailed report** — verdict, a crack branch per finding scaled by
   CVSS/EPSS/KEV, exact version evidence, affected range, fixed
   version, references, security headers, TLS, redirects, third-party
-  scripts + SRI, `security.txt`, and the sitemap pages checked.
+  scripts + SRI, `security.txt`, robots.txt, PWA manifest, referenced
+  service worker, favicon hash, public source maps, API/GraphQL/
+  WebSocket references the site itself points to (recorded only, never
+  called), third-party services (analytics/payment/chat/fonts/captcha),
+  and the sitemap pages checked.
 - **Tokenized report links** — reports are shared via a random token,
   with no public listing. Copy a summary, download JSON, export PDF,
   and get an SVG badge.
@@ -65,7 +70,7 @@ Your choice is stored in your browser's localStorage.
   days, secret owner token stays in your browser and only its hash is
   stored server-side), allowlist CELAH's exact user agent
   `CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)` in your
-  own WAF, then run a deep scan of your own domain: up to 20 sitemap
+  own WAF, then run a deep scan of your own domain: up to 30 sitemap
   pages, a larger asset inventory, and versions of already-detected
   plugins/themes only. No impersonation, no WAF bypass — the
   permission comes from the owner, and verification can be revoked

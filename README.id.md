@@ -17,7 +17,7 @@ tersimpan di localStorage browser.
 
 - **Scan tanpa login** — isi domain publik, satu tombol Scan, empat tahap
   pemeriksaan dengan progres yang terlihat.
-- **Fingerprint luas** — ±119 pola deteksi framework, library, CMS
+- **Fingerprint luas** — 300+ pola deteksi framework, library, CMS
   (termasuk plugin/theme WordPress), runtime, server, dan build tool,
   hanya dari bukti yang bisa diperiksa: nama file berversi, banner file,
   meta generator, marker HTML khas, path aset, header/cookie khas.
@@ -32,7 +32,7 @@ tersimpan di localStorage browser.
   `CELAH_RENDER=0` untuk melewati render.
 - **Permukaan subdomain dari CT log** — nama subdomain hanya dari
   sertifikat publik di Certificate Transparency log crt.sh (cache 24
-  jam, tanpa tebakan/enumerasi); 20 teratas dicek permukaan ringannya.
+  jam, tanpa tebakan/enumerasi); 40 teratas dicek permukaan ringannya, yang menarik (hidup, stack berversi, judul publik admin/login) ditandai dan tampil dulu.
   Kegagalan crt.sh tidak menggagalkan laporan utama, dan CVE subdomain
   hanya terbukti lewat scan penuh per subdomain.
 - **Pencocokan CVE** — OSV/GHSA untuk paket npm (alias GHSA ditampilkan
@@ -50,7 +50,11 @@ tersimpan di localStorage browser.
 - **Laporan detail** — vonis, cabang retak per temuan sebanding
   CVSS/EPSS/KEV, bukti versi persis, rentang terdampak, versi perbaikan,
   referensi, header keamanan, TLS, redirect, script pihak ketiga + SRI,
-  `security.txt`, dan halaman sitemap yang diperiksa.
+  `security.txt`, robots.txt, manifest PWA, service worker yang dirujuk,
+  hash favicon, source map publik, referensi API/GraphQL/WebSocket yang
+  dirujuk situs sendiri (hanya dicatat, tidak dipanggil), layanan pihak
+  ketiga (analytics/payment/chat/font/captcha), dan halaman sitemap
+  yang diperiksa.
 - **Link laporan ber-token** — laporan dibagikan lewat token acak,
   tanpa daftar publik. Salin ringkasan, unduh JSON, ekspor PDF, dan
   badge SVG.
@@ -63,7 +67,7 @@ tersimpan di localStorage browser.
   token pemilik rahasia tinggal di browser dan server hanya menyimpan
   hash-nya), putihkan user agent persis CELAH
   `CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)` di WAF-mu
-  sendiri, lalu scan dalam domainmu: sampai 20 halaman sitemap,
+  sendiri, lalu scan dalam domainmu: sampai 30 halaman sitemap,
   inventaris aset lebih besar, dan versi plugin/theme yang sudah
   terdeteksi saja. Tanpa menyamar, tanpa bypass WAF — izinnya dari
   pemilik, dan verifikasi bisa dicabut kapan pun.
