@@ -83,6 +83,14 @@ tersimpan di localStorage browser.
 
 ### Docker (disarankan)
 
+Image siap pakai dari GHCR, tanpa build:
+
+```bash
+docker run -d --name celah -p 3000:3000 -v celah-data:/data ghcr.io/faudzanulhakim/celah:latest
+```
+
+Atau build dari source:
+
 ```bash
 git clone https://github.com/faudzanulhakim/celah-coys.git
 cd celah-coys

@@ -85,6 +85,14 @@ Your choice is stored in your browser's localStorage.
 
 ### Docker (recommended)
 
+Prebuilt image from GHCR, no build needed:
+
+```bash
+docker run -d --name celah -p 3000:3000 -v celah-data:/data ghcr.io/faudzanulhakim/celah:latest
+```
+
+Or build from source:
+
 ```bash
 git clone https://github.com/faudzanulhakim/celah-coys.git
 cd celah-coys
