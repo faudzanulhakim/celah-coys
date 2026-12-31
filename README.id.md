@@ -21,19 +21,28 @@ tersimpan di localStorage browser.
   (termasuk plugin/theme WordPress), runtime, server, dan build tool,
   hanya dari bukti yang bisa diperiksa: nama file berversi, banner file,
   meta generator, marker HTML khas, path aset, header/cookie khas.
-- **Analisis bundle JS (bukan render browser)** — bundle JS se-host yang
-  dirujuk halaman (plus script inline besar dan source map publik)
-  dibaca untuk pola khas framework/library SPA (React, Angular, Vue,
-  …). JavaScript target tidak pernah dijalankan, dan versi hanya
-  diklaim bila terbaca dari bundle.
+- **Render headless + analisis bundle JS** — dengan `CELAH_RENDER=1`
+  (default di image GHCR yang menyertakan Chromium sistem) halaman
+  utama benar-benar dirender Chromium headless dengan user agent jujur
+  CELAH: semua request browser diintersep dan divalidasi anti-SSRF,
+  download ditolak, tanpa klik/form submit, marker framework dan versi
+  dibaca dari DOM hasil render. Bila render mati/gagal, deteksi SPA
+  jatuh ke analisis bundle JS dan laporan melabeli metodenya apa
+  adanya. Chromium membuat image jauh lebih besar (ratusan MB); setel
+  `CELAH_RENDER=0` untuk melewati render.
 - **Permukaan subdomain dari CT log** — nama subdomain hanya dari
   sertifikat publik di Certificate Transparency log crt.sh (cache 24
   jam, tanpa tebakan/enumerasi); 20 teratas dicek permukaan ringannya.
   Kegagalan crt.sh tidak menggagalkan laporan utama, dan CVE subdomain
   hanya terbukti lewat scan penuh per subdomain.
-- **Pencocokan CVE** — OSV untuk paket npm dan advisory WPVulnerability
-  untuk WordPress/PHP/nginx/Apache, diperkaya status eksploitasi aktif
-  CISA KEV dan probabilitas eksploitasi FIRST EPSS.
+- **Pencocokan CVE** — OSV/GHSA untuk paket npm (alias GHSA ditampilkan
+  eksplisit), advisory WPVulnerability untuk WordPress/PHP/nginx/Apache,
+  dan NVD lewat peta CPE terkurasi untuk komponen non-ekosistem
+  (nginx, Apache httpd, PHP, OpenSSL, Node.js, IIS, LiteSpeed, Tomcat,
+  WordPress core), didedupe lintas sumber dengan sumber tercantum per
+  temuan, diperkaya status eksploitasi aktif CISA KEV dan probabilitas
+  eksploitasi FIRST EPSS. Respons NVD di-cache 24 jam di SQLite;
+  `NVD_API_KEY` opsional.
 - **Label keyakinan jujur** — Terkonfirmasi terdampak, Kemungkinan
   terdampak, Belum terverifikasi, Tidak terdampak, End-of-life. Banner
   server tidak pernah jadi CVE terkonfirmasi (backport distro), dan
@@ -166,6 +175,9 @@ Lihat [.env.example](.env.example). Yang utama:
 | `TRUST_PROXY` | `0` | Percaya `X-Forwarded-For` dari reverse proxy |
 | `MONITOR_REFRESH_MS` | `3600000` | Interval pemeriksaan pantauan (`0` = mati) |
 | `REPORT_RETENTION_HOURS` | `24` | Jam sebelum laporan server terhapus otomatis (`0` = mati) |
+| `CELAH_RENDER` | `1` di image GHCR, mati di luar itu | Render Chromium headless (`0` = analisis bundle saja) |
+| `CELAH_CHROMIUM_PATH` | terdeteksi otomatis | Path binary Chromium sistem |
+| `NVD_API_KEY` | kosong | API key NVD opsional untuk rate limit lebih longgar |
 
 ## API
 

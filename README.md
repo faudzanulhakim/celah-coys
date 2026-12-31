@@ -22,19 +22,29 @@ Your choice is stored in your browser's localStorage.
   servers, and build tools, from checkable evidence only: versioned
   file names, file banners, generator meta, distinctive HTML markers,
   asset paths, distinctive headers/cookies.
-- **JS bundle analysis (not a browser render)** — same-host JS bundles
-  referenced by the page (plus large inline scripts and public source
-  maps) are read for distinctive SPA framework/library patterns
-  (React, Angular, Vue, …). The target's JavaScript is never executed,
-  and a version is only claimed when it is read from the bundle.
+- **Headless render + JS bundle analysis** — with `CELAH_RENDER=1`
+  (default in the GHCR image, which ships system Chromium) the homepage
+  is really rendered by headless Chromium with CELAH's honest user
+  agent: every browser request is intercepted and anti-SSRF validated,
+  downloads are denied, there are no clicks or form submits, and
+  framework markers/versions are read from the rendered DOM. If render
+  is off or fails, SPA detection falls back to JS bundle analysis and
+  the report labels the method honestly. Chromium makes the image
+  significantly larger (hundreds of MB); set `CELAH_RENDER=0` to skip
+  rendering.
 - **Subdomain surface from the CT log** — subdomain names come only
   from public certificates in the crt.sh Certificate Transparency log
   (cached 24 hours, no guessing or enumeration); the top 20 get a
   light surface check. A crt.sh failure never fails the main report,
   and subdomain CVEs are only proven by a full scan per subdomain.
-- **CVE matching** — OSV for npm packages and WPVulnerability
-  advisories for WordPress/PHP/nginx/Apache, enriched with CISA KEV
-  active-exploitation status and FIRST EPSS exploitation probability.
+- **CVE matching** — OSV/GHSA for npm packages (GHSA aliases shown
+  explicitly), WPVulnerability advisories for WordPress/PHP/nginx/Apache,
+  and NVD via a hand-curated CPE map for non-ecosystem components
+  (nginx, Apache httpd, PHP, OpenSSL, Node.js, IIS, LiteSpeed, Tomcat,
+  WordPress core), deduplicated across sources with the sources listed
+  per finding, enriched with CISA KEV active-exploitation status and
+  FIRST EPSS exploitation probability. NVD responses are cached 24
+  hours in SQLite; `NVD_API_KEY` is optional.
 - **Honest confidence labels** — Confirmed affected, Likely affected,
   Unverified, Not affected, End-of-life. A server banner never becomes
   a confirmed CVE (distro backports), and a component without version
@@ -167,6 +177,9 @@ See [.env.example](.env.example). The main ones:
 | `TRUST_PROXY` | `0` | Trust `X-Forwarded-For` from the reverse proxy |
 | `MONITOR_REFRESH_MS` | `3600000` | Monitoring check interval (`0` = off) |
 | `REPORT_RETENTION_HOURS` | `24` | Hours before a server report is auto-deleted (`0` = off) |
+| `CELAH_RENDER` | `1` in the GHCR image, off otherwise | Headless Chromium render (`0` = bundle analysis only) |
+| `CELAH_CHROMIUM_PATH` | auto-detected | Path to the system Chromium binary |
+| `NVD_API_KEY` | unset | Optional NVD API key for a roomier rate limit |
 
 ## API
 
@@ -244,7 +257,7 @@ a claim of safety.
 - Pinning fetches to the validated IP is not available in the Bun
   runtime yet; mitigations and deploy recommendations are in
   [SECURITY.md](SECURITY.md).
-- CVE data comes from OSV, WPVulnerability, CISA KEV, and FIRST EPSS;
+- CVE data comes from OSV/GHSA, WPVulnerability, NVD, CISA KEV, and FIRST EPSS;
   its freshness follows those sources.
 
 ## Contributing
