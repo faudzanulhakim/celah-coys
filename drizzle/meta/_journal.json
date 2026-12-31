@@ -36,6 +36,13 @@
       "when": 1798644114047,
       "tag": "0005_monitor_domain_pantauan",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1798697106562,
+      "tag": "0006_mode_pemilik_terverifikasi",
+      "breakpoints": true
     }
   ]
 }
