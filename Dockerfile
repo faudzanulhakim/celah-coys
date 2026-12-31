@@ -1,17 +1,17 @@
 # CELAH mandiri — multi-stage, image akhir hanya berisi bundle server,
 # client hasil build, dan runtime Bun.
-FROM oven/bun:1.3.10-slim AS deps
+FROM oven/bun:1.4.4-slim AS deps
 WORKDIR /app
 COPY package.json bun.lock bunfig.toml ./
 RUN bun install --frozen-lockfile
 
-FROM oven/bun:1.3.10-slim AS build
+FROM oven/bun:1.4.4-slim AS build
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 RUN bun run build
 
-FROM oven/bun:1.3.10-slim AS runtime
+FROM oven/bun:1.4.4-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production \
     PORT=3000 \
