@@ -81,6 +81,18 @@ export interface ExportResult {
     score: number; label: string;
     items: { key: string; label: string; status: string; detail: string }[];
   } | null;
+  bundleAnalysis?: {
+    method: "analisis-bundle"; bundlesChecked: number; inlineChecked: number; sourceMapsChecked: number;
+  } | null;
+  subdomains?: {
+    domain: string; source: "crt.sh"; fetchedAt: string; fromCache: boolean;
+    totalFound: number; checkedCount: number;
+    entries: {
+      name: string; checked: boolean; status: number | null; title: string | null;
+      server: string | null; cdnWaf: string[]; stack: string[]; note: string | null;
+    }[];
+    error: string | null;
+  } | null;
   thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
   securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
   sitemap: { present: boolean; url: string | null; pagesChecked: string[] } | null;
@@ -174,8 +186,18 @@ const EXPORT_STRINGS = {
     mixedCount: (n: number) => `${n} aset http://`,
     tlsCipher: "Cipher TLS", certSan: "SAN sertifikat",
     scriptsCount: (n: number) => `${n} script`,
+    bundleLabel: "Analisis bundle JS",
+    bundleLine: (bundles: number, inline: number, maps: number) =>
+      `${bundles} bundle, ${inline} script inline, ${maps} source map publik dibaca untuk pola khas framework/library SPA. Ini analisis bundle, bukan render browser: JavaScript target tidak dijalankan.`,
+    subdomainsHeading: "Permukaan subdomain (CT log crt.sh)",
+    ctUnreadable: (error: string) => `CT log belum terbaca: ${error}`,
+    subdomainsNone: (domain: string) => `Tidak ada subdomain ${domain} tercatat di CT log crt.sh.`,
+    subdomainsIntro: (domain: string, total: number, checked: number) =>
+      `${total} subdomain tercatat di sertifikat publik ${domain}; ${checked} teratas dicek permukaan ringannya. CVE subdomain hanya terbukti lewat scan penuh per subdomain.`,
+    notConnected: "tidak terhubung",
+    ctRecordedUnchecked: "tercatat di CT log, belum dicek ringan",
     footerNote:
-      "Sumber data: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
+      "Sumber data: OSV, WPVulnerability, CISA KEV, FIRST EPSS, crt.sh (CT log). Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
     pageFooter: (target: string, page: number, total: number) =>
       `CELAH — laporan ${target} · halaman ${page} dari ${total}`,
   },
@@ -245,8 +267,18 @@ const EXPORT_STRINGS = {
     mixedCount: (n: number) => `${n} http:// asset${n === 1 ? "" : "s"}`,
     tlsCipher: "TLS cipher", certSan: "Certificate SAN",
     scriptsCount: (n: number) => `${n} script${n === 1 ? "" : "s"}`,
+    bundleLabel: "JS bundle analysis",
+    bundleLine: (bundles: number, inline: number, maps: number) =>
+      `${bundles} bundle${bundles === 1 ? "" : "s"}, ${inline} inline script${inline === 1 ? "" : "s"}, ${maps} public source map${maps === 1 ? "" : "s"} read for distinctive SPA framework/library patterns. This is bundle analysis, not a browser render: the target's JavaScript is never executed.`,
+    subdomainsHeading: "Subdomain surface (crt.sh CT log)",
+    ctUnreadable: (error: string) => `CT log not read yet: ${error}`,
+    subdomainsNone: (domain: string) => `No ${domain} subdomain is recorded in the crt.sh CT log.`,
+    subdomainsIntro: (domain: string, total: number, checked: number) =>
+      `${total} subdomain${total === 1 ? "" : "s"} recorded in public ${domain} certificates; the top ${checked} got a light surface check. Subdomain CVEs are only proven by a full scan per subdomain.`,
+    notConnected: "not connected",
+    ctRecordedUnchecked: "recorded in CT log, not lightly checked yet",
     footerNote:
-      "Data sources: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
+      "Data sources: OSV, WPVulnerability, CISA KEV, FIRST EPSS, crt.sh (CT log). Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
     pageFooter: (target: string, page: number, total: number) =>
       `CELAH — report for ${target} · page ${page} of ${total}`,
   },
@@ -547,6 +579,36 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
   }
   if (result.tls?.cipher) kv(x.tlsCipher, result.tls.cipher);
   if (result.tls?.san && result.tls.san.length > 0) kv(x.certSan, result.tls.san.join(", "));
+  if (result.bundleAnalysis) {
+    kv(x.bundleLabel, x.bundleLine(
+      result.bundleAnalysis.bundlesChecked,
+      result.bundleAnalysis.inlineChecked,
+      result.bundleAnalysis.sourceMapsChecked,
+    ));
+  }
+  if (result.subdomains) {
+    const subs = result.subdomains;
+    push(x.subdomainsHeading, 14, { bold: true, gapBefore: 20 });
+    if (subs.error) {
+      push(x.ctUnreadable(subs.error), 9.5, { color: DIM });
+    } else if (subs.entries.length === 0) {
+      push(x.subdomainsNone(subs.domain), 9.5, { color: DIM });
+    } else {
+      push(x.subdomainsIntro(subs.domain, subs.totalFound, subs.checkedCount), 9.5, { color: DIM });
+      for (const entry of subs.entries) {
+        const status = entry.checked
+          ? entry.status === null ? x.notConnected : `HTTP ${entry.status}`
+          : x.ctRecordedUnchecked;
+        push(`${entry.name} — ${status}${entry.title ? ` · ${entry.title}` : ""}`, 10.5, { bold: true, gapBefore: 8 });
+        const detail = [
+          entry.stack.length ? entry.stack.join(" · ") : null,
+          [entry.server, ...entry.cdnWaf].filter(Boolean).join(" · ") || null,
+          entry.note,
+        ].filter(Boolean).join(" — ");
+        if (detail) push(detail, 9.5, { color: DIM, indent: 14 });
+      }
+    }
+  }
 
   for (const note of result.notes) push(note, 9.5, { color: DIM, gapBefore: 10 });
   push(x.footerNote, 9, { color: DIM, gapBefore: 16 });

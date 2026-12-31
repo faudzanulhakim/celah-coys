@@ -371,7 +371,15 @@ export function App() {
       setStage(3);
       const finish = await api.scanFinish({ scanId: start.scanId, ownerToken: start.ownerToken });
       if (!finish.ok || !finish.result) throw new Error(finish.error ?? t.scanMatchFailed);
-      return { result: finish.result, shareToken: finish.shareToken, ownerToken: start.ownerToken };
+      // Tahap 4 terpisah: CT log crt.sh lambat/kadang gagal, jadi
+      // kegagalannya tidak boleh menggagalkan laporan utama.
+      setStage(4);
+      let result = finish.result;
+      try {
+        const subs = await api.scanSubdomains({ scanId: start.scanId, ownerToken: start.ownerToken });
+        if (subs.ok && subs.result) result = subs.result;
+      } catch { /* laporan utama tetap ditampilkan apa adanya */ }
+      return { result, shareToken: finish.shareToken, ownerToken: start.ownerToken };
     },
     onSuccess: (data) => {
       showReport(data.result, data.shareToken);
@@ -466,7 +474,7 @@ export function App() {
             </p>
           </div>
           <div className="flex items-center gap-4 text-[13px]">
-            <span className="hidden text-[var(--dim)] lg:inline">OSV · WPVulnerability · CISA KEV · FIRST EPSS</span>
+            <span className="hidden text-[var(--dim)] lg:inline">OSV · WPVulnerability · CISA KEV · FIRST EPSS · crt.sh</span>
             <span className="font-mono tabular-nums text-[var(--dim)]" aria-label={t.clockLabel}>{clock}</span>
             <span className="flex rounded-full bg-[var(--surface)] p-1 shadow-[var(--shadow-soft)]" role="group" aria-label={t.langLabel}>
               {(["id", "en"] as Lang[]).map((code) => (
@@ -552,7 +560,16 @@ export function App() {
           </aside>
         </div>
 
-        {result && !scanning && <Ledger result={result} />}
+        {result && !scanning && (
+          <Ledger
+            result={result}
+            onScanSubdomain={(name) => {
+              setTarget(name);
+              window.scrollTo({ top: 0, behavior: "smooth" });
+              runScan(name);
+            }}
+          />
+        )}
       </div>
     </div>
   );
@@ -913,6 +930,14 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
         (f) =>
           `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
       ),
+      ...(result.bundleAnalysis && result.bundleAnalysis.bundlesChecked > 0
+        ? [t.summaryBundleLine(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)]
+        : []),
+      ...(result.subdomains && !result.subdomains.error
+        ? [t.summarySubdomainsLine(result.subdomains.totalFound, result.subdomains.checkedCount)]
+        : result.subdomains?.error
+          ? [t.summarySubdomainsError(result.subdomains.error)]
+          : []),
       t.scannedLine(formatTime(result.scannedAt, lang), result.finalUrl),
     ];
     await copyWithFeedback("ringkasan", lines.join("\n"));
@@ -962,6 +987,12 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
     [t.metaAssetEvidence, result.assetChecksCount ? t.filesCount(result.assetChecksCount) : t.noneWord],
     ["security.txt", result.securityTxt?.present ? t.presentWord : result.securityTxt ? t.notFoundWord : t.notRecorded],
     [t.metaSitemapPages, result.sitemap ? t.pagesCount(result.sitemap.pagesChecked.length) : t.notRecorded],
+    ...(result.bundleAnalysis
+      ? [[t.metaBundle, t.metaBundleValue(result.bundleAnalysis.bundlesChecked, result.bundleAnalysis.sourceMapsChecked)] as [string, string]]
+      : []),
+    ...(result.subdomains
+      ? [[t.metaSubdomains, result.subdomains.error ? t.metaSubdomainsUnreadable : t.metaSubdomainsValue(result.subdomains.totalFound, result.subdomains.checkedCount)] as [string, string]]
+      : []),
     ...(result.cdnWaf.length > 0
       ? [["CDN/WAF", result.cdnWaf.map((c) => c.name).join(" · ")] as [string, string]]
       : []),
@@ -2135,7 +2166,7 @@ function Favicon({ url, target, small = false }: { url: string | null; target: s
 }
 
 /* Ledger bukti: satu permukaan di bawah bidang kaca. */
-function Ledger({ result }: { result: ScanResult }) {
+function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdomain: (name: string) => void }) {
   const { t } = useLang();
   const kevCount = result.findings.filter((f) => f.kev).length;
   return (
@@ -2166,6 +2197,7 @@ function Ledger({ result }: { result: ScanResult }) {
       )}
       <StackTable result={result} />
       <SurfaceSection result={result} />
+      <SubdomainSection result={result} onScanSubdomain={onScanSubdomain} />
       {result.notes.map((note) => (
         <p key={note} className="pt-4 text-sm text-[var(--dim)]">{note}</p>
       ))}
@@ -2655,6 +2687,23 @@ function SurfaceSection({ result }: { result: ScanResult }) {
           )}
         </DetailItem>
 
+        <DetailItem label={t.bundleLabel}>
+          {result.bundleAnalysis === null ? (
+            result.partialReport ? t.bundlePartial : t.notRecordedReport
+          ) : result.bundleAnalysis.bundlesChecked === 0 && result.bundleAnalysis.inlineChecked === 0 ? (
+            t.bundleNone
+          ) : (
+            <>
+              {t.bundleRead(
+                result.bundleAnalysis.bundlesChecked,
+                result.bundleAnalysis.inlineChecked,
+                result.bundleAnalysis.sourceMapsChecked,
+              )}
+              <span className="block pt-0.5 text-xs text-[var(--dim)]">{t.bundleNote}</span>
+            </>
+          )}
+        </DetailItem>
+
         <DetailItem label={t.thirdPartyLabel}>
           {result.thirdPartyScripts.length === 0 ? t.noneDetected : (
             <span className="flex flex-col gap-1.5">
@@ -2677,6 +2726,130 @@ function SurfaceSection({ result }: { result: ScanResult }) {
             </span>
           )}
         </DetailItem>
+      </div>
+    </>
+  );
+}
+
+// Permukaan subdomain dari CT log: nama hanya dari sertifikat publik
+// yang pernah terbit (crt.sh), pemeriksaan ringan maks 20 teratas.
+// CVE subdomain tidak diklaim di sini; scan penuh per subdomain yang
+// membuktikannya.
+function SubdomainSection({
+  result,
+  onScanSubdomain,
+}: {
+  result: ScanResult;
+  onScanSubdomain: (name: string) => void;
+}) {
+  const { t } = useLang();
+  const subs = result.subdomains;
+  return (
+    <>
+      <SectionHeading
+        aside={
+          subs && !subs.error ? (
+            <span className="text-[13px] text-[var(--dim)]">
+              {t.subdomainsAside(subs.totalFound, subs.checkedCount, subs.fromCache)}
+            </span>
+          ) : undefined
+        }
+      >
+        {t.subdomainsHeading}
+      </SectionHeading>
+      <div className="pb-2">
+        {subs === null ? (
+          <p className="border-t border-[var(--border)] py-3.5 text-sm text-[var(--dim)]">
+            {t.subdomainsNotRecorded}
+          </p>
+        ) : subs.error ? (
+          <p className="border-t border-[var(--border)] py-3.5 text-sm">
+            <span className="font-medium verdict-kemungkinan">{t.ctUnreadable}</span>{" "}
+            <span className="text-[var(--dim)]">{subs.error}</span>
+          </p>
+        ) : subs.entries.length === 0 ? (
+          <p className="border-t border-[var(--border)] py-3.5 text-sm text-[var(--dim)]">
+            {t.subdomainsNone(subs.domain, subs.totalFound)}
+          </p>
+        ) : (
+          <>
+            <p className="pt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+              {t.subdomainsIntro(subs.domain, subs.checkedCount)}
+            </p>
+            <div>
+              {subs.entries.map((entry) => (
+                <div
+                  key={entry.name}
+                  className="flex flex-wrap items-baseline gap-x-4 gap-y-1.5 border-t border-[var(--border)] py-3.5"
+                >
+                  <span className="evidence-text min-w-0 font-mono text-sm font-semibold">{entry.name}</span>
+                  {entry.checked ? (
+                    entry.status === null ? (
+                      <span
+                        className="rounded-full px-3 py-1 text-[11px] font-semibold text-[var(--dim)]"
+                        style={{ background: "var(--unknown-bg)" }}
+                      >
+                        {t.notConnected}
+                      </span>
+                    ) : (
+                      <span
+                        className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                          entry.status < 400
+                            ? "text-[var(--safe)]"
+                            : entry.status === 403 || entry.status === 401
+                              ? "text-[var(--warning)]"
+                              : "text-[var(--dim)]"
+                        }`}
+                        style={{
+                          background:
+                            entry.status < 400
+                              ? "var(--safe-bg)"
+                              : entry.status === 403 || entry.status === 401
+                                ? "var(--warning-bg)"
+                                : "var(--unknown-bg)",
+                        }}
+                      >
+                        HTTP {entry.status}
+                      </span>
+                    )
+                  ) : (
+                    <span
+                      className="rounded-full px-3 py-1 text-[11px] font-semibold text-[var(--dim)]"
+                      style={{ background: "var(--unknown-bg)" }}
+                    >
+                      {t.ctRecorded}
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1 text-sm text-[var(--dim)]">
+                    {entry.title && <span className="text-[var(--text)]">{entry.title}</span>}
+                    {entry.stack.length > 0 && (
+                      <span className="block pt-0.5">{entry.stack.join(" · ")}</span>
+                    )}
+                    {(entry.server || entry.cdnWaf.length > 0) && (
+                      <span className="evidence-text block pt-0.5 font-mono text-xs">
+                        {[entry.server, ...entry.cdnWaf].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                    {entry.note && <span className="block pt-0.5 text-xs">{entry.note}</span>}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onScanSubdomain(entry.name)}
+                    aria-label={t.scanFullAria(entry.name)}
+                    className="shrink-0 rounded-full bg-[var(--surface-2)] px-4 py-2 text-[13px] font-semibold transition-transform duration-300 hover:-translate-y-0.5"
+                  >
+                    {t.scanFull}
+                  </button>
+                </div>
+              ))}
+            </div>
+            {subs.totalFound > subs.entries.length && (
+              <p className="pt-3 text-[13px] text-[var(--dim)]">
+                {t.showingSubdomains(subs.entries.length, subs.totalFound)}
+              </p>
+            )}
+          </>
+        )}
       </div>
     </>
   );

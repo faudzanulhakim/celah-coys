@@ -49,8 +49,9 @@ const id = {
   fillDomain: "Isi domain atau URL dulu, misalnya example.com.",
   stages: [
     "Mengambil halaman utama, header, DNS, dan TLS",
-    "Memeriksa bukti versi aset, security.txt, sitemap, dan CORS",
+    "Memeriksa bukti versi aset & bundle JS, security.txt, sitemap, dan CORS",
     "Mencocokkan CVE dari OSV, WPVulnerability, CISA KEV, dan FIRST EPSS",
+    "Membaca CT log crt.sh dan permukaan subdomain (bisa agak lama)",
   ],
   kind: {
     server: "Server", runtime: "Runtime", cms: "CMS", plugin: "Plugin",
@@ -86,7 +87,7 @@ const id = {
   glassDesc:
     "Masukkan satu domain di bawah. Retakan yang muncul adalah CVE nyata — panjangnya CVSS, tebalnya EPSS, merahnya KEV.",
   threat: "ancaman",
-  stageAria: (stage: number) => `Tahap ${stage} dari 3`,
+  stageAria: (stage: number) => `Tahap ${stage} dari 4`,
   formLabel: "Domain atau URL publik",
   scanningBtn: "Memindai…",
   tryLabel: "Coba:",
@@ -407,6 +408,45 @@ const id = {
   thirdPartyTotal: (scripts: number, hosts: number, sriOk: number, sriTotal: number) =>
     `Total ${scripts} script dari ${hosts} host · SRI ${sriOk}/${sriTotal}`,
 
+  // Analisis bundle JS + permukaan subdomain CT log.
+  metaBundle: "Analisis bundle JS",
+  metaBundleValue: (bundles: number, maps: number) =>
+    `${bundles} bundle · ${maps} source map (bukan render)`,
+  metaSubdomains: "Subdomain CT log",
+  metaSubdomainsValue: (total: number, checked: number) =>
+    `${total} tercatat · ${checked} dicek ringan`,
+  metaSubdomainsUnreadable: "belum terbaca",
+  summaryBundleLine: (bundles: number, maps: number) =>
+    `Analisis bundle JS (bukan render): ${bundles} bundle, ${maps} source map publik.`,
+  summarySubdomainsLine: (total: number, checked: number) =>
+    `Permukaan subdomain CT log: ${total} tercatat, ${checked} dicek ringan.`,
+  summarySubdomainsError: (error: string) =>
+    `Permukaan subdomain CT log belum terbaca: ${error}`,
+  bundleLabel: "Analisis bundle JS",
+  bundlePartial:
+    "tidak bisa dilakukan — halaman utama tidak terbaca, jadi bundle-nya tidak diketahui",
+  bundleNone: "tidak ada bundle JS se-host yang dirujuk halaman utama",
+  bundleRead: (bundles: number, inline: number, maps: number) =>
+    `${bundles} bundle${inline > 0 ? ` · ${inline} script inline` : ""}${maps > 0 ? ` · ${maps} source map publik` : ""} dibaca untuk pola khas framework/library SPA.`,
+  bundleNote:
+    "Ini analisis bundle, bukan render browser: JavaScript target tidak dijalankan. Versi hanya diklaim bila terbaca dari pola khas di bundle; library di bundle tanpa versi terbaca tetap belum terverifikasi di tabel stack.",
+  subdomainsHeading: "Permukaan subdomain",
+  subdomainsAside: (total: number, checked: number, fromCache: boolean) =>
+    `${total} subdomain di CT log · ${checked} dicek ringan${fromCache ? " · dari cache 24 jam" : ""}`,
+  subdomainsNotRecorded:
+    "Tidak tercatat di laporan ini. Scan ulang domainnya untuk membaca permukaan subdomain dari CT log.",
+  ctUnreadable: "CT log belum terbaca.",
+  subdomainsNone: (domain: string, total: number) =>
+    `Tidak ada subdomain ${domain} yang tercatat di CT log crt.sh${total > 0 ? " selain host yang baru saja di-scan" : ""}. Itu berarti belum ada sertifikat publik untuk subdomainnya, bukan bukti subdomain tidak ada.`,
+  subdomainsIntro: (domain: string, checked: number) =>
+    `Nama-nama ini dari sertifikat publik ${domain} di Certificate Transparency log (crt.sh), bukan tebakan. ${checked} teratas dicek permukaan ringannya (status, judul, server/CDN, stack terbaca); CVE-nya hanya terbukti lewat scan penuh per subdomain.`,
+  notConnected: "tidak terhubung",
+  ctRecorded: "tercatat di CT log",
+  showingSubdomains: (shown: number, total: number) =>
+    `Menampilkan ${shown} dari ${total} subdomain tercatat; sisanya tidak ditampilkan agar laporan tetap terbaca.`,
+  scanFull: "Scan penuh",
+  scanFullAria: (name: string) => `Scan penuh subdomain ${name}`,
+
   tooManyScans: "Terlalu banyak scan dari alamat ini. Tunggu sebentar, lalu coba lagi.",
   serverNoAnswer: "Server CELAH tidak menjawab. Coba lagi.",
 
@@ -531,8 +571,9 @@ const en: Strings = {
   fillDomain: "Enter a domain or URL first, e.g. example.com.",
   stages: [
     "Fetching the homepage, headers, DNS, and TLS",
-    "Checking asset version evidence, security.txt, sitemap, and CORS",
+    "Checking asset & JS bundle version evidence, security.txt, sitemap, and CORS",
     "Matching CVEs from OSV, WPVulnerability, CISA KEV, and FIRST EPSS",
+    "Reading the crt.sh CT log and subdomain surface (can take a while)",
   ],
   kind: {
     server: "Server", runtime: "Runtime", cms: "CMS", plugin: "Plugin",
@@ -568,7 +609,7 @@ const en: Strings = {
   glassDesc:
     "Enter one domain below. The cracks that appear are real CVEs — length is CVSS, thickness is EPSS, red is KEV.",
   threat: "threat",
-  stageAria: (stage) => `Stage ${stage} of 3`,
+  stageAria: (stage) => `Stage ${stage} of 4`,
   formLabel: "Public domain or URL",
   scanningBtn: "Scanning…",
   tryLabel: "Try:",
@@ -886,6 +927,45 @@ const en: Strings = {
   mixedCount: (n: number) => `${n} http:// asset${n === 1 ? "" : "s"} loaded on the https page`,
   thirdPartyTotal: (scripts: number, hosts: number, sriOk: number, sriTotal: number) =>
     `${scripts} script${scripts === 1 ? "" : "s"} from ${hosts} host${hosts === 1 ? "" : "s"} · SRI ${sriOk}/${sriTotal}`,
+
+  // JS bundle analysis + CT log subdomain surface.
+  metaBundle: "JS bundle analysis",
+  metaBundleValue: (bundles, maps) =>
+    `${bundles} bundle${bundles === 1 ? "" : "s"} · ${maps} source map${maps === 1 ? "" : "s"} (not a render)`,
+  metaSubdomains: "CT log subdomains",
+  metaSubdomainsValue: (total, checked) =>
+    `${total} recorded · ${checked} lightly checked`,
+  metaSubdomainsUnreadable: "not read yet",
+  summaryBundleLine: (bundles, maps) =>
+    `JS bundle analysis (not a render): ${bundles} bundle${bundles === 1 ? "" : "s"}, ${maps} public source map${maps === 1 ? "" : "s"}.`,
+  summarySubdomainsLine: (total, checked) =>
+    `CT log subdomain surface: ${total} recorded, ${checked} lightly checked.`,
+  summarySubdomainsError: (error) =>
+    `CT log subdomain surface not read yet: ${error}`,
+  bundleLabel: "JS bundle analysis",
+  bundlePartial:
+    "could not be done — the homepage could not be read, so its bundles are unknown",
+  bundleNone: "no same-host JS bundle is referenced by the homepage",
+  bundleRead: (bundles, inline, maps) =>
+    `${bundles} bundle${bundles === 1 ? "" : "s"}${inline > 0 ? ` · ${inline} inline script${inline === 1 ? "" : "s"}` : ""}${maps > 0 ? ` · ${maps} public source map${maps === 1 ? "" : "s"}` : ""} read for distinctive SPA framework/library patterns.`,
+  bundleNote:
+    "This is bundle analysis, not a browser render: the target's JavaScript is never executed. A version is only claimed when it is read from a distinctive pattern in the bundle; a library in the bundle without a readable version stays unverified in the stack table.",
+  subdomainsHeading: "Subdomain surface",
+  subdomainsAside: (total, checked, fromCache) =>
+    `${total} subdomain${total === 1 ? "" : "s"} in the CT log · ${checked} lightly checked${fromCache ? " · from the 24-hour cache" : ""}`,
+  subdomainsNotRecorded:
+    "Not recorded in this report. Rescan the domain to read its subdomain surface from the CT log.",
+  ctUnreadable: "CT log not read yet.",
+  subdomainsNone: (domain, total) =>
+    `No ${domain} subdomain is recorded in the crt.sh CT log${total > 0 ? " other than the host just scanned" : ""}. That means no public certificate exists for its subdomains yet, not proof that no subdomain exists.`,
+  subdomainsIntro: (domain, checked) =>
+    `These names come from public ${domain} certificates in the Certificate Transparency log (crt.sh), not guesses. The top ${checked} got a light surface check (status, title, server/CDN, readable stack); their CVEs are only proven by a full scan per subdomain.`,
+  notConnected: "not connected",
+  ctRecorded: "recorded in CT log",
+  showingSubdomains: (shown, total) =>
+    `Showing ${shown} of ${total} recorded subdomains; the rest are omitted to keep the report readable.`,
+  scanFull: "Full scan",
+  scanFullAria: (name) => `Full scan of subdomain ${name}`,
 
   tooManyScans: "Too many scans from this address. Wait a moment, then try again.",
   serverNoAnswer: "The CELAH server did not answer. Try again.",
