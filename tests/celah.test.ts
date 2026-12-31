@@ -1,10 +1,15 @@
 // Test CELAH tanpa jaringan: fixture HTML lokal + mock fetch advisory.
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  computeSurfaceScore,
+  detectCdnWaf,
+  parseCookies,
+  parseEmailAuth,
   parseTarget,
   safeFetch,
   stageFetchHomepage,
   stageMatchCves,
+  versionFromQuery,
   type PartialScan,
 } from "../server/src/scanner";
 import { SlidingWindowLimiter, isReportExpired } from "../standalone/abuse";
@@ -93,6 +98,13 @@ function partialWith(components: PartialScan["components"]): PartialScan {
     thirdPartyScripts: [],
     securityTxt: null,
     sitemap: null,
+    partialReport: false,
+    partialReason: null,
+    dns: null,
+    cookies: [],
+    cors: null,
+    mixedContent: null,
+    cdnWaf: [],
     components,
     assetChecks: [],
     wpEvidence: [],
@@ -210,5 +222,107 @@ describe("rate limit", () => {
     expect(limiter.allow("1.2.3.4", t0 + 61_000)).toBe(true);
     limiter.refund("5.6.7.8");
     expect(limiter.count("5.6.7.8", t0 + 2000)).toBe(0);
+  });
+});
+
+describe("helper permukaan baru (tanpa jaringan)", () => {
+  test("parseEmailAuth membaca SPF -all dan DMARC reject pct", () => {
+    const auth = parseEmailAuth(
+      ["google-site-verification=abc", "v=spf1 include:_spf.example.com -all"],
+      ["v=DMARC1; p=reject; pct=50; rua=mailto:dmarc@example.com"],
+    );
+    expect(auth.spfAll).toBe("-");
+    expect(auth.dmarcPolicy).toBe("reject");
+    expect(auth.dmarcPct).toBe(50);
+    const none = parseEmailAuth([], []);
+    expect(none.spf).toBeNull();
+    expect(none.dmarc).toBeNull();
+    expect(none.dmarcPolicy).toBeNull();
+  });
+
+  test("detectCdnWaf dari header dan CNAME, tanpa mengarang", () => {
+    const cf = detectCdnWaf(new Headers({ "cf-ray": "abc-SIN", server: "cloudflare" }));
+    expect(cf.map((c) => c.name)).toEqual(["Cloudflare"]);
+    const viaCname = detectCdnWaf(new Headers(), ["d123.cloudfront.net"]);
+    expect(viaCname.map((c) => c.name)).toEqual(["AWS CloudFront"]);
+    expect(detectCdnWaf(new Headers({ server: "nginx/1.24.0" }))).toEqual([]);
+  });
+
+  test("versionFromQuery: ver x.y diterima, v pendek ditolak", () => {
+    expect(versionFromQuery(new URL("https://example.com/a.js?ver=3.4.1"))).toBe("3.4.1");
+    expect(versionFromQuery(new URL("https://example.com/a.js?version=1.2"))).toBe("1.2");
+    expect(versionFromQuery(new URL("https://example.com/a.js?v=1.2.3"))).toBe("1.2.3");
+    expect(versionFromQuery(new URL("https://example.com/a.js?v=12345"))).toBeNull();
+    expect(versionFromQuery(new URL("https://example.com/a.js?v=1.2"))).toBeNull();
+  });
+
+  test("parseCookies membaca flag tanpa menyimpan nilai", () => {
+    const cookies = parseCookies([
+      "session=rahasia; Secure; HttpOnly; SameSite=Lax; Path=/",
+      "pref=dark; Path=/",
+    ]);
+    expect(cookies).toEqual([
+      { name: "session", secure: true, httpOnly: true, sameSite: "Lax" },
+      { name: "pref", secure: false, httpOnly: false, sameSite: null },
+    ]);
+    expect(JSON.stringify(cookies)).not.toContain("rahasia");
+  });
+
+  test("computeSurfaceScore: kuat vs lemah, item tak diketahui tidak dihitung", () => {
+    const strong = partialWith([]);
+    strong.securityHeaders = Array.from({ length: 8 }, (_, i) => ({
+      name: `h${i}`, present: true, value: "x",
+    }));
+    strong.tls = {
+      issuer: "CA", subject: "example.com", validFrom: null, validTo: null,
+      daysLeft: 90, protocol: "TLSv1.3", authorized: true, san: ["example.com"], cipher: "TLS_AES_256_GCM_SHA384",
+    };
+    strong.dns = {
+      host: "example.com", domain: "example.com", a: ["93.184.216.34"], aaaa: [], cname: [],
+      mx: [{ exchange: "mail.example.com", priority: 10 }],
+      spf: "v=spf1 -all", spfAll: "-", dmarc: "v=DMARC1; p=reject",
+      dmarcPolicy: "reject", dmarcPct: null, caa: [], txtCount: 1,
+      dnssec: true, dnssecNote: null,
+    };
+    strong.cookies = [{ name: "s", secure: true, httpOnly: true, sameSite: "Lax" }];
+    strong.cors = { checked: true, problem: false, allowOrigin: null, allowCredentials: false, note: "ok" };
+    strong.mixedContent = { count: 0, examples: [] };
+    strong.securityTxt = { present: true, url: "https://example.com/.well-known/security.txt", contact: "mailto:a@example.com", expires: null };
+    const strongScore = computeSurfaceScore(strong);
+    expect(strongScore.score).toBe(100);
+    expect(strongScore.label).toBe("Kuat");
+
+    const weak = partialWith([]);
+    weak.finalUrl = "http://example.com/";
+    weak.securityHeaders = Array.from({ length: 8 }, (_, i) => ({
+      name: `h${i}`, present: false, value: null,
+    }));
+    weak.dns = { ...strong.dns, spf: null, spfAll: null, dmarc: null, dmarcPolicy: null, dnssec: false };
+    weak.cors = { checked: true, problem: true, allowOrigin: "*", allowCredentials: true, note: "buruk" };
+    weak.mixedContent = { count: 2, examples: ["http://example.com/a.js"] };
+    weak.securityTxt = { present: false, url: null, contact: null, expires: null };
+    const weakScore = computeSurfaceScore(weak);
+    expect(weakScore.score).toBeLessThan(40);
+    expect(weakScore.label).toBe("Lemah");
+    // Cookie tak teramati = tidak diketahui, tidak ikut penyebut.
+    expect(weakScore.items.find((i) => i.key === "cookie")?.status).toBe("tidak diketahui");
+  });
+
+  test("laporan parsial 403 dari fixture, bukan error total", async () => {
+    mockFetch(
+      () =>
+        new Response("Forbidden", {
+          status: 403,
+          headers: { "content-type": "text/html", server: "cloudflare", "cf-ray": "abc-SIN" },
+        }),
+    );
+    const partial = await stageFetchHomepage("blocked.example.com", publicResolver);
+    expect(partial.partialReport).toBe(true);
+    expect(partial.httpStatus).toBe(403);
+    expect(partial.partialReason).toContain("403");
+    expect(partial.cdnWaf.map((c) => c.name)).toContain("Cloudflare");
+    const score = computeSurfaceScore(partial);
+    expect(score.score).toBeGreaterThanOrEqual(0);
+    expect(score.items.length).toBeGreaterThan(0);
   });
 });
