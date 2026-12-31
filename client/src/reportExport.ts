@@ -1,0 +1,527 @@
+/* Ekspor laporan CELAH: badge SVG statis dan PDF teks asli yang dibuat
+   di browser dari data laporan nyata. window.print tidak bekerja di
+   iframe Muse, jadi PDF dibangun langsung sebagai berkas PDF. */
+
+import { localeFor, type Lang } from "./lang";
+
+export interface ExportFinding {
+  component: string;
+  version: string;
+  cveId: string;
+  severityLabel: string | null;
+  cvss: number | null;
+  cvssVector: string | null;
+  summary: string;
+  fixedVersion: string | null;
+  affectedRange: string | null;
+  references: { type: string; url: string }[];
+  kev: boolean;
+  kevDateAdded: string | null;
+  epss: number | null;
+  epssPercentile: number | null;
+  confidence: "terkonfirmasi" | "kemungkinan";
+  evidence: string;
+}
+
+export interface ExportComponent {
+  name: string;
+  kind: string;
+  version: string | null;
+  versionConfidence: string;
+  evidence: string;
+  note: string | null;
+  checkedCve: boolean;
+  eol?: string | null;
+}
+
+export interface ExportResult {
+  target: string;
+  finalUrl: string;
+  httpStatus: number;
+  scannedAt: string;
+  durationMs: number | null;
+  pageTitle: string | null;
+  serverHeader: string | null;
+  assetCount: number;
+  assetChecksCount: number;
+  redirectChain: { url: string; status: number }[];
+  securityHeaders: { name: string; present: boolean; value: string | null }[];
+  tls: {
+    issuer: string | null;
+    subject: string | null;
+    validFrom: string | null;
+    validTo: string | null;
+    daysLeft: number | null;
+    protocol: string | null;
+    authorized: boolean;
+  } | null;
+  thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
+  securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
+  sitemap: { present: boolean; url: string | null; pagesChecked: string[] } | null;
+  verdict: "bahaya" | "kemungkinan" | "aman" | "belum";
+  findings: ExportFinding[];
+  components: ExportComponent[];
+  notes: string[];
+}
+
+const VERDICT_WORD: Record<Lang, Record<ExportResult["verdict"], string>> = {
+  id: {
+    bahaya: "Bahaya",
+    kemungkinan: "Kemungkinan",
+    aman: "Aman",
+    belum: "Belum terverifikasi",
+  },
+  en: {
+    bahaya: "Danger",
+    kemungkinan: "Likely affected",
+    aman: "Safe",
+    belum: "Unverified",
+  },
+};
+
+/* Label ekspor (badge/PDF) mengikuti bahasa UI; bukti/notes dari server
+   tetap apa adanya. */
+const EXPORT_STRINGS = {
+  id: {
+    tagline: "Temukan celah CVE di domain publikmu, lengkap dengan buktinya.",
+    summaryUnverified:
+      "Tidak ada CVE cocok dari yang berhasil diperiksa, tetapi ada komponen yang belum bisa dicocokkan ke data CVE, jadi belum bisa dinyatakan aman.",
+    summaryNone: "Tidak ada CVE yang cocok dengan komponen berversi yang berhasil diperiksa.",
+    summaryCounts: (c: number, p: number, k: number) =>
+      `${c} CVE terkonfirmasi, ${p} kemungkinan terdampak${k ? `, ${k} di antaranya dieksploitasi aktif (CISA KEV)` : ""}.`,
+    scanSummary: "Ringkasan scan",
+    finalUrl: "URL final", httpStatus: "Status HTTP", scanTime: "Waktu scan",
+    duration: "Durasi", notRecorded: "tidak tercatat",
+    seconds: (n: string) => `${n} detik`,
+    server: "Server", notAnnounced: "tidak diumumkan",
+    assets: "Aset dirujuk", assetsCount: (n: number) => `${n} aset`,
+    assetEvidence: "Bukti aset diperiksa", filesCount: (n: number) => `${n} berkas`,
+    none: "tidak ada",
+    components: "Komponen terdeteksi", componentsCount: (n: number) => `${n} komponen`,
+    reportLink: "Link laporan",
+    findings: (n: number) => `Temuan CVE (${n})`,
+    noFindings: "Tidak ada temuan CVE pada laporan ini.",
+    confidence: { terkonfirmasi: "terkonfirmasi", kemungkinan: "kemungkinan" },
+    kevActive: "KEV dieksploitasi aktif",
+    evidence: "Bukti versi", affectedRange: "Rentang terdampak",
+    notProvided: "tidak disediakan sumber data",
+    scoreUnavailable: "skor tidak tersedia",
+    epss: (v: string, pct: string | null) =>
+      `${v} probabilitas eksploitasi 30 hari${pct !== null ? ` · persentil ${pct}` : ""}`,
+    notAvailable: "tidak tersedia",
+    kevListed: (date: string | null) => `terdaftar, dieksploitasi aktif${date ? ` sejak ${date}` : ""}`,
+    kevNotListed: "tidak terdaftar",
+    fix: "Perbaikan",
+    fixText: (c: string, v: string | null) =>
+      v ? `update ${c} ke ${v} atau lebih baru, lalu scan ulang` : `update ${c} ke versi terbaru yang tersedia, lalu scan ulang`,
+    reference: "Referensi",
+    stack: "Stack terekspos",
+    stackEmpty: "Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.",
+    status: { bahaya: "Bahaya", kemungkinan: "Kemungkinan", aman: "Tidak terdampak", belum: "Belum terverifikasi" },
+    evidenceWord: (c: string) => `bukti ${c}`,
+    surface: "Permukaan publik",
+    tls: "Sertifikat TLS",
+    tlsNone: "tidak ada — halaman dilayani lewat HTTP",
+    issuerUnreadable: "issuer tidak terbaca",
+    expires: (d: string) => `kedaluwarsa ${d}`,
+    daysLeft: (n: number) => `sisa ${n} hari`,
+    chainUnverified: "rantai sertifikat tidak terverifikasi",
+    tlsUnavailable: "tidak bisa diambil saat scan ini",
+    secHeaders: (a: number, b: number) => `Header keamanan (${a}/${b})`,
+    present: "ada", absent: "tidak ada",
+    notRecordedReport: "tidak tercatat di laporan ini",
+    contact: "kontak", expiresWord: "kedaluwarsa",
+    securityTxtNotFound: "tidak ditemukan di /.well-known/security.txt maupun /security.txt",
+    sitemapPages: (n: number) => `${n} halaman publik diperiksa`,
+    sitemapNotFound: "tidak ditemukan sitemap publik",
+    redirects: "Redirect", noRedirect: "tidak ada redirect",
+    thirdParty: "Script pihak ketiga", noneDetected: "tidak ada yang terdeteksi",
+    scriptsCount: (n: number) => `${n} script`,
+    footerNote:
+      "Sumber data: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
+    pageFooter: (target: string, page: number, total: number) =>
+      `CELAH — laporan ${target} · halaman ${page} dari ${total}`,
+  },
+  en: {
+    tagline: "Find the CVE cracks in your public domain, evidence included.",
+    summaryUnverified:
+      "No matching CVE among what could be checked, but some components could not be matched against CVE data, so this cannot be called safe yet.",
+    summaryNone: "No CVE matches the versioned components that could be checked.",
+    summaryCounts: (c: number, p: number, k: number) =>
+      `${c} confirmed CVE${c === 1 ? "" : "s"}, ${p} likely affected${k ? `, ${k} of them actively exploited (CISA KEV)` : ""}.`,
+    scanSummary: "Scan summary",
+    finalUrl: "Final URL", httpStatus: "HTTP status", scanTime: "Scan time",
+    duration: "Duration", notRecorded: "not recorded",
+    seconds: (n: string) => `${n} s`,
+    server: "Server", notAnnounced: "not announced",
+    assets: "Referenced assets", assetsCount: (n: number) => `${n} asset${n === 1 ? "" : "s"}`,
+    assetEvidence: "Asset evidence checked", filesCount: (n: number) => `${n} file${n === 1 ? "" : "s"}`,
+    none: "none",
+    components: "Components detected", componentsCount: (n: number) => `${n} component${n === 1 ? "" : "s"}`,
+    reportLink: "Report link",
+    findings: (n: number) => `CVE findings (${n})`,
+    noFindings: "No CVE findings in this report.",
+    confidence: { terkonfirmasi: "confirmed", kemungkinan: "likely" },
+    kevActive: "KEV actively exploited",
+    evidence: "Version evidence", affectedRange: "Affected range",
+    notProvided: "not provided by the data source",
+    scoreUnavailable: "score unavailable",
+    epss: (v: string, pct: string | null) =>
+      `${v} 30-day exploitation probability${pct !== null ? ` · percentile ${pct}` : ""}`,
+    notAvailable: "unavailable",
+    kevListed: (date: string | null) => `listed, actively exploited${date ? ` since ${date}` : ""}`,
+    kevNotListed: "not listed",
+    fix: "Fix",
+    fixText: (c: string, v: string | null) =>
+      v ? `update ${c} to ${v} or newer, then rescan` : `update ${c} to the newest available version, then rescan`,
+    reference: "Reference",
+    stack: "Exposed stack",
+    stackEmpty: "No technology could be identified from this page's public surface.",
+    status: { bahaya: "Danger", kemungkinan: "Likely affected", aman: "Not affected", belum: "Unverified" },
+    evidenceWord: (c: string) => `${c} evidence`,
+    surface: "Public surface",
+    tls: "TLS certificate",
+    tlsNone: "none — the page is served over HTTP",
+    issuerUnreadable: "issuer unreadable",
+    expires: (d: string) => `expires ${d}`,
+    daysLeft: (n: number) => `${n} day${n === 1 ? "" : "s"} left`,
+    chainUnverified: "certificate chain not verified",
+    tlsUnavailable: "could not be fetched during this scan",
+    secHeaders: (a: number, b: number) => `Security headers (${a}/${b})`,
+    present: "present", absent: "missing",
+    notRecordedReport: "not recorded in this report",
+    contact: "contact", expiresWord: "expires",
+    securityTxtNotFound: "not found at /.well-known/security.txt or /security.txt",
+    sitemapPages: (n: number) => `${n} public page${n === 1 ? "" : "s"} checked`,
+    sitemapNotFound: "no public sitemap found",
+    redirects: "Redirects", noRedirect: "no redirects",
+    thirdParty: "Third-party scripts", noneDetected: "none detected",
+    scriptsCount: (n: number) => `${n} script${n === 1 ? "" : "s"}`,
+    footerNote:
+      "Data sources: OSV, WPVulnerability, CISA KEV, FIRST EPSS. Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
+    pageFooter: (target: string, page: number, total: number) =>
+      `CELAH — report for ${target} · page ${page} of ${total}`,
+  },
+} as const;
+const VERDICT_HEX: Record<ExportResult["verdict"], string> = {
+  bahaya: "#d92d20",
+  kemungkinan: "#b54708",
+  aman: "#067647",
+  belum: "#5f666d",
+};
+
+export function badgeStatusText(result: ExportResult, lang: Lang = "id"): string {
+  const kev = result.findings.filter((f) => f.kev).length;
+  if (result.verdict === "bahaya" || result.verdict === "kemungkinan") {
+    return `${VERDICT_WORD[lang][result.verdict]} · ${result.findings.length} CVE${kev ? ` · ${kev} KEV` : ""}`;
+  }
+  return VERDICT_WORD[lang][result.verdict];
+}
+
+function xmlEscape(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/* Badge gaya shields: kiri "CELAH", kanan vonis + hitungan dari laporan. */
+export function badgeSvg(result: ExportResult, lang: Lang = "id"): string {
+  const left = "CELAH";
+  const right = badgeStatusText(result, lang);
+  const charW = 6.6;
+  const leftW = Math.round(left.length * charW + 18);
+  const rightW = Math.round(right.length * charW + 18);
+  const w = leftW + rightW;
+  const color = VERDICT_HEX[result.verdict];
+  const label = `CELAH ${result.target}: ${right}`;
+  return [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="24" role="img" aria-label="${xmlEscape(label)}">`,
+    `<title>${xmlEscape(label)}</title>`,
+    `<clipPath id="r"><rect width="${w}" height="24" rx="6"/></clipPath>`,
+    `<g clip-path="url(#r)">`,
+    `<rect width="${leftW}" height="24" fill="#16191d"/>`,
+    `<rect x="${leftW}" width="${rightW}" height="24" fill="${color}"/>`,
+    `</g>`,
+    `<g fill="#ffffff" font-family="Verdana, Geneva, sans-serif" font-size="11" text-anchor="middle">`,
+    `<text x="${leftW / 2}" y="16" font-weight="bold">${xmlEscape(left)}</text>`,
+    `<text x="${leftW + rightW / 2}" y="16">${xmlEscape(right)}</text>`,
+    `</g></svg>`,
+  ].join("");
+}
+
+export function badgeMarkdown(result: ExportResult, shareUrl: string | null, lang: Lang = "id"): string {
+  const alt = `CELAH — ${result.target}: ${badgeStatusText(result, lang)}`;
+  const img = `![${alt}](celah-badge.svg)`;
+  return shareUrl ? `[${img}](${shareUrl})` : img;
+}
+
+/* ---------- PDF ---------- */
+
+type Rgb = [number, number, number];
+interface PdfLine {
+  text: string;
+  size: number;
+  bold?: boolean;
+  color?: Rgb;
+  gapBefore?: number;
+  indent?: number;
+}
+
+const INK: Rgb = [0.086, 0.098, 0.114];
+const DIM: Rgb = [0.37, 0.4, 0.43];
+const VERDICT_RGB: Record<ExportResult["verdict"], Rgb> = {
+  bahaya: [0.851, 0.176, 0.125],
+  kemungkinan: [0.71, 0.278, 0.031],
+  aman: [0.024, 0.463, 0.278],
+  belum: [0.37, 0.4, 0.43],
+};
+
+/* WinAnsiEncoding: petakan karakter umum di luar Latin-1, sisanya diganti '-'. */
+function toWinAnsi(s: string): string {
+  const map: Record<string, string> = {
+    "—": "\x97", "–": "\x96", "‘": "\x91", "’": "\x92", "“": "\x93", "”": "\x94",
+    "…": "\x85", "→": "->", "✓": "v", "▲": "^", "◆": "*", "○": "o",
+    "≤": "<=", "≥": ">=", "×": "x", " ": " ",
+  };
+  let out = "";
+  for (const ch of s) {
+    if (map[ch] !== undefined) out += map[ch];
+    else if (ch.charCodeAt(0) <= 255) out += ch;
+    else out += "-";
+  }
+  return out;
+}
+
+function charWidthFactor(ch: string): number {
+  if (ch === " ") return 0.28;
+  if ("iljtf.,:;|'!()[]".includes(ch)) return 0.32;
+  if ("mwMW".includes(ch)) return 0.86;
+  if (ch >= "A" && ch <= "Z") return 0.68;
+  if (ch >= "0" && ch <= "9") return 0.556;
+  return 0.52;
+}
+function textWidth(s: string, size: number, bold: boolean): number {
+  let w = 0;
+  for (const ch of s) w += charWidthFactor(ch) * size;
+  return bold ? w * 1.04 : w;
+}
+function wrapText(text: string, maxWidth: number, size: number, bold: boolean): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [""];
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (textWidth(candidate, size, bold) <= maxWidth || !current) {
+      // Kata tunggal lebih panjang dari lebar baris (URL/bukti): potong paksa.
+      if (!current && textWidth(word, size, bold) > maxWidth) {
+        let rest = word;
+        while (textWidth(rest, size, bold) > maxWidth) {
+          let cut = rest.length;
+          while (cut > 1 && textWidth(rest.slice(0, cut), size, bold) > maxWidth) cut -= 1;
+          lines.push(rest.slice(0, cut));
+          rest = rest.slice(cut);
+        }
+        current = rest;
+      } else {
+        current = candidate;
+      }
+    } else {
+      lines.push(current);
+      current = word;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+const PAGE_W = 595;
+const PAGE_H = 842;
+const MARGIN = 48;
+const CONTENT_W = PAGE_W - MARGIN * 2;
+
+function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): PdfLine[] {
+  const x = EXPORT_STRINGS[lang];
+  const lines: PdfLine[] = [];
+  const push = (text: string, size: number, opts: Partial<PdfLine> = {}) => {
+    const indent = opts.indent ?? 0;
+    const parts = wrapText(text, CONTENT_W - indent, size, opts.bold ?? false);
+    parts.forEach((part, i) => {
+      lines.push({
+        text: part, size, bold: opts.bold, color: opts.color ?? INK,
+        gapBefore: i === 0 ? (opts.gapBefore ?? 0) : 0, indent,
+      });
+    });
+  };
+  const kv = (label: string, value: string) =>
+    push(`${label}: ${value}`, 10, { indent: 0 });
+
+  const confirmed = result.findings.filter((f) => f.confidence === "terkonfirmasi").length;
+  const possible = result.findings.length - confirmed;
+  const kevCount = result.findings.filter((f) => f.kev).length;
+  const scanned = new Intl.DateTimeFormat(localeFor(lang), {
+    day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit",
+  }).format(new Date(result.scannedAt));
+
+  push("CELAH.", 26, { bold: true });
+  push(x.tagline, 10, { color: DIM, gapBefore: 2 });
+  push(`${VERDICT_WORD[lang][result.verdict]} — ${result.target}`, 20, {
+    bold: true, color: VERDICT_RGB[result.verdict], gapBefore: 18,
+  });
+  if (result.pageTitle) push(result.pageTitle, 11, { color: DIM, gapBefore: 2 });
+  const summary =
+    result.verdict === "belum"
+      ? x.summaryUnverified
+      : result.findings.length === 0
+        ? x.summaryNone
+        : x.summaryCounts(confirmed, possible, kevCount);
+  push(summary, 11, { gapBefore: 8 });
+
+  push(x.scanSummary, 14, { bold: true, gapBefore: 20 });
+  kv(x.finalUrl, result.finalUrl);
+  kv(x.httpStatus, String(result.httpStatus));
+  kv(x.scanTime, scanned);
+  kv(x.duration, result.durationMs === null ? x.notRecorded : x.seconds((result.durationMs / 1000).toFixed(1).replace(".", lang === "id" ? "," : ".")));
+  kv(x.server, result.serverHeader ?? x.notAnnounced);
+  kv(x.assets, result.assetCount ? x.assetsCount(result.assetCount) : x.notRecorded);
+  kv(x.assetEvidence, result.assetChecksCount ? x.filesCount(result.assetChecksCount) : x.none);
+  kv(x.components, x.componentsCount(result.components.length));
+  if (shareUrl) kv(x.reportLink, shareUrl);
+
+  push(x.findings(result.findings.length), 14, { bold: true, gapBefore: 20 });
+  if (result.findings.length === 0) {
+    push(x.noFindings, 10.5, { color: DIM });
+  }
+  result.findings.forEach((f, i) => {
+    push(
+      `${i + 1}. ${f.component} ${f.version} — ${f.cveId} [${x.confidence[f.confidence]}]${f.kev ? ` [${x.kevActive}]` : ""}`,
+      11.5, { bold: true, gapBefore: 14 },
+    );
+    push(f.summary, 10.5, { gapBefore: 3 });
+    const detail = (label: string, value: string) =>
+      push(`${label}: ${value}`, 9.5, { color: DIM, indent: 14, gapBefore: 2 });
+    detail(x.evidence, f.evidence);
+    detail("CVSS", f.cvss !== null
+      ? `${f.cvss.toFixed(1)}${f.severityLabel ? ` (${f.severityLabel})` : ""}${f.cvssVector ? ` · ${f.cvssVector}` : ""}`
+      : x.scoreUnavailable);
+    detail(x.affectedRange, f.affectedRange ?? x.notProvided);
+    detail("EPSS", f.epss !== null
+      ? x.epss(f.epss.toFixed(3), f.epssPercentile !== null ? (f.epssPercentile * 100).toFixed(1).replace(".", lang === "id" ? "," : ".") : null)
+      : x.notAvailable);
+    detail("CISA KEV", f.kev ? x.kevListed(f.kevDateAdded) : x.kevNotListed);
+    detail(x.fix, x.fixText(f.component, f.fixedVersion));
+    for (const r of f.references) detail(x.reference, `${r.type.toLowerCase()} · ${r.url}`);
+  });
+
+  push(x.stack, 14, { bold: true, gapBefore: 20 });
+  if (result.components.length === 0) {
+    push(x.stackEmpty, 10.5, { color: DIM });
+  }
+  for (const c of result.components) {
+    const mine = result.findings.filter((f) => f.component === c.name);
+    const status = mine.some((f) => f.confidence === "terkonfirmasi")
+      ? x.status.bahaya
+      : mine.length > 0
+        ? x.status.kemungkinan
+        : c.checkedCve
+          ? x.status.aman
+          : x.status.belum;
+    push(
+      `${c.name}${c.version ? ` ${c.version}` : ""} — ${status} (${x.evidenceWord(c.versionConfidence)})`,
+      10.5, { bold: true, gapBefore: 8 },
+    );
+    push(c.evidence, 9.5, { color: DIM, indent: 14 });
+    if (c.note) push(c.note, 9.5, { color: DIM, indent: 14 });
+    if (c.eol) push(c.eol, 9.5, { color: VERDICT_RGB.kemungkinan, indent: 14 });
+  }
+
+  push(x.surface, 14, { bold: true, gapBefore: 20 });
+  const isHttps = result.finalUrl.startsWith("https:");
+  kv(x.tls, !isHttps
+    ? x.tlsNone
+    : result.tls
+      ? `${result.tls.issuer ?? x.issuerUnreadable}${result.tls.protocol ? ` · ${result.tls.protocol}` : ""}${result.tls.validTo ? ` · ${x.expires(result.tls.validTo.slice(0, 10))}` : ""}${result.tls.daysLeft !== null ? ` (${x.daysLeft(result.tls.daysLeft)})` : ""}${result.tls.authorized ? "" : ` · ${x.chainUnverified}`}`
+      : x.tlsUnavailable);
+  if (result.securityHeaders.length > 0) {
+    const present = result.securityHeaders.filter((h) => h.present).length;
+    kv(x.secHeaders(present, result.securityHeaders.length),
+      result.securityHeaders.map((h) => `${h.present ? x.present : x.absent}: ${h.name}`).join("; "));
+  }
+  kv("security.txt", result.securityTxt === null
+    ? x.notRecordedReport
+    : result.securityTxt.present
+      ? `${x.present}${result.securityTxt.contact ? ` · ${x.contact} ${result.securityTxt.contact}` : ""}${result.securityTxt.expires ? ` · ${x.expiresWord} ${result.securityTxt.expires}` : ""}`
+      : x.securityTxtNotFound);
+  kv("Sitemap", result.sitemap === null
+    ? x.notRecordedReport
+    : result.sitemap.present
+      ? `${result.sitemap.url ?? ""} · ${x.sitemapPages(result.sitemap.pagesChecked.length)}`
+      : x.sitemapNotFound);
+  kv(x.redirects, result.redirectChain.length <= 1
+    ? x.noRedirect
+    : result.redirectChain.map((h) => `${h.status} ${h.url}`).join(" -> "));
+  kv(x.thirdParty, result.thirdPartyScripts.length === 0
+    ? x.noneDetected
+    : result.thirdPartyScripts.map((s) => `${s.host} (${x.scriptsCount(s.count)}, SRI ${s.sriCount}/${s.count})`).join("; "));
+
+  for (const note of result.notes) push(note, 9.5, { color: DIM, gapBefore: 10 });
+  push(x.footerNote, 9, { color: DIM, gapBefore: 16 });
+  return lines;
+}
+
+function escapePdfText(s: string): string {
+  return toWinAnsi(s).replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+}
+
+export function buildReportPdf(result: ExportResult, shareUrl: string | null, lang: Lang = "id"): Uint8Array {
+  const lines = buildLines(result, shareUrl, lang);
+  // Paginasi: tiap halaman daftar operasi teks.
+  const pages: string[][] = [];
+  let ops: string[] = [];
+  let y = PAGE_H - MARGIN;
+  const newPage = () => { pages.push(ops); ops = []; y = PAGE_H - MARGIN; };
+  for (const line of lines) {
+    const lineHeight = line.size * 1.45;
+    const needed = (line.gapBefore ?? 0) + lineHeight;
+    if (y - needed < MARGIN + 24 && ops.length > 0) newPage();
+    y -= (line.gapBefore ?? 0) + line.size;
+    const [r, g, b] = line.color ?? INK;
+    ops.push(
+      `BT /${line.bold ? "F2" : "F1"} ${line.size} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${MARGIN + (line.indent ?? 0)} ${y.toFixed(1)} Td (${escapePdfText(line.text)}) Tj ET`,
+    );
+    y -= lineHeight - line.size;
+  }
+  pages.push(ops);
+
+  const objects: string[] = [];
+  const addObject = (body: string): number => { objects.push(body); return objects.length; };
+  // 1 katalog, 2 pages, 3 font reguler, 4 font tebal; halaman menyusul.
+  addObject("<< /Type /Catalog /Pages 2 0 R >>");
+  addObject(""); // diisi setelah halaman diketahui
+  addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  addObject("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+  const pageIds: number[] = [];
+  pages.forEach((pageOps, i) => {
+    const footer = `BT /F1 8.5 Tf 0.37 0.40 0.43 rg ${MARGIN} ${MARGIN - 18} Td (${escapePdfText(EXPORT_STRINGS[lang].pageFooter(result.target, i + 1, pages.length))}) Tj ET`;
+    const stream = [...pageOps, footer].join("\n");
+    const contentId = addObject(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+    const pageId = addObject(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentId} 0 R >>`,
+    );
+    pageIds.push(pageId);
+  });
+  objects[1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageIds.length} >>`;
+
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objects.forEach((body, i) => {
+    offsets.push(pdf.length);
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefAt = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const off of offsets) pdf += `${String(off).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+
+  const bytes = new Uint8Array(pdf.length);
+  for (let i = 0; i < pdf.length; i++) bytes[i] = pdf.charCodeAt(i) & 0xff;
+  return bytes;
+}

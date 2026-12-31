@@ -1,29 +1,65 @@
 import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
-import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
-import type { Actions } from "../../server/src/actions";
-import { api, type ApiResponse } from "./api";
+import { api, type Actions, type ApiResponse } from "./api";
+import { badgeMarkdown, badgeStatusText, badgeSvg, buildReportPdf } from "./reportExport";
+import { localeFor, useLang, type Lang, type Strings } from "./i18n";
 
-const FIELDS = actionFields<typeof Actions>();
 
-type ScanResult = NonNullable<ApiResponse<typeof api, "scanFinish">["result"]>;
+type ScanResult = NonNullable<ApiResponse<Actions, "scanFinish">["result"]>;
 type Finding = ScanResult["findings"][number];
 type Component = ScanResult["components"][number];
-type HistoryRow = ApiResponse<typeof api, "listScans">["scans"][number];
 type Verdict = ScanResult["verdict"];
+/* Riwayat hanya hidup di browser pemiliknya: ringkasan + token laporan.
+   Server tidak menyediakan daftar laporan; membuka/menghapus laporan
+   selalu wajib token acaknya. */
+interface HistoryEntry {
+  token: string;
+  ownerToken: string;
+  target: string;
+  verdict: Verdict;
+  dangerCount: number;
+  possibleCount: number;
+  kevCount: number;
+  faviconUrl: string | null;
+  createdAt: string;
+}
+const HISTORY_KEY = "celah-history-v1";
+function loadHistory(): HistoryEntry[] {
+  try {
+    const raw = window.localStorage.getItem(HISTORY_KEY);
+    const parsed = raw ? (JSON.parse(raw) as HistoryEntry[]) : [];
+    return Array.isArray(parsed) ? parsed.filter((e) => e && typeof e.token === "string" && typeof e.ownerToken === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function saveHistory(entries: HistoryEntry[]) {
+  try {
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(entries));
+  } catch { /* penyimpanan lokal tidak tersedia; riwayat sesi ini tetap tampil */ }
+}
 
-const STAGES = [
-  "Mengambil halaman utama dan header",
-  "Memeriksa bukti versi aset yang terekspos",
-  "Mencocokkan CVE dari OSV, CISA KEV, dan FIRST EPSS",
-];
+/* Pantauan tanpa login: token pemilik rahasia hidup di browser ini.
+   Siapa pun yang memegang token itu menguasai daftar pantauannya,
+   jadi token bisa disalin untuk dipindah ke browser lain. */
+type Monitor = ApiResponse<Actions, "listMonitors">["monitors"][number];
+const MONITOR_OWNER_KEY = "celah-monitor-owner-v1";
+function loadMonitorOwner(): string | null {
+  try {
+    const raw = window.localStorage.getItem(MONITOR_OWNER_KEY);
+    return raw && raw.length >= 32 ? raw : null;
+  } catch {
+    return null;
+  }
+}
+function saveMonitorOwner(token: string | null) {
+  try {
+    if (token) window.localStorage.setItem(MONITOR_OWNER_KEY, token);
+    else window.localStorage.removeItem(MONITOR_OWNER_KEY);
+  } catch { /* abaikan */ }
+}
+
 const EXAMPLES = ["getbootstrap.com/docs/3.4/", "wordpress.org", "example.com"];
-const KIND_LABEL: Record<Component["kind"], string> = {
-  server: "Server", runtime: "Runtime", cms: "CMS", plugin: "Plugin",
-  theme: "Theme", library: "Library JS", script: "Script pihak ketiga", framework: "Framework",
-  build: "Build tool",
-};
 const KIND_RANK: Record<Component["kind"], number> = {
   framework: 0, cms: 1, plugin: 2, theme: 3, library: 4, build: 5, runtime: 6, server: 7, script: 8,
 };
@@ -34,25 +70,67 @@ const HEADER_LABEL: Record<string, string> = {
   "x-frame-options": "X-Frame-Options",
   "referrer-policy": "Referrer-Policy",
   "permissions-policy": "Permissions-Policy",
+  "cross-origin-opener-policy": "Cross-Origin-Opener-Policy",
+  "cross-origin-embedder-policy": "Cross-Origin-Embedder-Policy",
 };
 
-function verdictWord(v: Verdict): string {
-  return v === "bahaya" ? "Bahaya" : v === "kemungkinan" ? "Kemungkinan" : v === "belum" ? "Belum terverifikasi" : "Aman";
+function verdictWord(v: Verdict, t: Strings): string {
+  return t.verdict[v];
 }
 function threatLevel(v: Verdict): number {
   return v === "bahaya" ? 4 : v === "kemungkinan" ? 3 : v === "belum" ? 2 : 1;
 }
-function formatTime(iso: string): string {
-  return new Intl.DateTimeFormat("id-ID", {
+function formatTime(iso: string, lang: Lang): string {
+  return new Intl.DateTimeFormat(localeFor(lang), {
     day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
   }).format(new Date(iso));
 }
-function formatDate(iso: string): string {
-  return new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric" }).format(new Date(iso));
+function formatDate(iso: string, lang: Lang): string {
+  return new Intl.DateTimeFormat(localeFor(lang), { day: "numeric", month: "short", year: "numeric" }).format(new Date(iso));
 }
-function formatDuration(ms: number | null): string {
-  if (ms === null) return "tidak tercatat";
-  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1).replace(".", ",")} detik`;
+/* Link laporan: alamat halaman ini + token acak laporan. Membuka link itu
+   menampilkan laporan yang sama tanpa login; tanpa token tidak ada jalan
+   menebak atau mendaftar laporan orang lain. */
+function shareUrlFor(token: string | null): string | null {
+  if (!token) return null;
+  return `${window.location.origin}${window.location.pathname}?laporan=${token}`;
+}
+function tokenFromUrl(): string | null {
+  const fromSearch = new URLSearchParams(window.location.search).get("laporan");
+  if (fromSearch) return fromSearch;
+  const hash = window.location.hash.replace(/^#/, "");
+  return new URLSearchParams(hash).get("laporan");
+}
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { ok = false; }
+    ta.remove();
+    return ok;
+  }
+}
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function formatDuration(ms: number | null, t: Strings, lang: Lang): string {
+  if (ms === null) return t.notRecorded;
+  const secs = (ms / 1000).toFixed(1);
+  return ms < 1000 ? `${ms} ms` : t.seconds(lang === "id" ? secs.replace(".", ",") : secs);
 }
 
 type ComponentStatus = "bahaya" | "kemungkinan" | "belum" | "aman";
@@ -62,9 +140,6 @@ function componentStatus(c: Component, findings: Finding[]): ComponentStatus {
   if (mine.length > 0) return "kemungkinan";
   return c.checkedCve ? "aman" : "belum";
 }
-const STATUS_WORD: Record<ComponentStatus, string> = {
-  bahaya: "Bahaya", kemungkinan: "Kemungkinan", belum: "Belum terverifikasi", aman: "Tidak terdampak",
-};
 const STATUS_SHAPE: Record<ComponentStatus, string> = {
   bahaya: "▲", kemungkinan: "◆", belum: "○", aman: "✓",
 };
@@ -136,7 +211,7 @@ function smoothPath(points: string): string {
   }
   return d;
 }
-function buildBranches(result: ScanResult | null, scanning: boolean, stage: number): Branch[] {
+function buildBranches(result: ScanResult | null, scanning: boolean, stage: number, strings: Strings): Branch[] {
   if (scanning) {
     return Array.from({ length: 3 + stage * 3 }, (_, i) => {
       const angle = (i / (3 + stage * 3)) * Math.PI * 2 + 0.4;
@@ -146,8 +221,10 @@ function buildBranches(result: ScanResult | null, scanning: boolean, stage: numb
   }
   if (!result) return [];
   if (result.findings.length > 0) {
-    const n = result.findings.length;
-    return result.findings.map((f, i) => {
+    // Bidang kaca menampilkan cabang risiko teratas; ledger memuat semua.
+    const top = result.findings.slice(0, 14);
+    const n = top.length;
+    return top.map((f, i) => {
       const t = n === 1 ? 0.5 : i / (n - 1);
       const angle = ((150 - t * 225) * Math.PI) / 180 + (hashSeed(f.cveId) - 0.5) * 0.18;
       const length = 160 + (f.cvss ?? 4) * 40;
@@ -170,77 +247,146 @@ function buildBranches(result: ScanResult | null, scanning: boolean, stage: numb
     const { points, end } = jaggedPath(angle, 150 + hashSeed(c.name) * 130, i * 31);
     return {
       points, end, width: 1.4, color: "rgba(154,164,173,0.8)",
-      label: c.name, sub: c.version ? `v${c.version} · belum tercocokkan` : "belum tercocokkan",
+      label: c.name, sub: c.version ? strings.branchUnmatchedV(c.version) : strings.branchUnmatched,
       findingIndex: null, kev: false,
     };
   });
 }
 
-function useClock(): string {
+function useClock(lang: Lang): string {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     const t = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(t);
   }, []);
-  return new Intl.DateTimeFormat("id-ID", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(now);
+  return new Intl.DateTimeFormat(localeFor(lang), { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(now);
 }
 
 export function App() {
-  const queryClient = useQueryClient();
+  const { lang, setLang, t } = useLang();
   const [target, setTarget] = useState("");
   const [inputError, setInputError] = useState("");
   const [stage, setStage] = useState(0);
   const [result, setResult] = useState<ScanResult | null>(null);
+  const [shareToken, setShareToken] = useState<string | null>(null);
+  const [tokenNotice, setTokenNotice] = useState<"opening" | "notFound" | "failed" | "">("");
   const [scanTarget, setScanTarget] = useState("");
-  const clock = useClock();
-  const history = useQuery({ queryKey: ["scans"], queryFn: () => api.listScans({ limit: 15 }) });
+  const clock = useClock(lang);
+  const [history, setHistory] = useState<HistoryEntry[]>(loadHistory);
+  const [monitorOwner, setMonitorOwnerState] = useState<string | null>(loadMonitorOwner);
+  function setMonitorOwner(token: string | null) {
+    setMonitorOwnerState(token);
+    saveMonitorOwner(token);
+  }
+  const monitorsQuery = useQuery({
+    queryKey: ["monitors", monitorOwner],
+    queryFn: async () => (monitorOwner ? (await api.listMonitors({ ownerToken: monitorOwner })).monitors : []),
+    enabled: Boolean(monitorOwner),
+  });
+  const monitors = monitorsQuery.data ?? [];
+
+  function showReport(data: ScanResult, token: string | null) {
+    setResult(data);
+    setShareToken(token);
+    setInputError("");
+    setTokenNotice("");
+    if (token) {
+      window.history.replaceState(null, "", `?laporan=${token}`);
+    }
+  }
+
+  // Buka laporan dari link ber-token (?laporan=… atau #laporan=…).
+  useEffect(() => {
+    const token = tokenFromUrl();
+    if (!token) return;
+    let cancelled = false;
+    setTokenNotice("opening");
+    api.getScanByToken({ token })
+      .then((data) => {
+        if (cancelled) return;
+        if (data.result) {
+          setResult(data.result);
+          setShareToken(data.shareToken);
+          setTokenNotice("");
+        } else {
+          setTokenNotice("notFound");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTokenNotice("failed");
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   const scan = useMutation({
-    mutationFn: async (value: string): Promise<ScanResult> => {
+    mutationFn: async (value: string): Promise<{ result: ScanResult; shareToken: string | null; ownerToken: string | null }> => {
       setStage(1);
       const start = await api.scanStart({ target: value });
-      if (!start.ok || start.scanId === null) throw new Error(start.error ?? "Scan gagal dimulai.");
+      if (!start.ok || start.scanId === null || !start.ownerToken) throw new Error(start.error ?? t.scanStartFailed);
       setStage(2);
-      const assets = await api.scanAssets({ scanId: start.scanId });
-      if (!assets.ok) throw new Error(assets.error ?? "Pemeriksaan aset gagal.");
+      const assets = await api.scanAssets({ scanId: start.scanId, ownerToken: start.ownerToken });
+      if (!assets.ok) throw new Error(assets.error ?? t.scanAssetsFailed);
       setStage(3);
-      const finish = await api.scanFinish({ scanId: start.scanId });
-      if (!finish.ok || !finish.result) throw new Error(finish.error ?? "Pencocokan CVE gagal.");
-      return finish.result;
+      const finish = await api.scanFinish({ scanId: start.scanId, ownerToken: start.ownerToken });
+      if (!finish.ok || !finish.result) throw new Error(finish.error ?? t.scanMatchFailed);
+      return { result: finish.result, shareToken: finish.shareToken, ownerToken: start.ownerToken };
     },
     onSuccess: (data) => {
-      setResult(data);
-      setInputError("");
-      void queryClient.invalidateQueries({ queryKey: ["scans"] });
+      showReport(data.result, data.shareToken);
+      if (data.shareToken && data.ownerToken) {
+        const entry: HistoryEntry = {
+          token: data.shareToken,
+          ownerToken: data.ownerToken,
+          target: data.result.target,
+          verdict: data.result.verdict,
+          dangerCount: data.result.findings.filter((f) => f.confidence === "terkonfirmasi").length,
+          possibleCount: data.result.findings.filter((f) => f.confidence === "kemungkinan").length,
+          kevCount: data.result.findings.filter((f) => f.kev).length,
+          faviconUrl: data.result.faviconUrl,
+          createdAt: data.result.scannedAt,
+        };
+        setHistory((prev) => {
+          const next = [entry, ...prev.filter((e) => e.token !== entry.token)].slice(0, 15);
+          saveHistory(next);
+          return next;
+        });
+      }
     },
-    onError: (error) => setInputError(error instanceof Error ? error.message : "Scan gagal. Coba lagi."),
+    onError: (error) => setInputError(error instanceof Error ? error.message : t.scanFailed),
     onSettled: () => setStage(0),
   });
 
   const openHistory = useMutation({
-    mutationFn: async (scanId: number) => {
-      const data = await api.getScan({ scanId });
-      if (!data.result) throw new Error("Laporan itu sudah tidak ada.");
-      return data.result;
+    mutationFn: async (token: string) => {
+      const data = await api.getScanByToken({ token });
+      if (!data.result) throw new Error(t.reportGone);
+      return { result: data.result, shareToken: data.shareToken };
     },
     onSuccess: (data) => {
-      setResult(data);
-      setInputError("");
+      showReport(data.result, data.shareToken);
       window.scrollTo({ top: 0, behavior: "smooth" });
     },
-    onError: (error) => setInputError(error instanceof Error ? error.message : "Laporan gagal dibuka."),
+    onError: (error) => setInputError(error instanceof Error ? error.message : t.reportOpenFailedShort),
   });
 
   const removeHistory = useMutation({
-    mutationFn: async (scanId: number) => api.deleteScan({ scanId }),
-    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["scans"] }),
-    onError: () => setInputError("Riwayat gagal dihapus."),
+    mutationFn: async (entry: HistoryEntry) => api.deleteScan({ ownerToken: entry.ownerToken }),
+    onSuccess: (_data, entry) => {
+      const token = entry.token;
+      setHistory((prev) => {
+        const next = prev.filter((e) => e.token !== token);
+        saveHistory(next);
+        return next;
+      });
+      if (shareToken === token) setShareToken(null);
+    },
+    onError: () => setInputError(t.historyDeleteFailed),
   });
 
   function runScan(value: string) {
     const v = value.trim();
     if (!v) {
-      setInputError("Isi domain atau URL dulu, misalnya example.com.");
+      setInputError(t.fillDomain);
       return;
     }
     setInputError("");
@@ -253,12 +399,11 @@ export function App() {
   }
 
   const scanning = stage > 0;
-  const statusWord = scanning ? "MEMINDAI" : result ? verdictWord(result.verdict).toUpperCase() : "SIAGA";
+  const statusWord = scanning ? t.statusScanning : result ? verdictWord(result.verdict, t).toUpperCase() : t.statusReady;
   const statusColor = scanning ? "#f5a623" : result ? PANE_STATUS[result.verdict] : "#2fbf8f";
 
   return (
     <div className="min-h-screen bg-[var(--ground)] text-[var(--text)]">
-      <SafeAreaTopScrim backgroundColor="var(--ground)" />
       <div className="mx-auto max-w-[1560px] px-3 pb-12 pt-4 sm:px-6 sm:pt-6">
         {/* Kepala halaman yang bernapas */}
         <header className="flex flex-wrap items-end justify-between gap-x-8 gap-y-3 px-1 pb-6 pt-1 sm:px-2">
@@ -267,15 +412,32 @@ export function App() {
               CELAH<span className="text-[var(--accent)]">.</span>
             </h1>
             <p className="max-w-[320px] text-[14px] leading-snug text-[var(--dim)]">
-              Temukan celah CVE di domain publikmu, lengkap dengan buktinya.
+              {t.tagline}
             </p>
           </div>
           <div className="flex items-center gap-4 text-[13px]">
-            <span className="hidden text-[var(--dim)] lg:inline">OSV · CISA KEV · FIRST EPSS</span>
-            <span className="font-mono tabular-nums text-[var(--dim)]" aria-label="Jam pantau">{clock}</span>
+            <span className="hidden text-[var(--dim)] lg:inline">OSV · WPVulnerability · CISA KEV · FIRST EPSS</span>
+            <span className="font-mono tabular-nums text-[var(--dim)]" aria-label={t.clockLabel}>{clock}</span>
+            <span className="flex rounded-full bg-[var(--surface)] p-1 shadow-[var(--shadow-soft)]" role="group" aria-label={t.langLabel}>
+              {(["id", "en"] as Lang[]).map((code) => (
+                <button
+                  key={code}
+                  type="button"
+                  onClick={() => setLang(code)}
+                  aria-pressed={lang === code}
+                  className={`rounded-full px-3 py-1 text-[12px] font-bold uppercase tracking-wide transition-all duration-300 ${
+                    lang === code
+                      ? "bg-[var(--text)] text-[var(--surface)] shadow-[var(--shadow-soft)]"
+                      : "text-[var(--dim)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {code}
+                </button>
+              ))}
+            </span>
             <span
               role="status"
-              aria-label={`Status: ${statusWord}`}
+              aria-label={t.statusLabel(statusWord)}
               className="inline-flex items-center gap-2 rounded-full bg-[var(--surface)] px-3.5 py-1.5 font-semibold shadow-[var(--shadow-soft)] transition-colors duration-500"
               style={{ color: statusColor === "#9aa4ad" ? "var(--dim)" : statusColor }}
             >
@@ -285,6 +447,11 @@ export function App() {
           </div>
         </header>
 
+        {tokenNotice && (
+          <p role="status" className="rise-in mb-5 rounded-2xl bg-[var(--surface)] px-5 py-3.5 text-sm shadow-[var(--shadow-soft)]">
+            {tokenNotice === "opening" ? t.openingReport : tokenNotice === "notFound" ? t.reportNotFound : t.reportOpenFailed}
+          </p>
+        )}
         <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
           <GlassPane
             result={result}
@@ -298,11 +465,26 @@ export function App() {
             inputError={inputError}
           />
           <aside className="min-w-0">
-            {result && !scanning && <VerdictRail result={result} />}
+            {result && !scanning && (
+              <VerdictRail
+                result={result}
+                shareToken={shareToken}
+                monitorOwner={monitorOwner}
+                setMonitorOwner={setMonitorOwner}
+                monitors={monitors}
+              />
+            )}
+            <MonitorPanel
+              ownerToken={monitorOwner}
+              setOwnerToken={setMonitorOwner}
+              monitors={monitors}
+              loading={monitorsQuery.isLoading}
+              onOpenReport={(token) => openHistory.mutate(token)}
+            />
             <HistoryRail
-              history={history}
-              onOpen={(id) => openHistory.mutate(id)}
-              onDelete={(id) => removeHistory.mutate(id)}
+              entries={history}
+              onOpen={(token) => openHistory.mutate(token)}
+              onDelete={(entry) => removeHistory.mutate(entry)}
             />
           </aside>
         </div>
@@ -325,9 +507,10 @@ function GlassPane(props: {
   inputError: string;
 }) {
   const { result, scanning, stage } = props;
+  const { lang, t } = useLang();
   const branches = useMemo(
-    () => buildBranches(result, scanning, stage),
-    [result, scanning, stage],
+    () => buildBranches(result, scanning, stage, t),
+    [result, scanning, stage, t],
   );
   const verdict = result?.verdict;
   const impactColor = scanning ? "#f5a623" : verdict ? PANE_STATUS[verdict] : "rgba(242,243,240,0.55)";
@@ -351,7 +534,7 @@ function GlassPane(props: {
     <section
       className="glass-pane h-[620px] sm:h-[660px] xl:h-[calc(100vh-168px)] xl:min-h-[660px]"
       style={{ "--pane-glow": paneGlow } as CSSProperties}
-      aria-label="Bidang permukaan publik target"
+      aria-label={t.paneAria}
     >
       {/* Fraktur yang mengalir */}
       <svg viewBox="0 0 1000 700" preserveAspectRatio="xMidYMid slice" className="absolute inset-0 h-full w-full" aria-hidden>
@@ -410,7 +593,7 @@ function GlassPane(props: {
             type="button"
             disabled={b.findingIndex === null}
             onClick={() => b.findingIndex !== null && jumpToFinding(b.findingIndex)}
-            aria-label={b.findingIndex !== null ? `Lihat detail ${b.label}` : b.label}
+            aria-label={b.findingIndex !== null ? t.viewDetail(b.label) : b.label}
             className="chip-in absolute z-20 max-w-[140px] text-left transition-transform duration-300 hover:scale-[1.04] disabled:cursor-default disabled:hover:scale-100 sm:max-w-[200px]"
             style={{
               left: `clamp(70px, ${(b.end.x / 1000) * 100}%, calc(100% - 70px))`,
@@ -429,17 +612,15 @@ function GlassPane(props: {
       {/* Lapisan yang diperiksa, melayang halus di kaca */}
       {!result && !scanning && (
         <div aria-hidden className="pointer-events-none absolute inset-0 z-10 hidden sm:block">
-          {[
-            ["Server & runtime", "header, bukan vonis", "left-10 top-[47%]"],
-            ["CMS, plugin, theme", "path aset + readme", "left-10 top-[63%]"],
-            ["Library JS", "banner berkas → OSV", "right-10 top-[47%] text-right"],
-            ["Script pihak ketiga", "host + SRI", "right-10 top-[63%] text-right"],
-          ].map(([name, note, pos]) => (
+          {t.layers.map(([name, note], i) => {
+            const pos = ["left-10 top-[47%]", "left-10 top-[63%]", "right-10 top-[47%] text-right", "right-10 top-[63%] text-right"][i];
+            return (
             <span key={name} className={`absolute ${pos}`}>
               <span className="block text-[13px] font-medium text-white/60">{name}</span>
               <span className="block text-[12px] text-[var(--pane-dim)]/75">{note}</span>
             </span>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -447,9 +628,9 @@ function GlassPane(props: {
       <div className="absolute left-6 top-6 z-20 max-w-[78%] sm:left-10 sm:top-10">
         {scanning ? (
           <>
-            <p className="text-[13px] font-medium text-[var(--pane-dim)]">Target terkunci</p>
+            <p className="text-[13px] font-medium text-[var(--pane-dim)]">{t.targetLocked}</p>
             <p className="evidence-text pt-1 font-mono text-lg font-semibold sm:text-xl">{props.scanTarget}</p>
-            <p className="font-display pt-4 text-[44px] font-bold leading-none sm:text-[60px]">Memindai<span className="text-[#f5a623]">…</span></p>
+            <p className="font-display pt-4 text-[44px] font-bold leading-none sm:text-[60px]">{t.scanningWord}<span className="text-[#f5a623]">…</span></p>
           </>
         ) : result ? (
           <>
@@ -464,21 +645,20 @@ function GlassPane(props: {
               className="font-display rise-in pt-5 text-[54px] font-bold leading-[0.98] sm:text-[80px]"
               style={{ color: PANE_STATUS[result.verdict], textShadow: `0 0 44px ${PANE_STATUS[result.verdict]}55` }}
             >
-              {verdictWord(result.verdict)}
+              {verdictWord(result.verdict, t)}
             </p>
             <p className="pt-3 text-[13px] text-[var(--pane-dim)]">
-              Tingkat ancaman {threatLevel(result.verdict)}/4 · {formatTime(result.scannedAt)}
+              {t.threatLevel(threatLevel(result.verdict))} · {formatTime(result.scannedAt, lang)}
             </p>
           </>
         ) : (
           <>
-            <p className="text-[13px] font-medium text-[var(--pane-dim)]">Permukaan publik targetmu</p>
+            <p className="text-[13px] font-medium text-[var(--pane-dim)]">{t.yourSurface}</p>
             <p className="font-display pt-4 text-[38px] font-bold leading-[1.04] sm:text-[62px]">
-              Kaca masih<br />utuh<span className="text-[var(--accent)]">.</span>
+              {t.glassLine1}<br />{t.glassLine2}<span className="text-[var(--accent)]">.</span>
             </p>
             <p className="max-w-[280px] pt-4 text-[14px] leading-relaxed text-[var(--pane-dim)] sm:max-w-[350px] sm:text-[15px]">
-              Masukkan satu domain di bawah. Retakan yang muncul adalah CVE
-              nyata — panjangnya CVSS, tebalnya EPSS, merahnya KEV.
+              {t.glassDesc}
             </p>
           </>
         )}
@@ -502,13 +682,13 @@ function GlassPane(props: {
             );
           })}
         </div>
-        <p className="pt-2 text-right text-[11px] text-[var(--pane-dim)]">ancaman</p>
+        <p className="pt-2 text-right text-[11px] text-[var(--pane-dim)]">{t.threat}</p>
       </div>
 
       {/* Tahap scan di bidang */}
       {scanning && (
-        <ol className="absolute bottom-60 left-6 z-20 space-y-2 sm:bottom-48 sm:left-10" aria-label={`Tahap ${stage} dari 3`}>
-          {STAGES.map((label, i) => {
+        <ol className="absolute bottom-60 left-6 z-20 space-y-2 sm:bottom-48 sm:left-10" aria-label={t.stageAria(stage)}>
+          {t.stages.map((label, i) => {
             const n = i + 1;
             const state = n < stage ? "done" : n === stage ? "active" : "waiting";
             return (
@@ -527,11 +707,11 @@ function GlassPane(props: {
       <div className="absolute inset-x-4 bottom-4 z-20 rounded-[24px] bg-black/35 px-5 pb-4 pt-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_18px_36px_-16px_rgba(0,0,0,0.6)] backdrop-blur-xl sm:inset-x-6 sm:bottom-6 sm:px-6">
         <form onSubmit={props.onSubmit}>
           <label htmlFor="celah-target" className="text-[13px] font-medium text-[var(--pane-dim)]">
-            Domain atau URL publik
+            {t.formLabel}
           </label>
           <div className="mt-2.5 flex gap-2.5">
             <input
-              {...FIELDS.scanStart.target}
+              name="target" maxLength={300} required
               id="celah-target"
               type="text"
               inputMode="url"
@@ -549,7 +729,7 @@ function GlassPane(props: {
               disabled={scanning}
               className="font-display shrink-0 rounded-2xl bg-[var(--accent)] px-7 py-3.5 text-[17px] font-bold text-white shadow-[0_14px_28px_-10px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] hover:shadow-[0_18px_32px_-10px_rgba(232,50,30,0.7)] active:translate-y-0 active:scale-[0.98] disabled:opacity-60 disabled:hover:translate-y-0 sm:px-10"
             >
-              {scanning ? "Memindai…" : "Scan"}
+              {scanning ? t.scanningBtn : "Scan"}
             </button>
           </div>
         </form>
@@ -558,8 +738,8 @@ function GlassPane(props: {
             {props.inputError}
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-1.5 pt-3" role="group" aria-label="Target contoh">
-          <span className="pr-1 text-[12px] text-[var(--pane-dim)]">Coba:</span>
+        <div className="flex flex-wrap items-center gap-1.5 pt-3" role="group" aria-label={t.examplesAria}>
+          <span className="pr-1 text-[12px] text-[var(--pane-dim)]">{t.tryLabel}</span>
           {EXAMPLES.map((ex) => (
             <button
               key={ex}
@@ -587,8 +767,54 @@ function RailHeading({ children, aside }: { children: ReactNode; aside?: ReactNo
   );
 }
 
-function VerdictRail({ result }: { result: ScanResult }) {
-  const [copied, setCopied] = useState(false);
+function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monitors }: {
+  result: ScanResult;
+  shareToken: string | null;
+  monitorOwner: string | null;
+  setMonitorOwner: (token: string | null) => void;
+  monitors: Monitor[];
+}) {
+  const { lang, t } = useLang();
+  const queryClient = useQueryClient();
+  const [monitorWebhook, setMonitorWebhook] = useState("");
+  const [monitorMsg, setMonitorMsg] = useState("");
+  const [monitorError, setMonitorError] = useState("");
+  const existingMonitor = monitors.find((m) => m.target === result.target);
+  useEffect(() => {
+    setMonitorMsg("");
+    setMonitorError("");
+  }, [result.target, result.scannedAt]);
+  const createMonitor = useMutation({
+    mutationFn: async () => {
+      if (!shareToken) throw new Error(t.monitorNoToken);
+      const data = await api.createMonitor({
+        shareToken,
+        ownerToken: monitorOwner,
+        webhookUrl: monitorWebhook.trim() ? monitorWebhook.trim() : null,
+      });
+      if (!data.ok || !data.ownerToken) throw new Error(data.error ?? t.monitorCreateFailed);
+      return data;
+    },
+    onSuccess: (data) => {
+      if (data.ownerToken) setMonitorOwner(data.ownerToken);
+      setMonitorError("");
+      setMonitorMsg(
+        data.existed
+          ? t.monitorExisted(result.target)
+          : t.monitorActive(result.target, result.findings.length, Boolean(monitorWebhook.trim())),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["monitors"] });
+    },
+    onError: (error) => {
+      setMonitorMsg("");
+      setMonitorError(error instanceof Error ? error.message : t.monitorCreateFailed);
+    },
+  });
+  const [copiedKind, setCopiedKind] = useState<string | null>(null);
+  const [copyFailed, setCopyFailed] = useState("");
+  const shareUrl = shareUrlFor(shareToken);
+  const badge = badgeSvg(result, lang);
+  const markdown = badgeMarkdown(result, shareUrl, lang);
   const confirmed = result.findings.filter((f) => f.confidence === "terkonfirmasi").length;
   const possible = result.findings.length - confirmed;
   const kevCount = result.findings.filter((f) => f.kev).length;
@@ -597,75 +823,88 @@ function VerdictRail({ result }: { result: ScanResult }) {
 
   const summary =
     result.verdict === "belum"
-      ? "Tidak ada CVE cocok dari yang berhasil diperiksa, tetapi ada komponen yang belum bisa dicocokkan ke data CVE, jadi belum bisa dinyatakan aman."
+      ? t.summaryUnverified
       : result.findings.length === 0
-        ? "Tidak ada CVE yang cocok dengan komponen berversi yang berhasil diperiksa."
-        : `${confirmed} CVE terkonfirmasi, ${possible} kemungkinan terdampak${kevCount ? `, ${kevCount} di antaranya dieksploitasi aktif` : ""}.`;
+        ? t.summaryNone
+        : t.summaryCounts(confirmed, possible, kevCount);
 
   async function copySummary() {
     const lines = [
-      `CELAH — ${result.target}: ${verdictWord(result.verdict)}`,
+      `CELAH — ${result.target}: ${verdictWord(result.verdict, t)}`,
       summary,
       ...result.findings.map(
         (f) =>
-          `- [${f.confidence}] ${f.component} ${f.version} · ${f.cveId}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · perbaiki ke ${f.fixedVersion}+` : ""}`,
+          `- [${t.confidenceWord[f.confidence]}] ${f.component} ${f.version} · ${f.cveId}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.kev ? " · KEV" : ""}${f.fixedVersion ? ` · ${t.fixTo(f.fixedVersion)}` : ""}`,
       ),
-      `Di-scan ${formatTime(result.scannedAt)} · ${result.finalUrl}`,
+      t.scannedLine(formatTime(result.scannedAt, lang), result.finalUrl),
     ];
-    try {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
+    await copyWithFeedback("ringkasan", lines.join("\n"));
+  }
+  async function copyWithFeedback(kind: string, text: string) {
+    if (await copyText(text)) {
+      setCopyFailed("");
+      setCopiedKind(kind);
+      window.setTimeout(() => setCopiedKind(null), 2000);
+    } else {
+      setCopiedKind(null);
+      setCopyFailed(t.copyFailed);
     }
   }
   function downloadJson() {
-    const blob = new Blob([JSON.stringify(result, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `celah-${result.target}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(
+      new Blob([JSON.stringify(result, null, 2)], { type: "application/json" }),
+      `celah-${result.target}.json`,
+    );
+  }
+  function downloadPdf() {
+    const bytes = buildReportPdf(result, shareUrl, lang);
+    downloadBlob(
+      new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" }),
+      `celah-${result.target}.pdf`,
+    );
+  }
+  function downloadBadge() {
+    downloadBlob(new Blob([badge], { type: "image/svg+xml" }), "celah-badge.svg");
   }
 
   const metrics: { label: string; value: number; cls: string }[] = [
-    { label: "Bahaya", value: counts.bahaya, cls: counts.bahaya ? "verdict-bahaya" : "" },
-    { label: "Kemungkinan", value: counts.kemungkinan, cls: counts.kemungkinan ? "verdict-kemungkinan" : "" },
-    { label: "Belum terverifikasi", value: counts.belum, cls: "" },
-    { label: "Tidak terdampak", value: counts.aman, cls: "" },
-    { label: "CVE terkonfirmasi", value: confirmed, cls: confirmed ? "verdict-bahaya" : "" },
-    { label: "KEV aktif", value: kevCount, cls: kevCount ? "verdict-bahaya" : "" },
+    { label: t.metricDanger, value: counts.bahaya, cls: counts.bahaya ? "verdict-bahaya" : "" },
+    { label: t.metricPossible, value: counts.kemungkinan, cls: counts.kemungkinan ? "verdict-kemungkinan" : "" },
+    { label: t.metricUnverified, value: counts.belum, cls: "" },
+    { label: t.metricUnaffected, value: counts.aman, cls: "" },
+    { label: t.metricConfirmedCve, value: confirmed, cls: confirmed ? "verdict-bahaya" : "" },
+    { label: t.metricKevActive, value: kevCount, cls: kevCount ? "verdict-bahaya" : "" },
   ];
   const meta: [string, string][] = [
-    ["URL final", result.finalUrl],
-    ["Status HTTP", String(result.httpStatus)],
-    ["Waktu scan", formatTime(result.scannedAt)],
-    ["Durasi", formatDuration(result.durationMs)],
-    ["Server", result.serverHeader ?? "tidak diumumkan"],
-    ["Aset dirujuk", result.assetCount ? `${result.assetCount} aset` : "tidak tercatat"],
-    ["Bukti aset diperiksa", result.assetChecksCount ? `${result.assetChecksCount} berkas` : "tidak ada"],
-    ["Komponen terdeteksi", (() => {
+    [t.metaFinalUrl, result.finalUrl],
+    [t.metaHttpStatus, String(result.httpStatus)],
+    [t.metaScanTime, formatTime(result.scannedAt, lang)],
+    [t.metaDuration, formatDuration(result.durationMs, t, lang)],
+    [t.metaServer, result.serverHeader ?? t.notAnnounced],
+    [t.metaAssets, result.assetCount ? t.assetsCount(result.assetCount) : t.notRecorded],
+    [t.metaAssetEvidence, result.assetChecksCount ? t.filesCount(result.assetChecksCount) : t.noneWord],
+    ["security.txt", result.securityTxt?.present ? t.presentWord : result.securityTxt ? t.notFoundWord : t.notRecorded],
+    [t.metaSitemapPages, result.sitemap ? t.pagesCount(result.sitemap.pagesChecked.length) : t.notRecorded],
+    [t.metaComponents, (() => {
       const fw = result.components.filter((c) => c.kind === "framework").length;
       const lib = result.components.filter((c) => c.kind === "library").length;
-      const parts = [`${result.components.length} komponen`];
-      if (fw) parts.push(`${fw} framework`);
-      if (lib) parts.push(`${lib} library`);
+      const parts = [t.componentsCount(result.components.length)];
+      if (fw) parts.push(t.frameworksCount(fw));
+      if (lib) parts.push(t.librariesCount(lib));
       return parts.join(" · ");
     })()],
   ];
 
   return (
-    <section className="soft-surface rise-in px-6 py-6" aria-label={`Ringkasan ${result.target}`}>
-      <RailHeading aside={<span className="text-[12px] text-[var(--dim)]">laporan insiden</span>}>
-        Vonis
+    <section className="soft-surface rise-in px-6 py-6" aria-label={t.summaryAria(result.target)}>
+      <RailHeading aside={<span className="text-[12px] text-[var(--dim)]">{t.incidentReport}</span>}>
+        {t.verdictHeading}
       </RailHeading>
       <p className="pt-3 text-[15px] leading-relaxed">{summary}</p>
       {kevCount > 0 && (
         <p role="alert" className="mt-4 rounded-2xl bg-[var(--danger-bg)] px-4.5 py-3.5 text-[14px] leading-relaxed ring-1 ring-[var(--danger)]/25">
-          <span className="font-bold verdict-bahaya">{kevCount} CVE dieksploitasi aktif (CISA KEV).</span>{" "}
-          Sudah dipakai penyerang di dunia nyata — prioritaskan perbaikannya hari ini.
+          <span className="font-bold verdict-bahaya">{t.kevAlertBold(kevCount)}</span>{" "}
+          {t.kevAlertRest}
         </p>
       )}
       <dl className="grid grid-cols-3 gap-x-3 gap-y-5 pt-6">
@@ -684,96 +923,573 @@ function VerdictRail({ result }: { result: ScanResult }) {
           </div>
         ))}
       </dl>
+      <div className="pt-6">
+        <h3 className="font-display text-[15px] font-bold">{t.shareHeading}</h3>
+        <p className="pt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+          {t.shareDesc}
+        </p>
+        <label htmlFor="celah-share-link" className="sr-only">{t.shareLinkLabel}</label>
+        <input
+          id="celah-share-link"
+          type="text"
+          readOnly
+          value={shareUrl ?? t.shareLinkUnavailable}
+          onFocus={(e) => e.target.select()}
+          className="mt-3 w-full rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[11px] text-[var(--dim)] outline-none"
+        />
+        {copyFailed && <p role="alert" className="pt-2 text-[12px] font-medium verdict-kemungkinan">{copyFailed}</p>}
+        <div className="grid grid-cols-2 gap-2.5 pt-3">
+          <button
+            type="button"
+            disabled={!shareUrl}
+            onClick={() => shareUrl && void copyWithFeedback("link", shareUrl)}
+            className="rounded-2xl bg-[var(--accent)] px-4 py-3 text-sm font-semibold text-white shadow-[0_14px_28px_-12px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+          >
+            {copiedKind === "link" ? t.copiedLink : t.copyLink}
+          </button>
+          <button
+            type="button"
+            onClick={downloadPdf}
+            className="rounded-2xl bg-[var(--text)] px-4 py-3 text-sm font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] active:translate-y-0"
+          >
+            {t.downloadPdf}
+          </button>
+        </div>
+
+        <div className="mt-5 rounded-2xl bg-[var(--inset)] px-4.5 py-4">
+          <p className="text-[12px] font-semibold">{t.badgeStatus}</p>
+          <img
+            src={`data:image/svg+xml;utf8,${encodeURIComponent(badge)}`}
+            alt={t.badgeAlt(result.target, badgeStatusText(result, lang))}
+            className="mt-2.5 h-6 w-auto max-w-full"
+          />
+          <p className="evidence-text mt-3 font-mono text-[11px] leading-relaxed text-[var(--dim)]">{markdown}</p>
+          <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+            {t.badgeDescBefore}
+            <span className="font-mono">celah-badge.svg</span>
+            {t.badgeDescAfter}
+          </p>
+          <div className="grid grid-cols-2 gap-2.5 pt-3">
+            <button
+              type="button"
+              onClick={() => void copyWithFeedback("markdown", markdown)}
+              className="rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[13px] font-semibold shadow-[var(--shadow-soft)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {copiedKind === "markdown" ? t.copied : t.copyBadgeMd}
+            </button>
+            <button
+              type="button"
+              onClick={downloadBadge}
+              className="rounded-2xl bg-[var(--surface)] px-3 py-2.5 text-[13px] font-semibold shadow-[var(--shadow-soft)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {t.downloadBadgeSvg}
+            </button>
+          </div>
+        </div>
+      </div>
+      <div className="pt-6">
+        <h3 className="font-display text-[15px] font-bold">{t.monitorHeading}</h3>
+        <p className="pt-1.5 text-[12px] leading-relaxed text-[var(--dim)]">
+          {t.monitorDesc}
+        </p>
+        {existingMonitor && !monitorMsg ? (
+          <p className="mt-3 rounded-2xl bg-[var(--safe-bg)] px-4 py-3 text-[13px] leading-relaxed">
+            <span className="font-semibold verdict-aman">{t.monitoredWord}</span>{" "}
+            {t.monitoredSince(formatTime(existingMonitor.createdAt, lang), existingMonitor.baselineFindingCount, existingMonitor.totalNewCount)}
+          </p>
+        ) : (
+          <>
+            <label htmlFor="celah-monitor-webhook" className="sr-only">{t.webhookLabel}</label>
+            <input
+              name="webhookUrl" maxLength={600}
+              id="celah-monitor-webhook"
+              type="text"
+              inputMode="url"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder={t.webhookPlaceholder}
+              value={monitorWebhook}
+              onChange={(e) => setMonitorWebhook(e.target.value)}
+              className="mt-3 w-full rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[11px] outline-none placeholder:text-[var(--dim)]"
+            />
+            <button
+              type="button"
+              disabled={createMonitor.isPending || !shareToken}
+              onClick={() => createMonitor.mutate()}
+              aria-label={t.monitorTargetAria(result.target)}
+              className="mt-2.5 w-full rounded-2xl bg-[var(--text)] px-4 py-3 text-sm font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+            >
+              {createMonitor.isPending ? t.activatingMonitor : t.monitorTarget(result.target)}
+            </button>
+            {!shareToken && (
+              <p className="pt-2 text-[12px] text-[var(--dim)]">{t.monitorNeedsToken}</p>
+            )}
+          </>
+        )}
+        {monitorMsg && (
+          <p role="status" className="rise-in mt-3 rounded-2xl bg-[var(--safe-bg)] px-4 py-3 text-[13px] leading-relaxed">{monitorMsg}</p>
+        )}
+        {monitorError && (
+          <p role="alert" className="rise-in mt-3 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[13px] leading-relaxed">{monitorError}</p>
+        )}
+      </div>
       <div className="flex gap-2.5 pt-5">
         <button
           type="button"
           onClick={copySummary}
-          className="flex-1 rounded-2xl bg-[var(--text)] px-4 py-3 text-sm font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-lift)] active:translate-y-0"
+          className="flex-1 rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-soft)] active:translate-y-0"
         >
-          {copied ? "Tersalin ✓" : "Salin ringkasan"}
+          {copiedKind === "ringkasan" ? t.copied : t.copySummary}
         </button>
         <button
           type="button"
           onClick={downloadJson}
           className="flex-1 rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-soft)] active:translate-y-0"
         >
-          Unduh JSON
+          {t.downloadJson}
         </button>
       </div>
     </section>
   );
 }
 
-function HistoryRail(props: {
-  history: ReturnType<typeof useQuery<ApiResponse<typeof api, "listScans">>>;
-  onOpen: (id: number) => void;
-  onDelete: (id: number) => void;
+function MonitorPanel(props: {
+  ownerToken: string | null;
+  setOwnerToken: (token: string | null) => void;
+  monitors: Monitor[];
+  loading: boolean;
+  onOpenReport: (token: string) => void;
 }) {
-  const { history } = props;
+  const { t } = useLang();
+  const [restoreToken, setRestoreToken] = useState("");
+  const [restoreMsg, setRestoreMsg] = useState("");
+  const [showRestore, setShowRestore] = useState(false);
+  const [copiedToken, setCopiedToken] = useState(false);
+  const { ownerToken, monitors } = props;
+
+  async function copyOwnerToken() {
+    if (!ownerToken) return;
+    if (await copyText(ownerToken)) {
+      setCopiedToken(true);
+      window.setTimeout(() => setCopiedToken(false), 2000);
+    }
+  }
+  function applyRestore() {
+    const token = restoreToken.trim();
+    if (token.length < 32) {
+      setRestoreMsg(t.restoreInvalid);
+      return;
+    }
+    props.setOwnerToken(token);
+    setRestoreToken("");
+    setShowRestore(false);
+    setRestoreMsg(t.restoreApplied);
+  }
+
   return (
-    <section className="soft-surface mt-5 px-6 py-6" aria-label="Riwayat scan">
+    <section className="soft-surface mt-5 px-6 py-6" aria-label={t.panelAria}>
       <RailHeading
         aside={
-          history.data && history.data.scans.length > 0 ? (
+          monitors.length > 0 ? (
             <span className="text-[12px] text-[var(--dim)]">
-              {history.data.scans.length} laporan
-              {history.data.scans.some((s) => s.kevCount > 0)
-                ? ` · ${history.data.scans.reduce((n, s) => n + s.kevCount, 0)} KEV`
-                : ""}
+              {t.domainsAside(monitors.length, monitors.reduce((n, m) => n + m.totalNewCount, 0))}
             </span>
           ) : undefined
         }
       >
-        Arsip insiden
+        {t.panelHeading}
       </RailHeading>
-      {history.isPending && <p className="py-4 text-sm text-[var(--dim)]">Memuat riwayat…</p>}
-      {history.error && <p className="py-4 text-sm text-[var(--dim)]">Riwayat tidak bisa dimuat.</p>}
-      {history.data && history.data.scans.length === 0 && (
+      {!ownerToken && monitors.length === 0 && (
         <p className="py-4 text-sm leading-relaxed text-[var(--dim)]">
-          Belum ada scan. Hasil scan pertamamu tersimpan di sini.
+          {t.panelEmptyBefore}
+          <span className="font-semibold text-[var(--text)]">{t.panelEmptyBold}</span>
+          {t.panelEmptyAfter}
         </p>
       )}
-      {history.data && history.data.scans.length > 0 && (
+      {ownerToken && props.loading && (
+        <p className="py-4 text-sm text-[var(--dim)]">{t.loadingMonitors}</p>
+      )}
+      {ownerToken && !props.loading && monitors.length === 0 && (
+        <p className="py-4 text-sm leading-relaxed text-[var(--dim)]">
+          {t.panelEmptyWithToken}
+        </p>
+      )}
+      {monitors.length > 0 && (
         <ul className="pt-2">
-          {history.data.scans.map((row) => (
-            <HistoryItem key={row.id} row={row} onOpen={() => props.onOpen(row.id)} onDelete={() => props.onDelete(row.id)} />
+          {monitors.map((m) => (
+            <MonitorItem
+              key={m.id}
+              monitor={m}
+              ownerToken={ownerToken ?? ""}
+              onOpenReport={props.onOpenReport}
+            />
           ))}
         </ul>
       )}
+      {ownerToken && (
+        <div className="mt-4 rounded-2xl bg-[var(--inset)] px-4.5 py-4">
+          <p className="text-[12px] font-semibold">{t.ownerTokenTitle}</p>
+          <p className="evidence-text pt-1.5 font-mono text-[11px] text-[var(--dim)]">
+            {ownerToken.slice(0, 8)}…{ownerToken.slice(-4)}
+          </p>
+          <p className="pt-2 text-[12px] leading-relaxed text-[var(--dim)]">
+            {t.ownerTokenDesc}
+          </p>
+          <button
+            type="button"
+            onClick={() => void copyOwnerToken()}
+            className="mt-3 rounded-2xl bg-[var(--surface)] px-3.5 py-2.5 text-[13px] font-semibold shadow-[var(--shadow-soft)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+          >
+            {copiedToken ? t.tokenCopied : t.copyOwnerToken}
+          </button>
+        </div>
+      )}
+      <div className="pt-4">
+        {!showRestore ? (
+          <button
+            type="button"
+            onClick={() => setShowRestore(true)}
+            className="text-[13px] font-semibold text-[var(--link)]"
+          >
+            {ownerToken ? t.useOtherToken : t.haveToken}
+          </button>
+        ) : (
+          <div>
+            <label htmlFor="celah-monitor-restore" className="text-[12px] font-medium text-[var(--dim)]">
+              {t.ownerTokenLabel}
+            </label>
+            <input
+              name="ownerToken" minLength={32} maxLength={128} required
+              id="celah-monitor-restore"
+              type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              placeholder={t.pasteOwnerToken}
+              value={restoreToken}
+              onChange={(e) => setRestoreToken(e.target.value)}
+              className="mt-2 w-full rounded-2xl bg-[var(--inset)] px-4 py-3 font-mono text-[11px] outline-none placeholder:text-[var(--dim)]"
+            />
+            <div className="flex gap-2.5 pt-2.5">
+              <button
+                type="button"
+                onClick={applyRestore}
+                className="flex-1 rounded-2xl bg-[var(--text)] px-4 py-2.5 text-[13px] font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+              >
+                {t.useThisToken}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowRestore(false)}
+                className="rounded-2xl bg-[var(--surface-2)] px-4 py-2.5 text-[13px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+              >
+                {t.cancel}
+              </button>
+            </div>
+          </div>
+        )}
+        {restoreMsg && <p role="status" className="pt-2.5 text-[12px] leading-relaxed text-[var(--dim)]">{restoreMsg}</p>}
+      </div>
       <p className="mt-4 border-t border-[var(--border)] pt-4 text-[12px] leading-relaxed text-[var(--dim)]">
-        CVE dicocokkan untuk framework dan library berpaket npm yang versinya
-        terbukti (OSV). Komponen lain terdeteksi beserta buktinya, statusnya
-        belum terverifikasi — bukan aman.
+        {t.panelFooter}
       </p>
     </section>
   );
 }
 
-function HistoryItem({ row, onOpen, onDelete }: { row: HistoryRow; onOpen: () => void; onDelete: () => void }) {
+function MonitorItem({ monitor: m, ownerToken, onOpenReport }: {
+  monitor: Monitor;
+  ownerToken: string;
+  onOpenReport: (token: string) => void;
+}) {
+  const { lang, t } = useLang();
+  const queryClient = useQueryClient();
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+  const [editingWebhook, setEditingWebhook] = useState(false);
+  const [webhookInput, setWebhookInput] = useState("");
+  const [confirmStop, setConfirmStop] = useState(false);
+  const invalidate = () => void queryClient.invalidateQueries({ queryKey: ["monitors"] });
+
+  const checkNow = useMutation({
+    mutationFn: async () => {
+      const data = await api.checkMonitorNow({ ownerToken, monitorId: m.id });
+      if (!data.ok) throw new Error(data.error ?? t.checkFailed);
+      return data;
+    },
+    onSuccess: (data) => {
+      setError("");
+      if (data.newFindings.length === 0) {
+        setMsg(
+          t.checkedNoNew(data.checkedAt ? formatTime(data.checkedAt, lang) : t.justNow, data.incomplete),
+        );
+      } else {
+        setMsg(
+          `${t.newCves(data.newFindings.length, data.newFindings.map((f) => f.cveId).join(", "))} ${
+            data.webhookStatus === "terkirim"
+              ? t.webhookSent
+              : data.webhookStatus === "gagal"
+                ? t.webhookFailedRetry(data.webhookError ?? t.webhookNotConnected)
+                : t.webhookNoneAlert
+          }`,
+        );
+      }
+      invalidate();
+    },
+    onError: (e) => {
+      setMsg("");
+      setError(e instanceof Error ? e.message : t.checkFailed);
+    },
+  });
+  const saveWebhook = useMutation({
+    mutationFn: async () => {
+      const data = await api.updateMonitorWebhook({
+        ownerToken,
+        monitorId: m.id,
+        webhookUrl: webhookInput.trim() ? webhookInput.trim() : null,
+      });
+      if (!data.ok) throw new Error(data.error ?? t.webhookSaveFailed);
+      return data;
+    },
+    onSuccess: () => {
+      setError("");
+      setMsg(webhookInput.trim() ? t.webhookSaved : t.webhookRemoved);
+      setEditingWebhook(false);
+      setWebhookInput("");
+      invalidate();
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : t.webhookSaveFailed),
+  });
+  const testWebhook = useMutation({
+    mutationFn: async () => {
+      const data = await api.testMonitorWebhook({ ownerToken, monitorId: m.id });
+      if (!data.ok) throw new Error(data.error ?? t.testFailed);
+      return data;
+    },
+    onSuccess: (data) => {
+      setError("");
+      setMsg(t.testSent(data.status));
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : t.testFailed),
+  });
+  const stopMonitor = useMutation({
+    mutationFn: async () => {
+      const data = await api.deleteMonitor({ ownerToken, monitorId: m.id });
+      if (!data.ok) throw new Error(data.error ?? t.stopFailed);
+      return data;
+    },
+    onSuccess: () => invalidate(),
+    onError: (e) => setError(e instanceof Error ? e.message : t.stopFailed),
+  });
+
+  const verdict = m.verdict ?? "belum";
+  return (
+    <li className="-mx-3 rounded-3xl px-3 py-4 transition-colors duration-300 hover:bg-[var(--inset)]">
+      <div className="flex items-start gap-3">
+        <span aria-hidden className="mt-1 h-9 w-1 shrink-0 rounded-full" style={{ background: STATUS_COLOR[verdict] }} />
+        <div className="min-w-0 flex-1">
+          <p className="evidence-text font-mono text-[13px] font-semibold">{m.target}</p>
+          <p className="pt-0.5 text-xs leading-relaxed text-[var(--dim)]">
+            <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict, t)}</span>
+            {" · "}{t.monitorMeta(m.baselineFindingCount, m.versionedCount, m.totalNewCount)}
+          </p>
+          <p className="pt-0.5 text-xs text-[var(--dim)]">
+            {t.lastChecked(m.lastCheckedAt ? formatTime(m.lastCheckedAt, lang) : null, m.webhookHost)}
+          </p>
+        </div>
+      </div>
+      {m.lastAlert && (
+        <div className="mt-3 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[12px] leading-relaxed">
+          <p className="font-semibold verdict-bahaya">
+            {t.alertLine(formatTime(m.lastAlert.at, lang), m.lastAlert.findings.length)}
+          </p>
+          <p className="evidence-text pt-1 font-mono text-[11px]">
+            {m.lastAlert.findings.map((f) => `${f.cveId} (${f.component} ${f.version}${f.kev ? ", KEV" : ""})`).join(" · ")}
+          </p>
+          <p className="pt-1 text-[var(--dim)]">
+            {t.webhookLine(m.lastAlert.webhookStatus, m.lastAlert.webhookError)}
+          </p>
+          {m.lastAlert.reportShareToken && (
+            <button
+              type="button"
+              onClick={() => onOpenReport(m.lastAlert!.reportShareToken!)}
+              aria-label={t.openAlertAria(m.target)}
+              className="mt-2 rounded-full bg-[var(--surface)] px-3.5 py-1.5 text-[12px] font-semibold shadow-[var(--shadow-soft)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {t.openAlertReport}
+            </button>
+          )}
+        </div>
+      )}
+      {msg && <p role="status" className="rise-in mt-3 rounded-2xl bg-[var(--safe-bg)] px-4 py-3 text-[12px] leading-relaxed">{msg}</p>}
+      {error && <p role="alert" className="rise-in mt-3 rounded-2xl bg-[var(--danger-bg)] px-4 py-3 text-[12px] leading-relaxed">{error}</p>}
+      {editingWebhook && (
+        <div className="pt-3">
+          <label htmlFor={`celah-webhook-${m.id}`} className="text-[12px] font-medium text-[var(--dim)]">
+            {t.webhookEditLabel(m.target)}
+          </label>
+          <input
+            name="webhookUrl" maxLength={600}
+            id={`celah-webhook-${m.id}`}
+            type="text"
+            inputMode="url"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            placeholder={t.webhookEditPlaceholder}
+            value={webhookInput}
+            onChange={(e) => setWebhookInput(e.target.value)}
+            className="mt-2 w-full rounded-2xl bg-[var(--surface)] px-4 py-3 font-mono text-[11px] outline-none placeholder:text-[var(--dim)]"
+          />
+          <div className="flex gap-2.5 pt-2.5">
+            <button
+              type="button"
+              disabled={saveWebhook.isPending}
+              onClick={() => saveWebhook.mutate()}
+              aria-label={t.saveWebhookAria(m.target)}
+              className="flex-1 rounded-2xl bg-[var(--text)] px-4 py-2.5 text-[13px] font-semibold text-[var(--surface)] transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50"
+            >
+              {saveWebhook.isPending ? t.saving : t.saveWebhook}
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingWebhook(false)}
+              className="rounded-2xl bg-[var(--surface-2)] px-4 py-2.5 text-[13px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {t.cancel}
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-2 pt-3.5">
+        <button
+          type="button"
+          disabled={checkNow.isPending}
+          onClick={() => checkNow.mutate()}
+          aria-label={t.checkNowAria(m.target)}
+          className="rounded-full bg-[var(--accent)] px-4 py-2 text-[12px] font-semibold text-white shadow-[0_10px_20px_-10px_rgba(232,50,30,0.65)] transition-all duration-300 hover:-translate-y-0.5 hover:bg-[var(--accent-hover)] active:translate-y-0 disabled:opacity-50 disabled:hover:translate-y-0"
+        >
+          {checkNow.isPending ? t.checking : t.checkNow}
+        </button>
+        <button
+          type="button"
+          onClick={() => setEditingWebhook((v) => !v)}
+          aria-label={t.editWebhookAria(m.target)}
+          className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-[12px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+        >
+          {t.editWebhook}
+        </button>
+        {m.webhookHost && (
+          <button
+            type="button"
+            disabled={testWebhook.isPending}
+            onClick={() => testWebhook.mutate()}
+            aria-label={t.testAria(m.target)}
+            className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-[12px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50"
+          >
+            {testWebhook.isPending ? t.sending : t.testWebhook}
+          </button>
+        )}
+        {!confirmStop ? (
+          <button
+            type="button"
+            onClick={() => setConfirmStop(true)}
+            aria-label={t.stopAria(m.target)}
+            className="rounded-full px-4 py-2 text-[12px] font-semibold text-[var(--dim)] transition-colors duration-300 hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
+          >
+            {t.stopMonitoring}
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              disabled={stopMonitor.isPending}
+              onClick={() => stopMonitor.mutate()}
+              aria-label={t.confirmStopAria(m.target)}
+              className="rounded-full bg-[var(--danger)] px-4 py-2 text-[12px] font-bold text-white transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50"
+            >
+              {stopMonitor.isPending ? t.stopping : t.yesStop}
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmStop(false)}
+              className="rounded-full bg-[var(--surface-2)] px-4 py-2 text-[12px] font-semibold transition-all duration-300 hover:-translate-y-0.5 active:translate-y-0"
+            >
+              {t.keepMonitoring}
+            </button>
+          </>
+        )}
+      </div>
+    </li>
+  );
+}
+
+function HistoryRail(props: {
+  entries: HistoryEntry[];
+  onOpen: (token: string) => void;
+  onDelete: (entry: HistoryEntry) => void;
+}) {
+  const { entries } = props;
+  const { t } = useLang();
+  return (
+    <section className="soft-surface mt-5 px-6 py-6" aria-label={t.historyAria}>
+      <RailHeading
+        aside={
+          entries.length > 0 ? (
+            <span className="text-[12px] text-[var(--dim)]">
+              {t.reportsAside(entries.length, entries.reduce((n, s) => n + s.kevCount, 0))}
+            </span>
+          ) : undefined
+        }
+      >
+        {t.historyHeading}
+      </RailHeading>
+      {entries.length === 0 && (
+        <p className="py-4 text-sm leading-relaxed text-[var(--dim)]">
+          {t.historyEmpty}
+        </p>
+      )}
+      {entries.length > 0 && (
+        <ul className="pt-2">
+          {entries.map((row) => (
+            <HistoryItem key={row.token} row={row} onOpen={() => props.onOpen(row.token)} onDelete={() => props.onDelete(row)} />
+          ))}
+        </ul>
+      )}
+      <p className="mt-4 border-t border-[var(--border)] pt-4 text-[12px] leading-relaxed text-[var(--dim)]">
+        {t.historyFooter}
+      </p>
+    </section>
+  );
+}
+
+function HistoryItem({ row, onOpen, onDelete }: { row: HistoryEntry; onOpen: () => void; onDelete: () => void }) {
+  const { lang, t } = useLang();
   const verdict = row.verdict ?? "aman";
   const parts = [
-    row.dangerCount + row.possibleCount === 0 ? "tanpa CVE cocok" : `${row.dangerCount + row.possibleCount} CVE`,
+    row.dangerCount + row.possibleCount === 0 ? t.noCveMatch : t.cveCount(row.dangerCount + row.possibleCount),
     row.kevCount > 0 ? `${row.kevCount} KEV` : null,
-    formatTime(row.createdAt),
+    formatTime(row.createdAt, lang),
   ].filter(Boolean);
   return (
     <li className="-mx-3 flex items-center gap-3 rounded-2xl px-3 py-3 transition-colors duration-300 hover:bg-[var(--inset)]">
       <span aria-hidden className="h-9 w-1 shrink-0 rounded-full" style={{ background: STATUS_COLOR[verdict] }} />
       <Favicon url={row.faviconUrl} target={row.target} small />
-      <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left" aria-label={`Buka laporan ${row.target}`}>
+      <button type="button" onClick={onOpen} className="min-w-0 flex-1 text-left" aria-label={t.openReportAria(row.target)}>
         <span className="block truncate font-mono text-[13px] font-semibold">{row.target}</span>
         <span className="block pt-0.5 text-xs text-[var(--dim)]">
-          <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict)}</span>
+          <span className={`verdict-${verdict} font-semibold`}>{verdictWord(verdict, t)}</span>
           {" · "}{parts.join(" · ")}
         </span>
       </button>
       <button
         type="button"
         onClick={onDelete}
-        aria-label={`Hapus riwayat ${row.target}`}
+        aria-label={t.deleteHistoryAria(row.target)}
         className="shrink-0 rounded-full px-2.5 py-1 text-xs text-[var(--dim)] transition-colors duration-300 hover:bg-[var(--danger-bg)] hover:text-[var(--danger)]"
       >
-        Hapus
+        {t.deleteWord}
       </button>
     </li>
   );
@@ -804,29 +1520,30 @@ function Favicon({ url, target, small = false }: { url: string | null; target: s
 
 /* Ledger bukti: satu permukaan di bawah bidang kaca. */
 function Ledger({ result }: { result: ScanResult }) {
+  const { t } = useLang();
   const kevCount = result.findings.filter((f) => f.kev).length;
   return (
-    <main className="soft-surface rise-in mt-5 px-6 py-7 sm:px-9 sm:py-8" aria-label={`Laporan ${result.target}`}>
+    <main className="soft-surface rise-in mt-5 px-6 py-7 sm:px-9 sm:py-8" aria-label={t.reportAria(result.target)}>
       {result.findings.length > 0 && (
-        <section aria-label="Temuan CVE">
+        <section aria-label={t.findingsAria}>
           <div className="flex flex-wrap items-baseline justify-between gap-3">
             <h2 className="font-display text-[24px] font-bold">
-              Cabang retak — temuan CVE
+              {t.findingsHeading}
             </h2>
             <span className="text-[13px] text-[var(--dim)]">
-              {result.findings.length} temuan
-              {kevCount > 0 && <span className="font-semibold verdict-bahaya"> · {kevCount} KEV aktif</span>}
+              {t.findingsCount(result.findings.length)}
+              {kevCount > 0 && <span className="font-semibold verdict-bahaya">{t.kevActive(kevCount)}</span>}
             </span>
           </div>
           <p className="pt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
-            <span className="font-semibold text-[var(--text)]">Terkonfirmasi</span> versi terbukti dari berkas nyata ·{" "}
-            <span className="font-semibold text-[var(--text)]">Kemungkinan</span> versi dari nama file/path ·{" "}
-            <span className="font-semibold text-[var(--text)]">Belum terverifikasi</span> belum bisa dicocokkan ke CVE ·{" "}
-            <span className="font-semibold text-[var(--text)]">Tidak terdampak</span> sudah diperiksa, tidak ada CVE cocok.
+            <span className="font-semibold text-[var(--text)]">{t.legendConfirmed}</span> {t.legendConfirmedDesc} ·{" "}
+            <span className="font-semibold text-[var(--text)]">{t.legendPossible}</span> {t.legendPossibleDesc} ·{" "}
+            <span className="font-semibold text-[var(--text)]">{t.legendUnverified}</span> {t.legendUnverifiedDesc} ·{" "}
+            <span className="font-semibold text-[var(--text)]">{t.legendUnaffected}</span> {t.legendUnaffectedDesc}
           </p>
           <div>
             {result.findings.map((f, i) => (
-              <FindingRow key={`${f.component}-${f.cveId}`} finding={f} defaultOpen={i === 0} priority={i + 1} index={i} />
+              <FindingRow key={f.id} finding={f} defaultOpen={i === 0} priority={i + 1} index={i} />
             ))}
           </div>
         </section>
@@ -859,6 +1576,7 @@ function DetailItem({ label, children }: { label: string; children: ReactNode })
 }
 
 function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Finding; defaultOpen: boolean; priority: number; index: number }) {
+  const { lang, t } = useLang();
   const confirmed = f.confidence === "terkonfirmasi";
   const actNow = f.kev || (priority === 1 && confirmed);
   const branchColor = f.kev ? "#ff3524" : confirmed ? "#ff7a4d" : "#f5a623";
@@ -889,16 +1607,16 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                   className={`rounded-full px-3 py-1 text-[11px] font-semibold ${confirmed ? "verdict-bahaya" : "verdict-kemungkinan"}`}
                   style={{ background: confirmed ? "var(--danger-bg)" : "var(--warning-bg)" }}
                 >
-                  {confirmed ? "▲ Terkonfirmasi" : "◆ Kemungkinan"}
+                  {confirmed ? t.confirmedChip : t.possibleChip}
                 </span>
                 {f.kev && (
                   <span className="rounded-full bg-[var(--danger)] px-3 py-1 text-[11px] font-bold text-white shadow-[0_8px_16px_-8px_rgba(217,45,32,0.7)]">
-                    KEV · dieksploitasi aktif
+                    {t.kevChip}
                   </span>
                 )}
-                {actNow && <span className="text-[12px] font-bold verdict-bahaya">Prioritas {priority}</span>}
-                <span className="ml-auto rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] transition-colors group-hover:text-[var(--text)] group-open:hidden">Detail +</span>
-                <span className="ml-auto hidden rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] group-open:inline">Tutup −</span>
+                {actNow && <span className="text-[12px] font-bold verdict-bahaya">{t.priority(priority)}</span>}
+                <span className="ml-auto rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] transition-colors group-hover:text-[var(--text)] group-open:hidden">{t.detail}</span>
+                <span className="ml-auto hidden rounded-full bg-[var(--surface-2)] px-3 py-1 text-[12px] font-medium text-[var(--dim)] group-open:inline">{t.close}</span>
               </span>
               <span className="block max-w-[760px] pt-2 leading-relaxed">{f.summary}</span>
               <span className="flex flex-wrap items-baseline gap-x-5 gap-y-1 pt-3 text-sm text-[var(--dim)]">
@@ -908,16 +1626,16 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                   <span>EPSS <span className="font-mono font-semibold text-[var(--text)]">{f.epss.toFixed(2)}</span></span>
                 )}
                 {f.fixedVersion && (
-                  <span>Perbaiki ke <span className="font-mono font-semibold text-[var(--safe)]">{f.fixedVersion}+</span></span>
+                  <span>{t.fixToLabel} <span className="font-mono font-semibold text-[var(--safe)]">{f.fixedVersion}+</span></span>
                 )}
               </span>
             </span>
           </span>
         </summary>
         <div className="detail-body pb-5 pl-0 sm:pl-[100px]">
-          <DetailItem label="Bukti versi"><span className="font-mono">{f.evidence}</span></DetailItem>
-          <DetailItem label="Rentang terdampak">
-            {f.affectedRange ? <span className="font-mono">{f.affectedRange}</span> : "tidak disediakan sumber data"}
+          <DetailItem label={t.evidenceLabel}><span className="font-mono">{f.evidence}</span></DetailItem>
+          <DetailItem label={t.affectedRange}>
+            {f.affectedRange ? <span className="font-mono">{f.affectedRange}</span> : t.notProvided}
           </DetailItem>
           <DetailItem label="CVSS">
             {f.cvss !== null ? (
@@ -926,42 +1644,32 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
                 {f.severityLabel ? ` (${f.severityLabel})` : ""}
                 {f.cvssVector && <span className="block font-mono text-[var(--dim)]">{f.cvssVector}</span>}
               </>
-            ) : "skor tidak tersedia"}
+            ) : t.scoreUnavailable}
           </DetailItem>
           <DetailItem label="EPSS">
             {f.epss !== null ? (
               <>
-                {f.epss.toFixed(3)} probabilitas eksploitasi 30 hari
-                {f.epssPercentile !== null && <> · persentil {(f.epssPercentile * 100).toFixed(1).replace(".", ",")}</>}
+                {f.epss.toFixed(3)} {t.epssDesc(f.epssPercentile !== null ? (f.epssPercentile * 100).toFixed(1).replace(".", lang === "id" ? "," : ".") : null)}
               </>
-            ) : "tidak tersedia"}
+            ) : t.notAvailable}
           </DetailItem>
           <DetailItem label="CISA KEV">
             {f.kev ? (
               <span className="font-semibold verdict-bahaya">
-                Terdaftar, dieksploitasi aktif{f.kevDateAdded ? ` sejak ${formatDate(f.kevDateAdded)}` : ""}
+                {t.kevRegistered(f.kevDateAdded ? formatDate(f.kevDateAdded, lang) : null)}
               </span>
-            ) : "tidak terdaftar"}
+            ) : t.kevNotRegistered}
           </DetailItem>
-          <DetailItem label="Perbaikan">
-            {f.fixedVersion ? (
-              <>
-                Update {f.component} ke <span className="font-mono font-semibold">{f.fixedVersion}</span> atau
-                lebih baru, lalu scan ulang untuk memastikan versi barunya terbaca.
-                {f.kev && " Karena CVE ini dieksploitasi aktif, prioritaskan hari ini juga."}
-              </>
-            ) : (
-              <>Update {f.component} ke versi terbaru yang tersedia, lalu scan ulang untuk verifikasi.</>
-            )}
+          <DetailItem label={t.fixLabel}>
+            {t.fixText(f.component, f.fixedVersion, f.kev)}
             {!confirmed && (
               <span className="block pt-1 text-[var(--dim)]">
-                Versi berasal dari bukti sedang (nama file/path), belum dikuatkan banner file — perlakukan
-                sebagai kemungkinan, bukan vonis.
+                {t.fixUnconfirmedNote}
               </span>
             )}
           </DetailItem>
           {f.references.length > 0 && (
-            <DetailItem label="Referensi advisory">
+            <DetailItem label={t.referencesLabel}>
               <span className="flex flex-col gap-1">
                 {f.references.map((r) => (
                   <a
@@ -985,6 +1693,7 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
 
 type SortMode = "risiko" | "nama" | "lapisan";
 function StackTable({ result }: { result: ScanResult }) {
+  const { t } = useLang();
   const [sort, setSort] = useState<SortMode>("risiko");
   const rows = useMemo(() => {
     const list = result.components.map((c) => ({ c, status: componentStatus(c, result.findings) }));
@@ -998,7 +1707,7 @@ function StackTable({ result }: { result: ScanResult }) {
     <>
       <SectionHeading
         aside={
-          <div className="flex rounded-full bg-[var(--surface-2)] p-1" role="group" aria-label="Urutkan stack">
+          <div className="flex rounded-full bg-[var(--surface-2)] p-1" role="group" aria-label={t.sortAria}>
             {(["risiko", "nama", "lapisan"] as SortMode[]).map((mode) => (
               <button
                 key={mode}
@@ -1009,17 +1718,17 @@ function StackTable({ result }: { result: ScanResult }) {
                   sort === mode ? "bg-[var(--surface)] text-[var(--text)] shadow-[var(--shadow-soft)]" : "text-[var(--dim)] hover:text-[var(--text)]"
                 }`}
               >
-                {mode}
+                {t.sortModes[mode]}
               </button>
             ))}
           </div>
         }
       >
-        Stack terekspos
+        {t.stackHeading}
       </SectionHeading>
       {rows.length === 0 ? (
         <p className="py-4 text-[var(--dim)]">
-          Tidak ada teknologi yang bisa diidentifikasi dari permukaan publik halaman ini.
+          {t.stackEmpty}
         </p>
       ) : (
         <table className="w-full table-fixed border-collapse text-left sm:table-auto">
@@ -1032,11 +1741,11 @@ function StackTable({ result }: { result: ScanResult }) {
           </colgroup>
           <thead>
             <tr className="border-b border-[var(--border)] text-[12px] text-[var(--dim)]">
-              <th scope="col" className="py-3.5 pr-3 font-medium">Komponen</th>
-              <th scope="col" className="hidden py-3.5 pr-3 font-medium sm:table-cell">Lapisan</th>
-              <th scope="col" className="py-3.5 pr-3 font-medium">Versi</th>
-              <th scope="col" className="hidden py-3.5 pr-3 font-medium md:table-cell">Keyakinan</th>
-              <th scope="col" className="py-3.5 font-medium">Status CVE</th>
+              <th scope="col" className="py-3.5 pr-3 font-medium">{t.colComponent}</th>
+              <th scope="col" className="hidden py-3.5 pr-3 font-medium sm:table-cell">{t.colLayer}</th>
+              <th scope="col" className="py-3.5 pr-3 font-medium">{t.colVersion}</th>
+              <th scope="col" className="hidden py-3.5 pr-3 font-medium md:table-cell">{t.colConfidence}</th>
+              <th scope="col" className="py-3.5 font-medium">{t.colStatus}</th>
             </tr>
           </thead>
           <tbody>
@@ -1046,11 +1755,12 @@ function StackTable({ result }: { result: ScanResult }) {
                   <span className="font-semibold">{c.name}</span>
                   <span className="evidence-text block pt-0.5 font-mono text-xs leading-relaxed text-[var(--dim)]">{c.evidence}</span>
                   {c.note && <span className="block pt-0.5 text-xs leading-relaxed text-[var(--dim)]">{c.note}</span>}
+                  {c.eol && <span className="block pt-0.5 text-xs font-medium leading-relaxed verdict-kemungkinan">{c.eol}</span>}
                   <span className="block pt-0.5 text-xs text-[var(--dim)] sm:hidden">
-                    {KIND_LABEL[c.kind]} · bukti {c.versionConfidence}
+                    {t.kind[c.kind]} · {t.evidenceWord(c.versionConfidence)}
                   </span>
                 </td>
-                <td className="hidden py-3.5 pr-3 text-sm text-[var(--dim)] sm:table-cell">{KIND_LABEL[c.kind]}</td>
+                <td className="hidden py-3.5 pr-3 text-sm text-[var(--dim)] sm:table-cell">{t.kind[c.kind]}</td>
                 <td className="py-3.5 pr-3 font-mono text-sm font-semibold">{c.version ?? "—"}</td>
                 <td className="hidden py-3.5 pr-3 text-sm capitalize text-[var(--dim)] md:table-cell">{c.versionConfidence}</td>
                 <td className="py-3.5">
@@ -1059,7 +1769,7 @@ function StackTable({ result }: { result: ScanResult }) {
                     style={{ background: STATUS_BG[status] }}
                   >
                     <span aria-hidden>{STATUS_SHAPE[status]}</span>
-                    {STATUS_WORD[status]}
+                    {t.statusWord[status]}
                   </span>
                 </td>
               </tr>
@@ -1072,6 +1782,7 @@ function StackTable({ result }: { result: ScanResult }) {
 }
 
 function SurfaceSection({ result }: { result: ScanResult }) {
+  const { lang, t } = useLang();
   const isHttps = result.finalUrl.startsWith("https:");
   const headers = result.securityHeaders;
   const presentCount = headers.filter((h) => h.present).length;
@@ -1081,45 +1792,45 @@ function SurfaceSection({ result }: { result: ScanResult }) {
         aside={
           headers.length > 0 ? (
             <span className="text-[13px] text-[var(--dim)]">
-              Header keamanan {presentCount}/{headers.length}
+              {t.secHeadersAside(presentCount, headers.length)}
               {presentCount < headers.length ? (
-                <span className="font-semibold verdict-kemungkinan"> · {headers.length - presentCount} belum ada</span>
+                <span className="font-semibold verdict-kemungkinan">{t.secHeadersMissing(headers.length - presentCount)}</span>
               ) : (
-                <span className="font-semibold verdict-aman"> · lengkap</span>
+                <span className="font-semibold verdict-aman">{t.secHeadersComplete}</span>
               )}
             </span>
           ) : undefined
         }
       >
-        Permukaan publik
+        {t.surfaceHeading}
       </SectionHeading>
       <div className="pb-2">
-        <DetailItem label="Sertifikat TLS">
+        <DetailItem label={t.tlsLabel}>
           {!isHttps ? (
-            <span className="font-semibold verdict-bahaya">Tidak ada — halaman dilayani lewat HTTP</span>
+            <span className="font-semibold verdict-bahaya">{t.tlsNone}</span>
           ) : result.tls ? (
             <>
-              {result.tls.issuer ?? "issuer tidak terbaca"}
+              {result.tls.issuer ?? t.issuerUnreadable}
               {result.tls.protocol ? ` · ${result.tls.protocol}` : ""}
               {result.tls.validTo && (
                 <>
-                  {" "}· kedaluwarsa {formatDate(result.tls.validTo)}
+                  {" "}· {t.expiresOn(formatDate(result.tls.validTo, lang))}
                   {result.tls.daysLeft !== null && (
                     <span className={result.tls.daysLeft < 30 ? "font-semibold verdict-kemungkinan" : ""}>
-                      {" "}({result.tls.daysLeft >= 0 ? `sisa ${result.tls.daysLeft} hari` : `lewat ${-result.tls.daysLeft} hari`})
+                      {" "}({t.daysLeft(result.tls.daysLeft)})
                     </span>
                   )}
                 </>
               )}
               {!result.tls.authorized && (
-                <span className="block font-semibold verdict-bahaya">Rantai sertifikat tidak terverifikasi</span>
+                <span className="block font-semibold verdict-bahaya">{t.chainUnverified}</span>
               )}
             </>
-          ) : "tidak bisa diambil saat scan ini"}
+          ) : t.tlsUnavailable}
         </DetailItem>
 
         {headers.length > 0 && (
-          <DetailItem label={`Header keamanan (${presentCount}/${headers.length})`}>
+          <DetailItem label={t.secHeadersLabel(presentCount, headers.length)}>
             <span className="flex flex-col gap-1.5">
               {headers.map((h) => (
                 <span key={h.name}>
@@ -1127,7 +1838,7 @@ function SurfaceSection({ result }: { result: ScanResult }) {
                     className={`mr-2.5 inline-block rounded-full px-3 py-1 text-[11px] font-semibold ${h.present ? "text-[var(--safe)]" : "text-[var(--warning)]"}`}
                     style={{ background: h.present ? "var(--safe-bg)" : "var(--warning-bg)" }}
                   >
-                    {h.present ? "✓ Ada" : "◆ Tidak ada"}
+                    {h.present ? t.presentChip : t.absentChip}
                   </span>
                   {HEADER_LABEL[h.name] ?? h.name}
                   {h.present && h.value && (
@@ -1139,8 +1850,40 @@ function SurfaceSection({ result }: { result: ScanResult }) {
           </DetailItem>
         )}
 
-        <DetailItem label="Redirect">
-          {result.redirectChain.length <= 1 ? "tidak ada redirect" : (
+        <DetailItem label={t.securityTxtLabel}>
+          {result.securityTxt === null ? t.notRecordedReport : result.securityTxt.present ? (
+            <>
+              <span className="font-semibold verdict-aman">{t.presentCapital}</span>
+              {result.securityTxt.contact && (
+                <> · {t.contactWord} <span className="evidence-text font-mono">{result.securityTxt.contact}</span></>
+              )}
+              {result.securityTxt.expires && <> · {t.expiresWord} {result.securityTxt.expires}</>}
+              {result.securityTxt.url && (
+                <span className="evidence-text block pt-0.5 font-mono text-xs text-[var(--dim)]">{result.securityTxt.url}</span>
+              )}
+            </>
+          ) : (
+            <span className="font-medium verdict-kemungkinan">
+              {t.securityTxtNotFound}
+            </span>
+          )}
+        </DetailItem>
+
+        <DetailItem label={t.sitemapLabel}>
+          {result.sitemap === null ? t.notRecordedReport : result.sitemap.present ? (
+            <>
+              <span className="evidence-text font-mono text-xs">{result.sitemap.url}</span>
+              <span className="block pt-0.5">
+                {result.sitemap.pagesChecked.length > 0
+                  ? t.sitemapPages(result.sitemap.pagesChecked.length, result.sitemap.pagesChecked.join(", "))
+                  : t.sitemapNoPages}
+              </span>
+            </>
+          ) : t.sitemapNotFound}
+        </DetailItem>
+
+        <DetailItem label={t.redirectLabel}>
+          {result.redirectChain.length <= 1 ? t.noRedirect : (
             <span className="flex flex-col gap-1 font-mono text-xs">
               {result.redirectChain.map((hop, i) => (
                 <span key={`${hop.url}-${i}`} className="evidence-text">{hop.status} · {hop.url}</span>
@@ -1149,14 +1892,14 @@ function SurfaceSection({ result }: { result: ScanResult }) {
           )}
         </DetailItem>
 
-        <DetailItem label="Script pihak ketiga">
-          {result.thirdPartyScripts.length === 0 ? "tidak ada yang terdeteksi" : (
+        <DetailItem label={t.thirdPartyLabel}>
+          {result.thirdPartyScripts.length === 0 ? t.noneDetected : (
             <span className="flex flex-col gap-1.5">
               {result.thirdPartyScripts.map((s) => (
                 <span key={s.host}>
-                  <span className="font-mono font-semibold">{s.host}</span> · {s.count} script · SRI {s.sriCount}/{s.count}
+                  <span className="font-mono font-semibold">{s.host}</span> · {t.scriptsCount(s.count)} · SRI {s.sriCount}/{s.count}
                   {s.sriCount < s.count && (
-                    <span className="font-medium verdict-kemungkinan"> — sebagian tanpa Subresource Integrity</span>
+                    <span className="font-medium verdict-kemungkinan">{t.sriMissing}</span>
                   )}
                 </span>
               ))}
