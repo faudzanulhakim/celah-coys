@@ -582,6 +582,25 @@ const id = {
   ownerYesRevoke: "Ya, cabut",
   ownerKeepVerified: "Tetap terverifikasi",
   ownerRevokeFailed: "Verifikasi gagal dicabut.",
+  deepCheckHeading: "Cek mendalam — awal pentest",
+  deepCheckIntro:
+    "Temuan postur keamanan dari permukaan publik yang sudah terbaca, plus antrean prioritas uji manual berizin. CELAH tidak menjalankan payload, brute force, atau bypass; cek file terekspos dan OPTIONS API hanya jalan di mode pemilik terverifikasi.",
+  deepCheckAside: (total: number, high: number) =>
+    `${total} temuan postur${high > 0 ? ` · ${high} kritis/tinggi` : ""}`,
+  deepCheckEmpty: "Tidak ada temuan postur dari permukaan yang terbaca scan ini.",
+  priorityHeading: "Antrean prioritas — uji ini dulu",
+  priorityIntro:
+    "Satu urutan gabungan CVE (KEV/EPSS/severity), temuan postur, dan subdomain menarik. Terpisah dari skor permukaan.",
+  postureHeading: "Temuan postur",
+  severityWord: (sev: string) =>
+    ({ critical: "Kritis", high: "Tinggi", medium: "Sedang", low: "Rendah", info: "Info" } as Record<string, string>)[sev] ?? sev,
+  postureConfidenceWord: (conf: string) =>
+    ({ confirmed: "terkonfirmasi", possible: "kemungkinan", candidate: "kandidat" } as Record<string, string>)[conf] ?? conf,
+  ownerOnlyChip: "mode pemilik",
+  remediationLabel: "Perbaikan",
+  downloadBrief: "Unduh brief pentest (.md)",
+  summaryDeepCheckLine: (total: number, high: number) =>
+    `Cek mendalam: ${total} temuan postur${high > 0 ? ` (${high} kritis/tinggi)` : ""}`,
 };
 
 export type Strings = typeof id;
@@ -1134,6 +1153,25 @@ const en: Strings = {
   ownerYesRevoke: "Yes, revoke",
   ownerKeepVerified: "Keep verified",
   ownerRevokeFailed: "Verification could not be revoked.",
+  deepCheckHeading: "Deep check — pentest starter",
+  deepCheckIntro:
+    "Security-posture findings from the public surface already read, plus a priority queue for authorized manual testing. CELAH runs no payloads, brute force, or bypass; exposed-file and API OPTIONS checks only run in verified-owner mode.",
+  deepCheckAside: (total: number, high: number) =>
+    `${total} posture finding${total === 1 ? "" : "s"}${high > 0 ? ` · ${high} critical/high` : ""}`,
+  deepCheckEmpty: "No posture findings from the surface this scan could read.",
+  priorityHeading: "Priority queue — test these first",
+  priorityIntro:
+    "One combined order across CVEs (KEV/EPSS/severity), posture findings, and interesting subdomains. Separate from the surface score.",
+  postureHeading: "Posture findings",
+  severityWord: (sev: string) =>
+    ({ critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" } as Record<string, string>)[sev] ?? sev,
+  postureConfidenceWord: (conf: string) =>
+    ({ confirmed: "confirmed", possible: "possible", candidate: "candidate" } as Record<string, string>)[conf] ?? conf,
+  ownerOnlyChip: "owner mode",
+  remediationLabel: "Remediation",
+  downloadBrief: "Download pentest brief (.md)",
+  summaryDeepCheckLine: (total: number, high: number) =>
+    `Deep check: ${total} posture finding${total === 1 ? "" : "s"}${high > 0 ? ` (${high} critical/high)` : ""}`,
 };
 
 export const STRINGS: Record<Lang, Strings> = { id, en };

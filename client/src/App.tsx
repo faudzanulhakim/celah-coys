@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type Actions, type ApiResponse } from "./api";
-import { badgeMarkdown, badgeStatusText, badgeSvg, buildReportPdf } from "./reportExport";
+import { badgeMarkdown, badgeStatusText, badgeSvg, buildPentestBrief, buildReportPdf } from "./reportExport";
 import { localeFor, useLang, type Lang, type Strings } from "./i18n";
 import {
   normalizeConfidence, normalizeSurfaceStatus, normalizeVerdict,
@@ -959,6 +959,12 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
           ),
         ];
       })(),
+      ...(result.deepCheck
+        ? [t.summaryDeepCheckLine(
+            result.deepCheck.findings.length,
+            result.deepCheck.counts.critical + result.deepCheck.counts.high,
+          )]
+        : []),
       ...(result.render?.rendered
         ? [t.summaryRenderLine(result.render.runtimeAssets)]
         : result.bundleAnalysis && result.bundleAnalysis.bundlesChecked > 0
@@ -994,6 +1000,12 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
     downloadBlob(
       new Blob([bytes.buffer as ArrayBuffer], { type: "application/pdf" }),
       `celah-${result.target}.pdf`,
+    );
+  }
+  function downloadBrief() {
+    downloadBlob(
+      new Blob([buildPentestBrief(result, lang)], { type: "text/markdown" }),
+      `celah-${result.target}-pentest-brief.md`,
     );
   }
   function downloadBadge() {
@@ -1269,6 +1281,13 @@ function VerdictRail({ result, shareToken, monitorOwner, setMonitorOwner, monito
           {t.downloadJson}
         </button>
       </div>
+      <button
+        type="button"
+        onClick={downloadBrief}
+        className="mt-2.5 w-full rounded-2xl bg-[var(--surface-2)] px-4 py-3 text-sm font-semibold transition-all duration-300 hover:-translate-y-0.5 hover:shadow-[var(--shadow-soft)] active:translate-y-0"
+      >
+        {t.downloadBrief}
+      </button>
     </section>
   );
 }
@@ -2232,6 +2251,7 @@ function Ledger({ result, onScanSubdomain }: { result: ScanResult; onScanSubdoma
           </div>
         </section>
       )}
+      <DeepCheckPanel result={result} />
       <StackInventoryPanel result={result} />
       <PublicSurfaceSection result={result} />
       <SurfaceSection result={result} />
@@ -2381,6 +2401,121 @@ function FindingRow({ finding: f, defaultOpen, priority, index }: { finding: Fin
         </div>
       </details>
     </article>
+  );
+}
+
+/* Deep check / pentest starter: posture findings grouped by severity
+   with evidence and remediation, plus the combined priority queue.
+   One flowing section in the fracture-glass report, no card pile. */
+function DeepCheckPanel({ result }: { result: ScanResult }) {
+  const { lang, t } = useLang();
+  const dc = result.deepCheck;
+  if (!dc) return null;
+  const highCount = dc.counts.critical + dc.counts.high;
+  const severityColor = (sev: string) =>
+    sev === "critical" || sev === "high"
+      ? "var(--danger)"
+      : sev === "medium"
+        ? "#f5a623"
+        : "var(--dim)";
+  const groups = (["critical", "high", "medium", "low", "info"] as const)
+    .map((sev) => ({ sev, rows: dc.findings.filter((f) => f.severity === sev) }))
+    .filter((g) => g.rows.length > 0);
+  return (
+    <>
+      <SectionHeading
+        aside={
+          <span className="text-[13px] text-[var(--dim)]">
+            {t.deepCheckAside(dc.findings.length, highCount)}
+          </span>
+        }
+      >
+        {t.deepCheckHeading}
+      </SectionHeading>
+      <p className="max-w-[760px] pt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+        {t.deepCheckIntro}
+      </p>
+      {dc.priorityQueue.length > 0 && (
+        <div className="pt-6">
+          <h3 className="font-display text-[17px] font-bold">{t.priorityHeading}</h3>
+          <p className="pt-1 text-[13px] leading-relaxed text-[var(--dim)]">{t.priorityIntro}</p>
+          <ol className="pt-2">
+            {dc.priorityQueue.map((item) => (
+              <li
+                key={`${item.rank}-${item.refId}`}
+                className="flex gap-4 border-t border-[var(--border)] py-3.5 first:border-t-0"
+              >
+                <span
+                  className="font-display w-8 shrink-0 text-[20px] font-bold leading-none"
+                  style={{ color: severityColor(item.severity) }}
+                >
+                  {item.rank}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-semibold leading-relaxed">
+                    {pickText(item.title, lang)}
+                  </span>
+                  <span className="evidence-text block pt-0.5 text-[13px] leading-relaxed text-[var(--dim)]">
+                    {pickText(item.reason, lang)}
+                  </span>
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+      <div className="pt-6">
+        <h3 className="font-display text-[17px] font-bold">{t.postureHeading}</h3>
+        {dc.findings.length === 0 && (
+          <p className="pt-2 text-sm text-[var(--dim)]">{t.deepCheckEmpty}</p>
+        )}
+        {groups.map((group) => (
+          <div key={group.sev} className="pt-4">
+            <p
+              className="text-[12px] font-bold uppercase tracking-wide"
+              style={{ color: severityColor(group.sev) }}
+            >
+              {t.severityWord(group.sev)} · {group.rows.length}
+            </p>
+            <div>
+              {group.rows.map((f) => (
+                <article
+                  key={f.id}
+                  className="border-t border-[var(--border)] py-4 first:border-t-0"
+                >
+                  <p className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span className="text-[15px] font-semibold leading-relaxed">
+                      {pickText(f.title, lang)}
+                    </span>
+                    <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--dim)]">
+                      {t.postureConfidenceWord(f.confidence)}
+                    </span>
+                    {f.ownerOnly && (
+                      <span className="rounded-full bg-[var(--surface-2)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--dim)]">
+                        {t.ownerOnlyChip}
+                      </span>
+                    )}
+                    {(f.cwe || f.owasp) && (
+                      <span className="font-mono text-[11px] text-[var(--dim)]">
+                        {[f.cwe, f.owasp].filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                  </p>
+                  <p className="evidence-text max-w-[820px] pt-1.5 text-[13px] leading-relaxed text-[var(--dim)]">
+                    <span className="font-semibold text-[var(--text)]">{t.evidenceLabel}: </span>
+                    {pickText(f.evidence, lang)}
+                  </p>
+                  <p className="evidence-text max-w-[820px] pt-1 text-[13px] leading-relaxed text-[var(--dim)]">
+                    <span className="font-semibold text-[var(--text)]">{t.remediationLabel}: </span>
+                    {pickText(f.remediation, lang)}
+                  </p>
+                </article>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
   );
 }
 

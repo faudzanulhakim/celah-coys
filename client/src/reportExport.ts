@@ -124,6 +124,20 @@ export interface ExportResult {
   thirdPartyScripts: { host: string; count: number; sriCount: number; example: string }[];
   securityTxt: { present: boolean; url: string | null; contact: string | null; expires: string | null } | null;
   sitemap: { present: boolean; url: string | null; pagesChecked: string[] } | null;
+  deepCheck?: {
+    findings: {
+      id: string; category: string; severity: string; confidence: string;
+      title: LocalizedText | string; evidence: LocalizedText | string;
+      remediation: LocalizedText | string;
+      cwe: string | null; owasp: string | null; ownerOnly: boolean;
+    }[];
+    priorityQueue: {
+      rank: number; kind: string;
+      title: LocalizedText | string; reason: LocalizedText | string;
+      severity: string; refId: string;
+    }[];
+    counts: Record<string, number>;
+  } | null;
   verdict: string;
   findings: ExportFinding[];
   components: ExportComponent[];
@@ -238,6 +252,14 @@ const EXPORT_STRINGS = {
       `${total} subdomain tercatat di sertifikat publik ${domain}; ${checked} teratas dicek permukaan ringannya. CVE subdomain hanya terbukti lewat scan penuh per subdomain.`,
     notConnected: "tidak terhubung",
     ctRecordedUnchecked: "tercatat di CT log, belum dicek ringan",
+    deepCheckHeading: "Cek mendalam — awal pentest",
+    priorityHeading: "Antrean prioritas — uji ini dulu",
+    postureHeading: "Temuan postur",
+    severityWord: { critical: "Kritis", high: "Tinggi", medium: "Sedang", low: "Rendah", info: "Info" } as Record<string, string>,
+    postureConfidence: { confirmed: "terkonfirmasi", possible: "kemungkinan", candidate: "kandidat" } as Record<string, string>,
+    remediation: "Perbaikan",
+    ownerOnlyWord: "mode pemilik terverifikasi",
+    deepCheckEmpty: "Tidak ada temuan postur dari permukaan yang terbaca scan ini.",
     footerNote:
       "Sumber data: OSV/GHSA, WPVulnerability, NVD, CISA KEV, FIRST EPSS, crt.sh (CT log). Versi hanya dinyatakan dari bukti yang bisa diperiksa; banner server tidak pernah jadi CVE terkonfirmasi.",
     pageFooter: (target: string, page: number, total: number) =>
@@ -333,6 +355,14 @@ const EXPORT_STRINGS = {
       `${total} subdomain${total === 1 ? "" : "s"} recorded in public ${domain} certificates; the top ${checked} got a light surface check. Subdomain CVEs are only proven by a full scan per subdomain.`,
     notConnected: "not connected",
     ctRecordedUnchecked: "recorded in CT log, not lightly checked yet",
+    deepCheckHeading: "Deep check — pentest starter",
+    priorityHeading: "Priority queue — test these first",
+    postureHeading: "Posture findings",
+    severityWord: { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Info" } as Record<string, string>,
+    postureConfidence: { confirmed: "confirmed", possible: "possible", candidate: "candidate" } as Record<string, string>,
+    remediation: "Remediation",
+    ownerOnlyWord: "verified-owner mode",
+    deepCheckEmpty: "No posture findings from the surface this scan could read.",
     footerNote:
       "Data sources: OSV/GHSA, WPVulnerability, NVD, CISA KEV, FIRST EPSS, crt.sh (CT log). Versions are only stated from checkable evidence; a server banner never becomes a confirmed CVE.",
     pageFooter: (target: string, page: number, total: number) =>
@@ -388,6 +418,121 @@ export function badgeMarkdown(result: ExportResult, shareUrl: string | null, lan
   const alt = `CELAH — ${result.target}: ${badgeStatusText(result, lang)}`;
   const img = `![${alt}](celah-badge.svg)`;
   return shareUrl ? `[${img}](${shareUrl})` : img;
+}
+
+/* ---------- Pentest starter brief (Markdown) ---------- */
+// A handoff brief for authorized manual testing: scope, inventory, CVE
+// and posture findings, interesting subdomains, API references, and a
+// manual checklist CELAH explicitly does not perform.
+export function buildPentestBrief(result: ExportResult, lang: Lang = "en"): string {
+  const id = lang === "id";
+  const L = {
+    title: id ? "Brief awal pentest" : "Pentest starter brief",
+    scope: id ? "Ruang lingkup" : "Scope",
+    target: "Target",
+    finalUrl: id ? "URL final" : "Final URL",
+    scannedAt: id ? "Waktu scan" : "Scanned at",
+    owner: id ? "Mode pemilik terverifikasi" : "Verified-owner mode",
+    publicMode: id
+      ? "Mode publik: hanya permukaan publik/dirujuk situs, tanpa payload, brute force, bypass WAF, atau enumerasi direktori."
+      : "Public mode: public/site-referenced surface only, no payloads, brute force, WAF bypass, or directory enumeration.",
+    inventory: id ? "Inventaris stack" : "Stack inventory",
+    cves: id ? "Temuan CVE" : "CVE findings",
+    posture: id ? "Temuan postur (cek mendalam)" : "Posture findings (deep check)",
+    priority: id ? "Antrean prioritas — uji ini dulu" : "Priority queue — test these first",
+    subdomains: id ? "Subdomain menarik" : "Interesting subdomains",
+    api: id ? "Referensi API (tidak dipanggil CELAH)" : "API references (never called by CELAH)",
+    checklist: id ? "Checklist manual berizin — langkah berikutnya" : "Authorized manual checklist — next steps",
+    none: id ? "Tidak ada." : "None.",
+    evidence: id ? "Bukti" : "Evidence",
+    fix: id ? "Perbaikan" : "Remediation",
+    checklistItems: id
+      ? [
+          "Autentikasi: lockout/rate limit login, MFA, reset password, masa berlaku sesi, logout invalidation.",
+          "Otorisasi/IDOR: akses objek milik pengguna lain di setiap endpoint API terujuk, termasuk metode tulis.",
+          "Upload file: tipe/ekstensi, penyimpanan di luar web root, nama file, dan eksekusi hasil upload.",
+          "Logika bisnis: harga/kuantitas negatif, kupon/diskon bertumpuk, melewati langkah flow multi-step.",
+          "Input: XSS/SQLi/SSRF pada parameter yang terpetakan — hanya dengan izin tertulis dan di luar jam sibuk.",
+          "API: rate limit, mass assignment, field sensitif di respons, dan versi API lama yang masih hidup.",
+        ]
+      : [
+          "Authentication: login lockout/rate limiting, MFA, password reset, session lifetime, logout invalidation.",
+          "Authorization/IDOR: other users' objects on every referenced API endpoint, including write methods.",
+          "File upload: type/extension checks, storage outside the web root, file naming, and execution of uploads.",
+          "Business logic: negative price/quantity, stacked coupons/discounts, skipping multi-step flow stages.",
+          "Input handling: XSS/SQLi/SSRF on mapped parameters — only with written authorization and off peak hours.",
+          "API: rate limits, mass assignment, sensitive fields in responses, and old API versions still alive.",
+        ],
+    checklistNote: id
+      ? "CELAH tidak menjalankan pengujian di atas. Jalankan hanya pada target yang kamu miliki atau punya izin tertulis untuk diuji."
+      : "CELAH does not perform the testing above. Run it only against targets you own or have written authorization to test.",
+  };
+  const lines: string[] = [];
+  lines.push(`# CELAH — ${L.title}: ${result.target}`, "");
+  lines.push(`## ${L.scope}`, "");
+  lines.push(`- ${L.target}: ${result.target}`);
+  lines.push(`- ${L.finalUrl}: ${result.finalUrl} (HTTP ${result.httpStatus})`);
+  lines.push(`- ${L.scannedAt}: ${result.scannedAt}`);
+  if (result.ownerVerified) {
+    lines.push(`- ${L.owner}: ${result.ownerVerified.domain} (${result.ownerVerified.method})`);
+  }
+  lines.push(`- ${L.publicMode}`, "");
+  const inventory = buildStackInventory(result, lang);
+  lines.push(`## ${L.inventory}`, "");
+  if (inventory.total === 0) lines.push(L.none, "");
+  for (const layer of inventory.layers) {
+    lines.push(`### ${layer.label}`, "");
+    for (const row of layer.rows) {
+      lines.push(`- **${row.name}** ${row.version ?? ""} — ${inventoryStatusText(row, lang)}; ${row.evidence}`);
+    }
+    lines.push("");
+  }
+  lines.push(`## ${L.cves}`, "");
+  if (result.findings.length === 0) lines.push(L.none, "");
+  for (const f of result.findings) {
+    lines.push(
+      `- **${f.component} ${f.version} — ${f.cveId}** [${f.confidence}${f.kev ? " · KEV" : ""}${f.cvss !== null ? ` · CVSS ${f.cvss.toFixed(1)}` : ""}${f.epss !== null ? ` · EPSS ${f.epss.toFixed(2)}` : ""}] ${pickText(f.summary, lang)}`,
+      `  - ${L.evidence}: ${pickText(f.evidence, lang)}`,
+      `  - ${L.fix}: ${f.fixedVersion ? `${f.component} ${f.fixedVersion}+` : id ? "update ke versi terbaru" : "update to the newest version"}`,
+    );
+  }
+  if (result.findings.length > 0) lines.push("");
+  const dc = result.deepCheck;
+  lines.push(`## ${L.priority}`, "");
+  if (!dc || dc.priorityQueue.length === 0) lines.push(L.none, "");
+  for (const item of dc?.priorityQueue ?? []) {
+    lines.push(`${item.rank}. **[${item.severity}] ${pickText(item.title, lang)}** — ${pickText(item.reason, lang)}`);
+  }
+  if (dc && dc.priorityQueue.length > 0) lines.push("");
+  lines.push(`## ${L.posture}`, "");
+  if (!dc || dc.findings.length === 0) lines.push(L.none, "");
+  for (const f of dc?.findings ?? []) {
+    const mapping = [f.cwe, f.owasp].filter(Boolean).join(" · ");
+    lines.push(
+      `- **[${f.severity} · ${f.confidence}] ${pickText(f.title, lang)}**${mapping ? ` (${mapping})` : ""}`,
+      `  - ${L.evidence}: ${pickText(f.evidence, lang)}`,
+      `  - ${L.fix}: ${pickText(f.remediation, lang)}`,
+    );
+  }
+  if (dc && dc.findings.length > 0) lines.push("");
+  lines.push(`## ${L.subdomains}`, "");
+  const interesting = (result.subdomains?.entries ?? []).filter((e) => e.interesting);
+  if (interesting.length === 0) lines.push(L.none, "");
+  for (const entry of interesting) {
+    lines.push(`- **${entry.name}**${entry.status !== null ? ` (HTTP ${entry.status})` : ""}${entry.stack.length ? ` — ${entry.stack.join(" · ")}` : ""}`);
+  }
+  if (interesting.length > 0) lines.push("");
+  lines.push(`## ${L.api}`, "");
+  const refs = result.publicSurface?.apiReferences ?? [];
+  if (refs.length === 0) lines.push(L.none, "");
+  for (const ref of refs) {
+    lines.push(`- ${ref.kind.toUpperCase()}${ref.method ? ` ${ref.method}` : ""} ${ref.url}`);
+  }
+  if (refs.length > 0) lines.push("");
+  lines.push(`## ${L.checklist}`, "");
+  for (const item of L.checklistItems) lines.push(`- [ ] ${item}`);
+  lines.push("", L.checklistNote, "");
+  return lines.join("\n");
 }
 
 /* ---------- PDF ---------- */
@@ -558,6 +703,33 @@ function buildLines(result: ExportResult, shareUrl: string | null, lang: Lang): 
     detail(x.fix, x.fixText(f.component, f.fixedVersion));
     for (const r of f.references) detail(x.reference, `${r.type.toLowerCase()} · ${r.url}`);
   });
+
+  if (result.deepCheck) {
+    const dc = result.deepCheck;
+    push(x.deepCheckHeading, 14, { bold: true, gapBefore: 20 });
+    if (dc.priorityQueue.length > 0) {
+      push(x.priorityHeading, 12, { bold: true, gapBefore: 10 });
+      for (const item of dc.priorityQueue) {
+        push(
+          `${item.rank}. [${x.severityWord[item.severity] ?? item.severity}] ${pickText(item.title, lang)}`,
+          10.5, { bold: true, gapBefore: 8 },
+        );
+        push(pickText(item.reason, lang), 9.5, { color: DIM, indent: 14 });
+      }
+    }
+    push(x.postureHeading, 12, { bold: true, gapBefore: 14 });
+    if (dc.findings.length === 0) push(x.deepCheckEmpty, 10.5, { color: DIM });
+    for (const f of dc.findings) {
+      push(
+        `[${x.severityWord[f.severity] ?? f.severity} · ${x.postureConfidence[f.confidence] ?? f.confidence}] ${pickText(f.title, lang)}${f.ownerOnly ? ` (${x.ownerOnlyWord})` : ""}`,
+        10.5, { bold: true, gapBefore: 8 },
+      );
+      push(`${x.evidence}: ${pickText(f.evidence, lang)}`, 9.5, { color: DIM, indent: 14 });
+      push(`${x.remediation}: ${pickText(f.remediation, lang)}`, 9.5, { color: DIM, indent: 14 });
+      const mapping = [f.cwe, f.owasp].filter(Boolean).join(" · ");
+      if (mapping) push(mapping, 9.5, { color: DIM, indent: 14 });
+    }
+  }
 
   const inventory = buildStackInventory(result, lang);
   push(x.stack, 14, { bold: true, gapBefore: 20 });
