@@ -29,6 +29,18 @@ is honest about what is enforced and where the limits are.
   separate owner token.
 - Security headers on web responses: CSP, `X-Content-Type-Options`,
   `X-Frame-Options: DENY`, `Referrer-Policy`.
+- The deep-check layer is read-only and polite in public mode: posture
+  findings come from responses/pages/bundles already fetched, plus one
+  same-host `http://` redirect probe. No exploitation payloads, brute
+  force, directory enumeration, port scanning, WAF bypass, or browser
+  impersonation. Secret-pattern hits in fetched bundles are masked to
+  the first/last few characters; full values are never stored or
+  displayed, and publishable/Firebase public keys are not flagged.
+- Exposed-file signature checks (`.git/HEAD`, `.env`, backups, …) and
+  OPTIONS checks on referenced API endpoints run **only** for domains
+  verified in owner mode, behind a single gate that public mode cannot
+  pass. Exposed-file results are redacted to existence + signature;
+  file contents are never stored or shown.
 
 ## Known limits
 

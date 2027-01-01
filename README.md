@@ -80,6 +80,30 @@ language.
   WebSocket references the site itself points to (recorded only, never
   called), third-party services (analytics/payment/chat/fonts/captcha),
   and the sitemap pages checked.
+- **Deep check / pentest starter** — a security-posture findings engine
+  on top of CVE fingerprinting, usable as the first stage of an
+  authorized pentest: HTTPS/TLS (http-to-https redirect probe, HSTS,
+  certificate expiry, mixed content), security headers (CSP weaknesses,
+  clickjacking, nosniff, Referrer/Permissions/COOP/COEP), per-cookie
+  flags and `__Host-`/`__Secure-` prefix misuse, CORS, third-party
+  script/style SRI, `target=_blank` without noopener, risky forms,
+  information disclosure (version banners, public source maps,
+  directory-listing/debug markers on already-fetched pages), a
+  distinctive secret-pattern scan of already-fetched bundles (hits are
+  masked, full values are never stored; publishable/Firebase public
+  keys are not flagged), DNS/email posture (SPF/DMARC/CAA/DNSSEC and
+  dangling-CNAME takeover *candidates*, never confirmed), and the
+  referenced API/GraphQL/WebSocket surface. Every finding carries
+  severity, confidence, evidence, remediation, and a CWE and/or OWASP
+  mapping. A combined **priority queue** ranks CVEs (KEV/EPSS/severity),
+  posture findings, and interesting subdomains into one "test these
+  first" list, separate from the surface score. Download a **pentest
+  starter brief** (Markdown) with scope, stack inventory, findings,
+  interesting subdomains, API references, and a manual
+  authorized-testing checklist CELAH itself does not perform; the same
+  deep-check section is in the PDF. Public mode stays polite: public or
+  site-referenced surface only, honest user agent, no payloads, no
+  brute force, no directory enumeration, no WAF bypass.
 - **Tokenized report links** — reports are shared via a random token,
   with no public listing. Copy a summary, download JSON, export PDF,
   and get an SVG badge.
@@ -94,9 +118,16 @@ language.
   `CELAH/0.1 (+https://github.com/faudzanulhakim/celah-coys)` in your
   own WAF, then run a deep scan of your own domain: up to 30 sitemap
   pages, a larger asset inventory, and versions of already-detected
-  plugins/themes only. No impersonation, no WAF bypass — the
-  permission comes from the owner, and verification can be revoked
-  any time.
+  plugins/themes only. Verified-owner deep scans additionally run a
+  curated exposed-file check (`.git/HEAD`, `.env`, `.svn/entries`,
+  backup archives/dumps, config backups, `phpinfo`, `server-status`)
+  with content-signature validation so SPA fallbacks are not false
+  positives — results are redacted to existence + signature, never
+  file contents — and OPTIONS-only CORS/method checks on API endpoints
+  the site itself references, with no payloads. These checks are
+  hard-gated and never run in public mode. No impersonation, no WAF
+  bypass — the permission comes from the owner, and verification can
+  be revoked any time.
 - **Dynamic badge** — an SVG status badge from the latest scan per
   domain or per report token, ready for a README/website.
 - **Public API** — a full scan in one endpoint for CI/CD and
