@@ -1,5 +1,37 @@
 // CELAH scan engine: fetch a domain's public surface, fingerprint the stack,
 // match CVEs. No brute force, no payloads, no directory enumeration.
+import {
+  EXPOSED_FILE_CHECKS,
+  buildPriorityQueue,
+  computeDeepCheck,
+  ownerChecksAllowed,
+  scanSecrets,
+  type DeepCheck,
+  type HttpRedirectInfo,
+  type PageSignals,
+  type PostureFinding,
+  type SecretHit,
+} from "./deepcheck";
+
+export {
+  buildPriorityQueue,
+  computeDeepCheck,
+  computePostureFindings,
+  danglingCnameCandidate,
+  maskSecret,
+  ownerChecksAllowed,
+  scanSecrets,
+  EXPOSED_FILE_CHECKS,
+} from "./deepcheck";
+export type {
+  DeepCheck,
+  HttpRedirectInfo,
+  PageSignals,
+  PostureFinding,
+  PostureSeverity,
+  PriorityItem,
+  SecretHit,
+} from "./deepcheck";
 
 
 export interface LocalizedText {
@@ -95,6 +127,8 @@ export interface CookieInfo {
   secure: boolean;
   httpOnly: boolean;
   sameSite: string | null;
+  path: string | null;
+  domain: string | null;
 }
 
 export interface CorsInfo {
@@ -296,6 +330,9 @@ export interface ScanResult {
   render: RenderInfo | null;
   subdomains: SubdomainSurface | null;
   verdict: "danger" | "possible" | "safe" | "unverified";
+  // Deep check / pentest starter: posture findings + priority queue.
+  // Null only on legacy stored reports from before this layer existed.
+  deepCheck: DeepCheck | null;
   findings: Finding[];
   components: Component[];
   notes: LocalizedText[];
@@ -336,6 +373,12 @@ export interface PartialScan {
   manifestUrl?: string | null;
   serviceWorkerUrl?: string | null;
   render?: RenderInfo | null;
+  // Deep-check evidence collected from already-fetched pages/bundles.
+  pageSignals?: PageSignals | null;
+  secretHits?: SecretHit[];
+  httpRedirect?: HttpRedirectInfo | null;
+  ownerFindings?: PostureFinding[];
+  xPoweredBy?: string | null;
   components: Component[];
   assetChecks: AssetCheck[];
   wpEvidence: { version: string; source: LocalizedText }[];
@@ -549,7 +592,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<{ body: stri
 export async function safeFetch(
   startUrl: URL,
   resolve: DnsResolver,
-  opts: { maxBytes: number; timeoutMs: number; maxRedirects?: number; headers?: Record<string, string> },
+  opts: { maxBytes: number; timeoutMs: number; maxRedirects?: number; headers?: Record<string, string>; method?: string },
 ): Promise<FetchResult> {
   let url = startUrl;
   const redirectChain: { url: string; status: number }[] = [];
@@ -570,6 +613,7 @@ export async function safeFetch(
     let res: Response;
     try {
       res = await fetch(url.toString(), {
+        method: opts.method ?? "GET",
         redirect: "manual",
         headers: { "user-agent": UA, accept: "text/html,application/xhtml+xml,text/css,text/javascript,application/json,*/*;q=0.5", ...(opts.headers ?? {}) },
         signal: AbortSignal.timeout(opts.timeoutMs),
@@ -589,6 +633,12 @@ export async function safeFetch(
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
       if (!location) {
+        const { body, bytes, truncated } = await readCapped(res, opts.maxBytes);
+        return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain, setCookies };
+      }
+      if (maxRedirects === 0) {
+        // No-follow probe (http->https redirect / owner exposed-file
+        // checks): return the redirect response itself as evidence.
         const { body, bytes, truncated } = await readCapped(res, opts.maxBytes);
         return { url: url.toString(), status: res.status, headers: res.headers, body, bytes, truncated, redirectChain, setCookies };
       }
@@ -1468,6 +1518,8 @@ export function parseCookies(setCookies: string[]): CookieInfo[] {
         secure: /(?:^|;)\s*secure(?:\s*;|\s*$)/i.test(attrs),
         httpOnly: /(?:^|;)\s*httponly(?:\s*;|\s*$)/i.test(attrs),
         sameSite: attrs.match(/(?:^|;)\s*samesite\s*=\s*([A-Za-z]+)/i)?.[1] ?? null,
+        path: attrs.match(/(?:^|;)\s*path\s*=\s*([^;]+)/i)?.[1]?.trim() ?? null,
+        domain: attrs.match(/(?:^|;)\s*domain\s*=\s*([^;]+)/i)?.[1]?.trim() ?? null,
       });
       if (out.length >= 20) return out;
     }
@@ -1828,6 +1880,67 @@ for (const sig of cookieSignals) {
   return { components, cdnWaf, cookies: parseCookies(page.setCookies), wordpressSeen };
 }
 
+// Deep-check page signals from HTML the scan already fetched: forms,
+// target=_blank links, third-party stylesheets, and characteristic
+// directory-listing / debug-error markers. No new requests, no guessed
+// paths; markers only ever describe pages already in hand.
+export function collectPageSignals(html: string, pageUrl: URL): PageSignals {
+  const forms: PageSignals["forms"] = [];
+  for (const m of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
+    if (forms.length >= 20) break;
+    const attrs = m[1] ?? "";
+    const action = attrs.match(/\baction=["']([^"']*)["']/i)?.[1] ?? pageUrl.toString();
+    const method = (attrs.match(/\bmethod=["']([^"']*)["']/i)?.[1] ?? "get").toLowerCase();
+    forms.push({
+      action: action.slice(0, 300),
+      method,
+      hasPassword: /<input\b[^>]*\btype=["']password["']/i.test(m[2] ?? ""),
+    });
+  }
+  let blankLinksTotal = 0;
+  let blankLinksUnsafe = 0;
+  for (const m of html.matchAll(/<a\b[^>]*\btarget=["']_blank["'][^>]*>/gi)) {
+    blankLinksTotal += 1;
+    if (!/\brel=["'][^"']*\bnoopener\b/i.test(m[0])) blankLinksUnsafe += 1;
+  }
+  const styleHosts = new Set<string>();
+  let styleCount = 0;
+  let styleSri = 0;
+  for (const m of html.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = m[0];
+    const rel = (tag.match(/\brel=["']([^"']+)["']/i)?.[1] ?? "").toLowerCase();
+    const href = tag.match(/\bhref=["']([^"']+)["']/i)?.[1];
+    if (!href || (!rel.includes("stylesheet") && !/\.css($|\?)/i.test(href))) continue;
+    let u: URL;
+    try { u = new URL(href, pageUrl); } catch { continue; }
+    if (u.hostname === pageUrl.hostname) continue;
+    styleCount += 1;
+    styleHosts.add(u.hostname);
+    if (/\bintegrity=/i.test(tag)) styleSri += 1;
+  }
+  const disclosureMarkers: string[] = [];
+  if (/<title>Index of \//i.test(html) || /<h1>Index of \//i.test(html) || /Directory listing for \//i.test(html)) {
+    disclosureMarkers.push("directory-listing");
+  }
+  if (
+    /Whoops, looks like something went wrong/i.test(html) ||
+    /Ignition/i.test(html) && /laravel/i.test(html) ||
+    /<title>.*(?:Django|Werkzeug) (?:Debug|Debugger)/i.test(html) ||
+    /Server Error in '\/' Application/i.test(html) ||
+    /Fatal error:.*on line \d+/i.test(html) ||
+    /Stack trace:#[0-9]/i.test(html)
+  ) {
+    disclosureMarkers.push("debug-error");
+  }
+  return {
+    forms,
+    blankLinksTotal,
+    blankLinksUnsafe,
+    thirdPartyStyles: { count: styleCount, sriCount: styleSri, hosts: [...styleHosts].slice(0, 10) },
+    disclosureMarkers,
+  };
+}
+
 export async function stageFetchHomepage(
   targetInput: string,
   resolve: DnsResolver,
@@ -1845,7 +1958,8 @@ export async function stageFetchHomepage(
       const fa = page.headers.get("content-security-policy")?.match(/frame-ancestors[^;]*/i)?.[0];
       if (fa) return { name, present: true, value: `${fa.trim()} (from CSP)`.slice(0, 220) };
     }
-    return { name, present: value !== null, value: value ? value.slice(0, 220) : null };
+    // CSP values are kept longer: the deep check parses directives.
+    return { name, present: value !== null, value: value ? value.slice(0, name === "content-security-policy" ? 1600 : 220) : null };
   });
   const headerFp = headerFingerprint(page);
   if (page.status >= 400) {
@@ -1900,6 +2014,11 @@ export async function stageFetchHomepage(
       mixedContent: null,
       cdnWaf: headerFp.cdnWaf,
       bundleAnalysis: null,
+      pageSignals: null,
+      secretHits: [],
+      httpRedirect: null,
+      ownerFindings: [],
+      xPoweredBy: page.headers.get("x-powered-by"),
       publicSurface: {
         robots: null, manifest: null, serviceWorker: null,
         faviconHash: null, sourceMaps: { count: 0, examples: [] }, apiReferences: [],
@@ -2257,8 +2376,12 @@ export async function stageFetchHomepage(
     .filter((body) => body.length > 2000)
     .sort((a, b) => b.length - a.length)
     .slice(0, 5);
+  const secretHits: SecretHit[] = [];
   for (const body of inlineScripts) {
     analyzeBundleBody({ components }, body.slice(0, 524_288), tx("script inline halaman utama", "homepage inline script"));
+    // Secret-pattern scan of the already-fetched inline script; hits are
+    // masked, full values are never stored.
+    secretHits.push(...scanSecrets(body.slice(0, 524_288), tx("script inline halaman utama", "homepage inline script")));
     bundleAnalysis.inlineChecked += 1;
   }
 
@@ -2429,6 +2552,11 @@ export async function stageFetchHomepage(
     mixedContent,
     cdnWaf: headerFp.cdnWaf,
     bundleAnalysis,
+    pageSignals: collectPageSignals(html, finalUrl),
+    secretHits,
+    httpRedirect: null,
+    ownerFindings: [],
+    xPoweredBy: page.headers.get("x-powered-by"),
     publicSurface,
     manifestUrl,
     serviceWorkerUrl,
@@ -2461,6 +2589,7 @@ async function runAssetChecks(partial: PartialScan, checks: AssetCheck[], resolv
           partial.bundleAnalysis ??= { method: "bundle-analysis", bundlesChecked: 0, inlineChecked: 0, sourceMapsChecked: 0 };
           partial.bundleAnalysis.bundlesChecked += 1;
           analyzeBundleBody(partial, res.body, tx(url.pathname, url.pathname));
+          partial.secretHits = [...(partial.secretHits ?? []), ...scanSecrets(res.body, tx(`bundle ${url.pathname}`, `bundle ${url.pathname}`))].slice(0, 20);
           mergeApiReferences(partial, extractApiReferences(res.body, url.toString(), tx(`bundle ${url.pathname}`, `bundle ${url.pathname}`)));
           for (const svc of detectServices(res.body.slice(0, 262_144))) {
             upsertComponent(partial.components, svc);
@@ -2474,6 +2603,7 @@ async function runAssetChecks(partial: PartialScan, checks: AssetCheck[], resolv
                 const mapRes = await safeFetch(mapUrl, resolve, { maxBytes: 1_600_000, timeoutMs: 10_000, maxRedirects: 3 });
                 if (mapRes.status < 400) {
                   analyzeSourceMapBody(partial, mapRes.body, mapUrl.pathname);
+                  partial.secretHits = [...(partial.secretHits ?? []), ...scanSecrets(mapRes.body, tx(`source map ${mapUrl.pathname}`, `source map ${mapUrl.pathname}`))].slice(0, 20);
                   mergeApiReferences(partial, []);
                   if (partial.publicSurface) {
                     partial.publicSurface.sourceMaps.count += 1;
@@ -2583,6 +2713,13 @@ function fingerprintExtraPage(
 ): AssetCheck[] {
   const deep = Boolean(partial.deepScan && partial.ownerVerified);
   const prefix = tx(`Halaman sitemap ${pageUrl.pathname} · `, `Sitemap page ${pageUrl.pathname} · `);
+  if (partial.pageSignals) {
+    for (const marker of collectPageSignals(html, pageUrl).disclosureMarkers) {
+      if (!partial.pageSignals.disclosureMarkers.includes(marker)) {
+        partial.pageSignals.disclosureMarkers.push(marker);
+      }
+    }
+  }
   const checks: AssetCheck[] = [];
   const generator = html.match(/<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/i)?.[1]
     ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']generator["']/i)?.[1];
@@ -2944,6 +3081,150 @@ async function checkCors(partial: PartialScan, resolve: DnsResolver): Promise<vo
   }
 }
 
+// One same-host http:// probe: does plain HTTP redirect to HTTPS?
+// No-follow, honest UA, anti-SSRF safeFetch. Skipped when the homepage
+// was refused (partial report) or rate limited, and when the site is
+// already served over HTTP (that is its own finding).
+async function checkHttpRedirect(partial: PartialScan, resolve: DnsResolver): Promise<void> {
+  const finalUrl = new URL(partial.finalUrl);
+  if (partial.partialReport || partial.httpStatus === 429 || finalUrl.protocol !== "https:") {
+    partial.httpRedirect = { checked: false, status: null, location: null, redirectsToHttps: false };
+    return;
+  }
+  try {
+    const probe = new URL(`http://${finalUrl.host}/`);
+    const res = await safeFetch(probe, resolve, { maxBytes: 16_384, timeoutMs: 8_000, maxRedirects: 0 });
+    partial.assetChecksCount = (partial.assetChecksCount ?? 0) + 1;
+    const location = res.headers.get("location");
+    let redirectsToHttps = false;
+    if (location) {
+      try {
+        const dest = new URL(location, probe);
+        redirectsToHttps = dest.protocol === "https:" && dest.hostname === finalUrl.hostname;
+      } catch { redirectsToHttps = false; }
+    }
+    partial.httpRedirect = {
+      checked: true,
+      status: res.status,
+      location: location ? location.slice(0, 300) : null,
+      redirectsToHttps,
+    };
+  } catch {
+    partial.httpRedirect = { checked: false, status: null, location: null, redirectsToHttps: false };
+  }
+}
+
+// Verified-owner-only deep checks. The gate is ownerChecksAllowed():
+// public mode returns immediately with zero requests. Exposed-file
+// checks use a curated short list with content-signature validation
+// (SPA fallbacks are not false positives) and results are redacted to
+// existence + signature, never contents. OPTIONS checks run only on
+// API endpoints the site itself references, with no payloads.
+export async function runOwnerDeepChecks(
+  partial: PartialScan,
+  resolve: DnsResolver,
+): Promise<PostureFinding[]> {
+  if (!ownerChecksAllowed(partial)) return [];
+  const findings: PostureFinding[] = [];
+  const finalUrl = new URL(partial.finalUrl);
+  await Promise.all(
+    EXPOSED_FILE_CHECKS.map(async (check) => {
+      try {
+        const res = await safeFetch(new URL(check.path, finalUrl), resolve, {
+          maxBytes: 65_536, timeoutMs: 8_000, maxRedirects: 0,
+        });
+        partial.assetChecksCount = (partial.assetChecksCount ?? 0) + 1;
+        if (res.status !== 200) return;
+        if (!check.signature(res.body, res.bytes)) return;
+        findings.push({
+          id: `owner-exposed${check.path.replace(/[^a-z0-9]+/gi, "-")}`,
+          category: "owner-exposed",
+          severity: check.severity,
+          confidence: "confirmed",
+          title: check.label,
+          evidence: tx(
+            `${check.path} membalas HTTP 200 dan tanda tangan isinya cocok (mode pemilik terverifikasi; isi file tidak disimpan/ditampilkan)`,
+            `${check.path} answered HTTP 200 and its content signature matched (verified-owner mode; file contents are never stored or shown)`,
+          ),
+          remediation: tx(
+            "Blokir akses publik ke file ini di web server, hapus dari web root, dan rotasi kredensial apa pun yang pernah ada di dalamnya.",
+            "Block public access to this file at the web server, remove it from the web root, and rotate any credential that was ever in it.",
+          ),
+          cwe: "CWE-538",
+          owasp: "A05:2021 Security Misconfiguration",
+          ownerOnly: true,
+        });
+      } catch { /* owner check failed: no claim */ }
+    }),
+  );
+  const refs = (partial.publicSurface?.apiReferences ?? [])
+    .filter((r) => r.kind === "rest")
+    .slice(0, 6);
+  const foreignOrigin = "https://celah-cors-check.example";
+  await Promise.all(
+    refs.map(async (ref) => {
+      let url: URL;
+      try { url = new URL(ref.url); } catch { return; }
+      if (url.hostname !== finalUrl.hostname) return;
+      try {
+        const res = await safeFetch(url, resolve, {
+          maxBytes: 16_384, timeoutMs: 8_000, maxRedirects: 0, method: "OPTIONS",
+          headers: {
+            origin: foreignOrigin,
+            "access-control-request-method": "GET",
+          },
+        });
+        partial.assetChecksCount = (partial.assetChecksCount ?? 0) + 1;
+        const allowOrigin = res.headers.get("access-control-allow-origin");
+        const allowCredentials = /^true$/i.test(res.headers.get("access-control-allow-credentials") ?? "");
+        const allowMethods = res.headers.get("access-control-allow-methods") ?? res.headers.get("allow") ?? "";
+        const reflected = allowOrigin === foreignOrigin;
+        const wildcardCreds = allowOrigin === "*" && allowCredentials;
+        if (reflected || wildcardCreds) {
+          findings.push({
+            id: `owner-api-cors-${url.pathname.replace(/[^a-z0-9]+/gi, "-")}`,
+            category: "owner-api",
+            severity: allowCredentials ? "high" : "medium",
+            confidence: "confirmed",
+            title: tx("CORS tidak aman di endpoint API terujuk", "Unsafe CORS on a referenced API endpoint"),
+            evidence: tx(
+              `OPTIONS ${url.pathname} membalas Allow-Origin: ${allowOrigin}${allowCredentials ? " + Allow-Credentials: true" : ""} (mode pemilik terverifikasi, tanpa payload)`,
+              `OPTIONS ${url.pathname} answered Allow-Origin: ${allowOrigin}${allowCredentials ? " + Allow-Credentials: true" : ""} (verified-owner mode, no payloads)`,
+            ),
+            remediation: tx(
+              "Izinkan hanya origin tepercaya secara eksplisit di API; jangan pantulkan Origin.",
+              "Allow only explicitly trusted origins on the API; never reflect Origin.",
+            ),
+            cwe: "CWE-942",
+            owasp: "API8:2023 Security Misconfiguration",
+            ownerOnly: true,
+          });
+        } else if (/\b(?:PUT|DELETE|PATCH)\b/i.test(allowMethods)) {
+          findings.push({
+            id: `owner-api-methods-${url.pathname.replace(/[^a-z0-9]+/gi, "-")}`,
+            category: "owner-api",
+            severity: "info",
+            confidence: "confirmed",
+            title: tx("Metode tulis diiklankan endpoint API", "Write methods advertised by an API endpoint"),
+            evidence: tx(
+              `OPTIONS ${url.pathname} mengiklankan metode: ${allowMethods.slice(0, 160)} (mode pemilik terverifikasi, tanpa payload)`,
+              `OPTIONS ${url.pathname} advertises methods: ${allowMethods.slice(0, 160)} (verified-owner mode, no payloads)`,
+            ),
+            remediation: tx(
+              "Pastikan metode tulis mewajibkan autentikasi dan otorisasi per objek; uji manual dengan izin.",
+              "Make sure write methods require authentication and per-object authorization; test manually with authorization.",
+            ),
+            cwe: null,
+            owasp: "API5:2023 Broken Function Level Authorization",
+            ownerOnly: true,
+          });
+        }
+      } catch { /* OPTIONS failed: no claim */ }
+    }),
+  );
+  return findings;
+}
+
 export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolver): Promise<PartialScan> {
   const started = Date.now();
   partial.wpEvidence = partial.wpEvidence ?? [];
@@ -2959,10 +3240,17 @@ export async function stageCheckAssets(partial: PartialScan, resolve: DnsResolve
       await stageDeeper(partial, resolve);
     })(),
     checkCors(partial, resolve),
+    checkHttpRedirect(partial, resolve),
   ]);
   if (bundleChecks.length > 0) {
     await runAssetChecks(partial, bundleChecks, resolve);
   }
+  // Verified-owner deep checks run last (they need the merged API
+  // references) and are hard-gated: public mode makes zero requests.
+  partial.ownerFindings = [
+    ...(partial.ownerFindings ?? []),
+    ...(await runOwnerDeepChecks(partial, resolve)),
+  ];
   // Two distinct public evidence sources naming the same WordPress version
   // raise core version confidence to strong.
   const wp = partial.components.find((c) => c.name === "WordPress" && c.kind === "cms");
@@ -4135,6 +4423,30 @@ export async function stageMatchCves(
     mixedContent: partial.mixedContent ?? null,
     cdnWaf: partial.cdnWaf ?? [],
     surfaceScore: computeSurfaceScore(partial),
+    deepCheck: computeDeepCheck(
+      {
+        finalUrl: partial.finalUrl,
+        httpStatus: partial.httpStatus,
+        partialReport: partial.partialReport ?? false,
+        securityHeaders: partial.securityHeaders ?? [],
+        tls: partial.tls ?? null,
+        dns: partial.dns ?? null,
+        cookies: partial.cookies ?? [],
+        cors: partial.cors ?? null,
+        mixedContent: partial.mixedContent ?? null,
+        thirdPartyScripts: partial.thirdPartyScripts ?? [],
+        components: partial.components,
+        serverHeader: partial.serverHeader ?? null,
+        xPoweredBy: partial.xPoweredBy ?? null,
+        publicSurface: partial.publicSurface ?? null,
+        pageSignals: partial.pageSignals ?? null,
+        secretHits: partial.secretHits ?? [],
+        httpRedirect: partial.httpRedirect ?? null,
+        ownerFindings: partial.ownerFindings ?? [],
+      },
+      deduped,
+      null,
+    ),
     bundleAnalysis: partial.bundleAnalysis ?? null,
     publicSurface: partial.publicSurface ?? null,
     render: partial.render ?? null,
@@ -4186,6 +4498,15 @@ export async function rematchStoredStack(
     mixedContent: baseline.mixedContent ?? null,
     cdnWaf: baseline.cdnWaf ?? [],
     bundleAnalysis: baseline.bundleAnalysis ?? null,
+    // Signal-dependent posture findings carry over from the baseline
+    // scan; header/DNS/cookie findings recompute from stored evidence.
+    pageSignals: null,
+    secretHits: [],
+    httpRedirect: null,
+    ownerFindings: (baseline.deepCheck?.findings ?? []).filter(
+      (f) => f.ownerOnly || ["content", "disclosure", "secrets"].includes(f.category),
+    ),
+    xPoweredBy: null,
     publicSurface: baseline.publicSurface ?? null,
     render: baseline.render ?? null,
     components: baseline.components.map((c) => ({ ...c, checkedCve: false })),
@@ -4198,6 +4519,13 @@ export async function rematchStoredStack(
   };
   const result = await stageMatchCves(partial, kev, opts);
   result.subdomains = baseline.subdomains ?? null;
+  if (result.deepCheck && result.subdomains) {
+    result.deepCheck.priorityQueue = buildPriorityQueue(
+      result.findings,
+      result.deepCheck.findings,
+      result.subdomains.entries,
+    );
+  }
   return result;
 }
 

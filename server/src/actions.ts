@@ -8,6 +8,7 @@ import { and, asc, desc, eq } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema";
 import {
+  buildPriorityQueue,
   CELAH_USER_AGENT,
   ScanError,
   applyRenderProbe,
@@ -168,7 +169,12 @@ const resultSchema = z.object({
     })
     .nullable(),
   cookies: z.array(
-    z.object({ name: z.string(), secure: z.boolean(), httpOnly: z.boolean(), sameSite: z.string().nullable() }),
+    z.object({
+      name: z.string(), secure: z.boolean(), httpOnly: z.boolean(),
+      sameSite: z.string().nullable(),
+      path: z.string().nullable().optional(),
+      domain: z.string().nullable().optional(),
+    }),
   ),
   cors: z
     .object({
@@ -263,6 +269,42 @@ const resultSchema = z.object({
       error: localizedTextSchema.nullable(),
     })
     .nullable(),
+  deepCheck: z
+    .object({
+      findings: z.array(
+        z.object({
+          id: z.string(),
+          category: z.enum([
+            "https-tls", "headers", "cookies", "cors", "content", "disclosure",
+            "secrets", "dns-email", "api-surface", "owner-exposed", "owner-api",
+          ]),
+          severity: z.enum(["critical", "high", "medium", "low", "info"]),
+          confidence: z.enum(["confirmed", "possible", "candidate"]),
+          title: localizedTextSchema,
+          evidence: localizedTextSchema,
+          remediation: localizedTextSchema,
+          cwe: z.string().nullable(),
+          owasp: z.string().nullable(),
+          ownerOnly: z.boolean(),
+        }),
+      ),
+      priorityQueue: z.array(
+        z.object({
+          rank: z.number(),
+          kind: z.enum(["cve", "posture", "subdomain"]),
+          title: localizedTextSchema,
+          reason: localizedTextSchema,
+          severity: z.enum(["critical", "high", "medium", "low", "info"]),
+          refId: z.string(),
+        }),
+      ),
+      counts: z.object({
+        critical: z.number(), high: z.number(), medium: z.number(),
+        low: z.number(), info: z.number(),
+      }),
+    })
+    .nullable()
+    .optional(),
   verdict: z.enum(["danger", "possible", "safe", "unverified"]),
   findings: z.array(findingSchema),
   components: z.array(componentSchema),
@@ -508,7 +550,6 @@ export function normalizeLegacyResult(rawInput: unknown): ScanResult {
     securityTxt: null,
     sitemap: null,
     partialReport: false,
-    cookies: [],
     mixedContent: null,
     ...raw,
     ...sections,
@@ -521,6 +562,12 @@ export function normalizeLegacyResult(rawInput: unknown): ScanResult {
         ? raw.faviconUrl
         : null,
     findings: Array.isArray(raw.findings) ? raw.findings.map(normalizeFinding) : [],
+    cookies: Array.isArray(raw.cookies)
+      ? raw.cookies.map((cookie: LegacyRecord) => ({
+          path: null, domain: null, ...cookie,
+        }))
+      : [],
+    deepCheck: raw.deepCheck ?? null,
   } as unknown as ScanResult;
 }
 
@@ -1103,7 +1150,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanAssets: defineAction({
-    description: "CELAH scan stage 2: strengthen version evidence from JS file banners, JS bundle and public source-map analysis, optional headless rendering (CELAH_RENDER=1) with anti-SSRF interception, WordPress plugin/theme/core readmes, security.txt, public sitemap pages, and one polite CORS check.",
+    description: "CELAH scan stage 2: deep-check evidence (page signals, secret patterns in fetched bundles, http-to-https redirect probe, verified-owner exposed-file and OPTIONS checks), strengthen version evidence from JS file banners, JS bundle and public source-map analysis, optional headless rendering (CELAH_RENDER=1) with anti-SSRF interception, WordPress plugin/theme/core readmes, security.txt, public sitemap pages, and one polite CORS check.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -1162,7 +1209,7 @@ export function createActions(deps: ServiceDeps) {
   }),
 
   scanFinish: defineAction({
-    description: "CELAH scan stage 3: match versioned components against OSV/GHSA CVEs, WPVulnerability advisories (WordPress/PHP/nginx/Apache), and NVD via a curated CPE map; dedupe across sources; enrich with KEV and EPSS; store the report.",
+    description: "CELAH scan stage 3: build the deep-check posture findings and pentest priority queue, match versioned components against OSV/GHSA CVEs, WPVulnerability advisories (WordPress/PHP/nginx/Apache), and NVD via a curated CPE map; dedupe across sources; enrich with KEV and EPSS; store the report.",
     request: z.object({
       scanId: z.number().int().positive(),
       ownerToken: z.string().trim().min(32).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -1323,6 +1370,14 @@ export function createActions(deps: ServiceDeps) {
           }
         }
         result.subdomains = surface;
+        // The priority queue gains interesting subdomains once stage 4 lands.
+        if (result.deepCheck) {
+          result.deepCheck.priorityQueue = buildPriorityQueue(
+            result.findings,
+            result.deepCheck.findings,
+            surface.entries,
+          );
+        }
         const normalized = normalizeLegacyResult(result);
         await db
           .update(schema.scans)
