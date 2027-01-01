@@ -6,7 +6,15 @@ import {
   cpeForComponent,
   dedupeFindings,
   nvdFindings,
+  collectPageSignals,
+  computeDeepCheck,
+  computePostureFindings,
   computeSurfaceScore,
+  danglingCnameCandidate,
+  maskSecret,
+  ownerChecksAllowed,
+  runOwnerDeepChecks,
+  scanSecrets,
   detectBundleComponents,
   detectCdnWaf,
   detectServices,
@@ -283,8 +291,8 @@ describe("surface helpers (no network)", () => {
       "pref=dark; Path=/",
     ]);
     expect(cookies).toEqual([
-      { name: "session", secure: true, httpOnly: true, sameSite: "Lax" },
-      { name: "pref", secure: false, httpOnly: false, sameSite: null },
+      { name: "session", secure: true, httpOnly: true, sameSite: "Lax", path: "/", domain: null },
+      { name: "pref", secure: false, httpOnly: false, sameSite: null, path: "/", domain: null },
     ]);
     expect(JSON.stringify(cookies)).not.toContain("secretvalue");
   });
@@ -717,7 +725,7 @@ describe("maximal scanning expansion (pure)", () => {
 });
 
 import { STRINGS } from "../client/src/i18n";
-import { badgeStatusText, badgeSvg, buildReportPdf } from "../client/src/reportExport";
+import { badgeStatusText, badgeSvg, buildPentestBrief, buildReportPdf } from "../client/src/reportExport";
 
 // Distinctive Indonesian words that must never leak into English output.
 // Shared loanwords (domain, server, scan, CVE) are deliberately excluded.
@@ -843,5 +851,226 @@ describe("i18n parity and English leak guard", () => {
     );
     expect(pdfId).toContain("Ringkasan temuan");
     expect(badgeStatusText(result as never, "id")).toContain("Bahaya");
+  });
+});
+
+describe("deep check / pentest starter (pure fixtures)", () => {
+  const baseInput = () => ({
+    finalUrl: "https://fixture.example.com/",
+    httpStatus: 200,
+    partialReport: false,
+    securityHeaders: [
+      { name: "strict-transport-security", present: false, value: null },
+      { name: "content-security-policy", present: true, value: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' *" },
+      { name: "x-content-type-options", present: false, value: null },
+      { name: "x-frame-options", present: false, value: null },
+      { name: "referrer-policy", present: true, value: "unsafe-url" },
+      { name: "permissions-policy", present: false, value: null },
+      { name: "cross-origin-opener-policy", present: false, value: null },
+      { name: "cross-origin-embedder-policy", present: false, value: null },
+    ],
+    tls: { daysLeft: 10, authorized: true, protocol: "TLSv1.3" },
+    dns: {
+      host: "fixture.example.com", cname: ["fixture.github.io"], a: [], aaaa: [],
+      mx: [{ exchange: "mail.example.com", priority: 10 }],
+      spf: "v=spf1 +all", spfAll: "+", dmarc: "v=DMARC1; p=none",
+      dmarcPolicy: "none", dmarcPct: 100, caa: [], dnssec: false,
+    },
+    cookies: [
+      { name: "session_id", secure: false, httpOnly: false, sameSite: null, path: "/", domain: null },
+      { name: "__Host-token", secure: false, httpOnly: true, sameSite: "Lax", path: "/app", domain: "example.com" },
+    ],
+    cors: {
+      checked: true, problem: true,
+      allowOrigin: "https://celah-cors-check.example", allowCredentials: true,
+      note: tx("CORS memantulkan origin asing", "CORS reflects a foreign origin"),
+    },
+    mixedContent: { count: 1, examples: ["http://cdn.example.com/a.js"] },
+    thirdPartyScripts: [{ host: "cdn.example.com", count: 2, sriCount: 1, example: "a.js" }],
+    components: [],
+    serverHeader: "nginx/1.24.0",
+    xPoweredBy: "PHP/8.1.2",
+    publicSurface: {
+      sourceMaps: { count: 1, examples: ["/assets/app.js.map"] },
+      apiReferences: [
+        { kind: "graphql", method: "POST", url: "https://fixture.example.com/graphql" },
+        { kind: "rest", method: "GET", url: "https://fixture.example.com/api/users" },
+      ],
+    },
+    pageSignals: collectPageSignals(
+      `<a href="https://x.example" target="_blank">x</a>
+       <form method="get" action="/login"><input type="password" name="p"></form>
+       <link rel="stylesheet" href="https://cdn.example.com/a.css">`,
+      new URL("https://fixture.example.com/"),
+    ),
+    secretHits: scanSecrets(
+      "const k='sk_live_1234567890abcdefghij'; const p='pk_live_1234567890abcdefghij';",
+      tx("bundle /assets/app.js", "bundle /assets/app.js"),
+    ),
+    httpRedirect: { checked: true, status: 200, location: null, redirectsToHttps: false },
+    ownerFindings: [],
+  });
+
+  test("posture engine: CSP, cookie, CORS, DNS, content findings with CWE/OWASP", () => {
+    const findings = computePostureFindings(baseInput() as never);
+    const ids = findings.map((f) => f.id);
+    for (const expected of [
+      "https-no-http-redirect", "https-hsts-missing", "tls-cert-expiring",
+      "https-mixed-content", "headers-csp-unsafe-inline", "headers-csp-unsafe-eval",
+      "headers-csp-wildcard", "headers-clickjacking", "headers-nosniff-missing",
+      "headers-referrer-unsafe", "cookies-no-secure-session_id",
+      "cookies-no-httponly-session_id", "cookies-host-prefix-__Host-token",
+      "cors-unsafe", "content-script-sri", "content-style-sri",
+      "content-blank-noopener", "dns-dmarc-none", "dns-spf-plus-all",
+      "dns-caa-missing", "dns-dangling-cname", "api-graphql-referenced",
+      "disclosure-server-banner", "disclosure-source-maps",
+    ]) {
+      expect(ids).toContain(expected);
+    }
+    expect(ids.some((id) => id.startsWith("content-password-get"))).toBe(true);
+    for (const f of findings) {
+      expect(f.cwe !== null || f.owasp !== null).toBe(true);
+      expect(f.evidence.en.length).toBeGreaterThan(0);
+      expect(f.remediation.en.length).toBeGreaterThan(0);
+      expect(f.ownerOnly).toBe(false);
+    }
+    const dangling = findings.find((f) => f.id === "dns-dangling-cname");
+    expect(dangling?.confidence).toBe("candidate");
+    expect(dangling?.evidence.en).toContain("not a confirmed takeover");
+  });
+
+  test("secret scan redacts and never flags publishable/Firebase public keys", () => {
+    const hits = scanSecrets(
+      [
+        "sk_live_1234567890abcdefghij",
+        "pk_live_1234567890abcdefghij",
+        "AIza" + "A".repeat(35),
+        "firebaseConfig={apiKey:'AIza" + "B".repeat(35) + "',authDomain:'x.firebaseapp.com'}",
+        "-----BEGIN PRIVATE KEY-----",
+      ].join(" "),
+      tx("bundle", "bundle"),
+    );
+    const kinds = hits.map((h) => h.kind);
+    expect(kinds).toContain("stripe-secret-key");
+    expect(kinds).toContain("private-key");
+    // Only the bare Google key is a candidate; the Firebase one is skipped.
+    expect(kinds.filter((k) => k === "google-api-key").length).toBe(1);
+    for (const hit of hits) {
+      expect(hit.masked).not.toContain("1234567890abcdefghij");
+    }
+    expect(maskSecret("sk_live_1234567890abcdefghij")).toBe("sk_l…ghij");
+    const findings = computePostureFindings(baseInput() as never);
+    const secret = findings.find((f) => f.category === "secrets");
+    expect(secret?.evidence.en).not.toContain("1234567890abcdefghij");
+    expect(secret?.evidence.en).toContain("redacted");
+  });
+
+  test("dangling CNAME candidate needs claimable target and no A/AAAA", () => {
+    expect(danglingCnameCandidate(["x.github.io"], [], [])).toBe("x.github.io");
+    expect(danglingCnameCandidate(["x.github.io"], ["93.184.216.34"], [])).toBeNull();
+    expect(danglingCnameCandidate(["x.example.net"], [], [])).toBeNull();
+  });
+
+  test("priority queue ranks KEV CVE first, then posture, then subdomains", () => {
+    const dc = computeDeepCheck(baseInput() as never, [
+      {
+        id: "jQuery|CVE-2020-11023", component: "jQuery", version: "1.12.4",
+        cveId: "CVE-2020-11023", cvss: 6.1, kev: true, epss: 0.86,
+        confidence: "confirmed",
+      },
+    ], [
+      { name: "admin.example.com", interesting: true, interestReasons: [tx("nama sensitif", "sensitive name")] },
+    ]);
+    expect(dc.priorityQueue[0]?.kind).toBe("cve");
+    expect(dc.priorityQueue.some((i) => i.kind === "posture")).toBe(true);
+    expect(dc.priorityQueue.some((i) => i.kind === "subdomain")).toBe(true);
+    expect(dc.counts.critical + dc.counts.high).toBeGreaterThan(0);
+    for (const item of dc.priorityQueue) {
+      expect(item.title.en).not.toMatch(INDONESIAN_WORDS);
+      expect(item.reason.en).not.toMatch(INDONESIAN_WORDS);
+    }
+    for (const f of dc.findings) {
+      expect(f.title.en).not.toMatch(INDONESIAN_WORDS);
+      expect(f.evidence.en).not.toMatch(INDONESIAN_WORDS);
+      expect(f.remediation.en).not.toMatch(INDONESIAN_WORDS);
+    }
+  });
+
+  test("owner exposed-file checks are hard-gated: public mode makes zero requests", async () => {
+    let calls = 0;
+    mockFetch(() => {
+      calls += 1;
+      return new Response("ref: refs/heads/main", { status: 200 });
+    });
+    const publicPartial = {
+      finalUrl: "https://fixture.example.com/", partialReport: false,
+      deepScan: false, ownerVerified: null, assetChecksCount: 0,
+      publicSurface: { apiReferences: [] },
+    };
+    expect(ownerChecksAllowed(publicPartial)).toBe(false);
+    expect(await runOwnerDeepChecks(publicPartial as never, publicResolver)).toEqual([]);
+    expect(calls).toBe(0);
+
+    const ownerPartial = {
+      ...publicPartial,
+      deepScan: true,
+      ownerVerified: { domain: "fixture.example.com", method: "dns-txt", verifiedAt: "", expiresAt: "" },
+    };
+    expect(ownerChecksAllowed(ownerPartial)).toBe(true);
+    const findings = await runOwnerDeepChecks(ownerPartial as never, publicResolver);
+    expect(calls).toBeGreaterThan(0);
+    const git = findings.find((f) => f.id.includes("git"));
+    expect(git?.ownerOnly).toBe(true);
+    expect(git?.evidence.en).not.toContain("refs/heads");
+  });
+
+  test("SPA fallback HTML is not an exposed-file false positive", async () => {
+    mockFetch(() => new Response("<!doctype html><html><body>app</body></html>", {
+      status: 200, headers: { "content-type": "text/html" },
+    }));
+    const ownerPartial = {
+      finalUrl: "https://fixture.example.com/", partialReport: false,
+      deepScan: true,
+      ownerVerified: { domain: "fixture.example.com", method: "dns-txt", verifiedAt: "", expiresAt: "" },
+      assetChecksCount: 0, publicSurface: { apiReferences: [] },
+    };
+    expect(await runOwnerDeepChecks(ownerPartial as never, publicResolver)).toEqual([]);
+  });
+
+  test("pentest brief: scope, priority, posture, checklist; EN leak zero", () => {
+    const dc = computeDeepCheck(baseInput() as never, [], []);
+    const result = {
+      target: "fixture.example.com",
+      finalUrl: "https://fixture.example.com/",
+      httpStatus: 200,
+      scannedAt: new Date().toISOString(),
+      durationMs: 100, pageTitle: "Fixture", serverHeader: "nginx/1.24.0",
+      assetCount: 2, assetChecksCount: 2, verdict: "unverified",
+      partialReport: false, partialReason: null,
+      findings: [], components: [], notes: [],
+      securityHeaders: [], redirectChain: [], thirdPartyScripts: [],
+      tls: null, dns: null, cookies: [], cors: null, mixedContent: null,
+      cdnWaf: [], surfaceScore: null, securityTxt: null, sitemap: null,
+      bundleAnalysis: null, render: null, subdomains: null,
+      ownerVerified: null, deepScan: false,
+      publicSurface: {
+        robots: null, manifest: null, serviceWorker: null, faviconHash: null,
+        sourceMaps: { count: 0, examples: [] },
+        apiReferences: [{ kind: "rest", method: "GET", url: "https://fixture.example.com/api/users", source: tx("halaman utama", "homepage") }],
+      },
+      deepCheck: dc,
+    };
+    const briefEn = buildPentestBrief(result as never, "en");
+    expect(briefEn).toContain("Pentest starter brief");
+    expect(briefEn).toContain("Priority queue");
+    expect(briefEn).toContain("Authorization/IDOR");
+    expect(briefEn).toContain("does not perform");
+    expect(briefEn).not.toMatch(INDONESIAN_WORDS);
+    const briefId = buildPentestBrief(result as never, "id");
+    expect(briefId).toContain("Brief awal pentest");
+    expect(briefId).toContain("tidak menjalankan");
+    const pdfEn = new TextDecoder("latin1").decode(buildReportPdf(result as never, null, "en"));
+    expect(pdfEn).toContain("Deep check");
+    expect(pdfEn).not.toMatch(INDONESIAN_WORDS);
   });
 });
